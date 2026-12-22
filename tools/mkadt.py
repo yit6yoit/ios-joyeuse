@@ -98,7 +98,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None):
+def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None, novatek_fw=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     device: key of DEVICES (sweet or miatoll). phys/mem: override the single
     highmem window (hex); read the shim's MEM0.. lines at boot to see the live
@@ -253,6 +253,16 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
     product_props = d22ap_product()
     product = [node('product', [ph()] + product_props)] if product_props else []
 
+    miatoll_touch = []
+    if novatek_fw is not None:
+        fw = open(novatek_fw, 'rb').read()
+        miatoll_touch = [node('bergamota-miatoll-touch', [
+            ph(),
+            ('compatible', cstr('bergamota,miatoll-touch')),
+            ('novatek-firmware', fw),
+        ])]
+        print(f'novatek-firmware: {len(fw)} bytes from {novatek_fw}', file=sys.stderr)
+
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching;
@@ -266,7 +276,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]) + miatoll_touch)
 
 
 if __name__ == '__main__':
@@ -289,9 +299,10 @@ if __name__ == '__main__':
     phys_s, mem_s = flag_value('--phys'), flag_value('--mem')
     phys = int(phys_s, 0) if phys_s else None
     mem = int(mem_s, 0) if mem_s else None
+    novatek_fw = flag_value('--novatek-fw')
     if (phys_s or mem_s) and not highmem:
         print('warning: --phys/--mem only apply with --highmem', file=sys.stderr)
-    root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem)
+    root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem, novatek_fw=novatek_fw)
     blob = adt.serialize(root)
     open(out, 'wb').write(blob)
     if dump:
