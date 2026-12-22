@@ -63,10 +63,13 @@ jobs:
         run: |
           set -euo pipefail
           need=()
-          for t in jq gum cmake ninja; do command -v $t || need+=($t); done
-          [ "$(bash -c 'echo ${BASH_VERSINFO[0]}')" -ge 4 ] || need+=(bash)
+          for t in jq cmake ninja; do command -v $t || need+=($t); done
           echo "installing: ${need[*]:-nothing}"
           [ ${#need[@]} = 0 ] || brew install "${need[@]}"
+          # build.sh uses gum only for its version menu, which MACOS_VERSION
+          # skips. Homebrew would compile Go from source to provide it.
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+          sudo chmod +x /usr/local/bin/gum
           # build.sh only checks that xcodes exists (Xcode is preinstalled)
           XCODE_BIN="$(dirname "$(xcode-select -p)")"
           printf '#!/bin/sh\nexit 0\n' | sudo tee "$XCODE_BIN/xcodes" >/dev/null
