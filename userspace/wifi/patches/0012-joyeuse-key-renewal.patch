@@ -1,0 +1,228 @@
+wland: renew the WPA2 keys while joined
+
+Key frames were only handled during the join. An access point renews the group key at regular intervals (MikroTik:
+every 5 minutes) and ends the link with reason 16 when the station does not answer, so the phone lost Wi-Fi every
+5 minutes. Answer the renewal of the group key and of the pairwise key; never put a key in twice; message 1 of a
+pairwise renewal carries no MIC and therefore does not move the replay counter.
+
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index 219c595..fc58ccc 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -1385,6 +1385,8 @@ static uint8_t s_assoc_req[512];
+ static uint32_t s_assoc_req_len;
+ static uint8_t s_rsn_ie[22];
+ static uint8_t s_ptk[48], s_anonce[32], s_snonce[32], s_group_cipher;
++static uint8_t s_new_ptk[48], s_gtk[32], s_gtk_len, s_gtk_idx;	/* a renewal under way; the group key in use */
++static int s_renewing;
+ static uint64_t s_replay, s_mgmt_pa, tx_pool_pa, tx_busy;
+ static uint32_t tx_sent, tx_done, tx_fail, rx_up;
+ 
+@@ -1778,6 +1780,10 @@ static void w_teardown(void)
+ 		w_link(0);
+ 	s_state = S_IDLE;
+ 	s_ptk_set = 0;
++	s_renewing = 0;
++	s_gtk_len = 0;
++	memset(s_gtk, 0, sizeof(s_gtk));
++	memset(s_new_ptk, 0, sizeof(s_new_ptk));
+ }
+ 
+ static void w_join_end(int result)
+@@ -1930,7 +1936,7 @@ static void sta_wmi_event(uint32_t id, const uint8_t *t, uint32_t len)
+ 
+ /* ---- WPA2 4-way handshake (EAPOL-Key, descriptor version 2: HMAC-SHA1-128 MIC, AES key wrap) */
+ 
+-static void w_eapol_send(uint16_t info, const uint8_t *nonce, const uint8_t *data, uint16_t dlen)
++static void w_eapol_send(const uint8_t *kck, uint16_t info, const uint8_t *nonce, const uint8_t *data, uint16_t dlen)
+ {
+ 	uint8_t e[14 + 4 + 95 + 64] = { 0 }, *k = e + 14 + 4, mic[20];
+ 	memcpy(e, s_bssid, 6);
+@@ -1953,27 +1959,119 @@ static void w_eapol_send(uint16_t info, const uint8_t *nonce, const uint8_t *dat
+ 	k[94] = (uint8_t)dlen;
+ 	if (dlen)
+ 		memcpy(k + 95, data, dlen);
+-	hmac_sha1(s_ptk, 16, e + 14, 4 + body, mic);
++	hmac_sha1(kck, 16, e + 14, 4 + body, mic);
+ 	memcpy(k + 77, mic, 16);
+-	w_tx_ether(e, 14 + 4 + body, 1);
++	w_tx_ether(e, 14 + 4 + body, !s_ptk_set);	/* once joined, key frames are encrypted like all others */
+ }
+ 
+-static int w_eapol_mic_ok(uint8_t *eapol, size_t len)
++static int w_eapol_mic_ok(const uint8_t *kck, uint8_t *eapol, size_t len)
+ {
+ 	uint8_t want[16], got[20];
+ 	if (len < 4 + 95)
+ 		return 0;
+ 	memcpy(want, eapol + 4 + 77, 16);
+ 	memset(eapol + 4 + 77, 0, 16);
+-	hmac_sha1(s_ptk, 16, eapol, len, got);
++	hmac_sha1(kck, 16, eapol, len, got);
+ 	memcpy(eapol + 4 + 77, want, 16);
+ 	return !memcmp(want, got, 16);
+ }
+ 
++/* the group key out of a frame's encrypted key data; its length, 0 = none */
++static uint8_t w_unwrap_gtk(const uint8_t *kek, uint16_t info, const uint8_t *data, uint16_t dlen, uint8_t *gtk, uint8_t *idx)
++{
++	uint8_t plain[256], gtk_len = 0;
++	if (!(info & 0x1000) || dlen < 24 || dlen > sizeof(plain) + 8 || !aes_unwrap(kek, data, dlen, plain))
++		return 0;
++	const uint32_t n = (uint32_t)dlen - 8;
++	for (uint32_t o = 0; o + 2 <= n && o + 2 + plain[o + 1] <= n; o += 2 + plain[o + 1]) {
++		if (plain[o] == 0xdd && plain[o + 1] > 6 && plain[o + 2] == 0x00 && plain[o + 3] == 0x0f &&
++		    plain[o + 4] == 0xac && plain[o + 5] == 0x01) {
++			*idx = plain[o + 6] & 3;
++			gtk_len = (uint8_t)MIN((uint32_t)plain[o + 1] - 6, 32u);
++			memcpy(gtk, plain + o + 8, gtk_len);
++		}
++	}
++	memset(plain, 0, sizeof(plain));
++	return gtk_len;
++}
++
++/* a group key already in use is never put in again: that would restart its packet counter */
++static void w_use_gtk(const uint8_t *gtk, uint8_t len, uint8_t idx)
++{
++	if (!len || (len == s_gtk_len && idx == s_gtk_idx && !memcmp(gtk, s_gtk, len)))
++		return;
++	w_install_key(1, idx, s_group_cipher == 2 ? WMI_CIPHER_TKIP : WMI_CIPHER_CCMP, gtk, len);
++	memcpy(s_gtk, gtk, len);
++	s_gtk_len = len;
++	s_gtk_idx = idx;
++}
++
++static void w_make_ptk(const uint8_t *anonce, uint8_t *ptk)
++{
++	uint8_t data[76];
++	const uint8_t *aa = s_bssid, *spa = radio_mac;
++	memcpy(s_anonce, anonce, 32);
++	arc4random_buf(s_snonce, 32);
++	int amin = memcmp(aa, spa, 6) < 0, nmin = memcmp(s_anonce, s_snonce, 32) < 0;
++	memcpy(data, amin ? aa : spa, 6);
++	memcpy(data + 6, amin ? spa : aa, 6);
++	memcpy(data + 12, nmin ? s_anonce : s_snonce, 32);
++	memcpy(data + 44, nmin ? s_snonce : s_anonce, 32);
++	prf(s_pmk, 32, "Pairwise key expansion", data, sizeof(data), ptk, 48);
++}
++
++/*
++ * Key frames while joined. The AP renews the group key every few minutes and ends the link (reason 16) when nobody
++ * answers; some renew the pairwise key too. Everything but message 1 of the latter carries a MIC and a rising counter.
++ */
++static void w_eapol_renew(uint8_t *frame, size_t len, uint16_t info, uint16_t dlen, uint64_t replay)
++{
++	const uint8_t *k = frame + 4;
++	const int pairwise = info & 0x0008, has_mic = info & 0x0100, install = info & 0x0040;
++	uint8_t gtk[32], gtk_len, gtk_idx = 1;
++	if (!(info & 0x0080) || replay <= s_replay)
++		return;
++	if (pairwise && !has_mic) {
++		const uint64_t seen = s_replay;			/* anyone can send this one: it must not move the counter */
++		w_make_ptk(k + 13, s_new_ptk);
++		s_renewing = 1;
++		s_replay = replay;
++		w_eapol_send(s_new_ptk, 0x010a, s_snonce, s_rsn_ie, sizeof(s_rsn_ie));
++		s_replay = seen;
++		LOG("wpa: the AP renews the pairwise key");
++		return;
++	}
++	if (!has_mic || (pairwise && !install))
++		return;
++	const int fresh = pairwise && s_renewing && w_eapol_mic_ok(s_new_ptk, frame, len);
++	if (!fresh && !w_eapol_mic_ok(s_ptk, frame, len)) {
++		LOG("wpa: key frame %04x with a wrong MIC while joined, ignored", info);
++		return;
++	}
++	const uint8_t *ptk = fresh ? s_new_ptk : s_ptk;
++	gtk_len = w_unwrap_gtk(ptk + 16, info, k + 95, dlen, gtk, &gtk_idx);
++	if (!pairwise && !gtk_len) {
++		LOG("wpa: a group key renewal without a readable key, ignored");
++		return;
++	}
++	s_replay = replay;
++	w_eapol_send(ptk, pairwise ? 0x030a : 0x0302, NULL, NULL, 0);
++	if (fresh) {
++		delay_ms(5);				/* message 4 leaves under the old key */
++		memcpy(s_ptk, s_new_ptk, sizeof(s_ptk));
++		memset(s_new_ptk, 0, sizeof(s_new_ptk));
++		s_renewing = 0;
++		w_install_key(0, 0, WMI_CIPHER_CCMP, s_ptk + 32, 16);
++	}						/* else message 3 again: answered, its keys are in already */
++	w_use_gtk(gtk, gtk_len, gtk_idx);
++	memset(gtk, 0, sizeof(gtk));
++	LOG("wpa: %s renewed (group key idx %u)", fresh ? "pairwise key" : pairwise ? "nothing" : "group key", gtk_idx);
++}
++
+ static void w_eapol_rx(const uint8_t *e, size_t elen)
+ {
+ 	uint8_t frame[512];
+-	if (s_state != S_4WAY || elen < 14 + 4 + 95 || elen - 14 > sizeof(frame) || memcmp(e + 6, s_bssid, 6))
++	if ((s_state != S_4WAY && s_state != S_UP) || elen < 14 + 4 + 95 || elen - 14 > sizeof(frame) || memcmp(e + 6, s_bssid, 6))
+ 		return;
+ 	size_t len = elen - 14;
+ 	memcpy(frame, e + 14, len);
+@@ -1986,6 +2084,10 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
+ 		replay = replay << 8 | k[5 + i];
+ 	if (95 + (size_t)dlen > len - 4)
+ 		return;
++	if (s_state == S_UP) {
++		w_eapol_renew(frame, len, info, dlen, replay);
++		return;
++	}
+ 	int pairwise = info & 0x0008, ack = info & 0x0080, has_mic = info & 0x0100, install = info & 0x0040;
+ 	if (pairwise && ack && !has_mic) {
+ 		/* message 1: ANonce -> PTK, answer with message 2 */
+@@ -1995,45 +2097,24 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
+ 			return;
+ 		}
+ 		s_replay = replay;
+-		memcpy(s_anonce, k + 13, 32);
+-		arc4random_buf(s_snonce, 32);
+-		uint8_t data[76];
+-		const uint8_t *aa = s_bssid, *spa = radio_mac;
+-		int amin = memcmp(aa, spa, 6) < 0, nmin = memcmp(s_anonce, s_snonce, 32) < 0;
+-		memcpy(data, amin ? aa : spa, 6);
+-		memcpy(data + 6, amin ? spa : aa, 6);
+-		memcpy(data + 12, nmin ? s_anonce : s_snonce, 32);
+-		memcpy(data + 44, nmin ? s_snonce : s_anonce, 32);
+-		prf(s_pmk, 32, "Pairwise key expansion", data, sizeof(data), s_ptk, 48);
+-		w_eapol_send(0x010a, s_snonce, s_rsn_ie, sizeof(s_rsn_ie));
++		w_make_ptk(k + 13, s_ptk);
++		w_eapol_send(s_ptk, 0x010a, s_snonce, s_rsn_ie, sizeof(s_rsn_ie));
+ 		LOG("wpa: message 1 -> message 2 sent");
+ 		return;
+ 	}
+ 	if (pairwise && ack && has_mic && install) {
+ 		/* message 3: check, unwrap the GTK, answer with message 4, install the keys */
+-		if (!w_eapol_mic_ok(frame, len)) {
++		if (!w_eapol_mic_ok(s_ptk, frame, len)) {
+ 			LOG("wpa: message 3 MIC wrong: wrong passphrase");
+ 			w_join_end(EAUTH);
+ 			return;
+ 		}
+ 		s_replay = replay;
+-		uint8_t plain[256], gtk[32], gtk_len = 0, gtk_idx = 1;
+-		if ((info & 0x1000) && dlen >= 24 && dlen <= sizeof(plain) + 8 && aes_unwrap(s_ptk + 16, k + 95, dlen, plain)) {
+-			for (uint32_t o = 0; o + 2 <= (uint32_t)dlen - 8 && o + 2 + plain[o + 1] <= (uint32_t)dlen - 8;
+-			     o += 2 + plain[o + 1]) {
+-				if (plain[o] == 0xdd && plain[o + 1] >= 6 && plain[o + 2] == 0x00 && plain[o + 3] == 0x0f &&
+-				    plain[o + 4] == 0xac && plain[o + 5] == 0x01) {
+-					gtk_idx = plain[o + 6] & 3;
+-					gtk_len = (uint8_t)MIN((uint32_t)plain[o + 1] - 6, 32u);
+-					memcpy(gtk, plain + o + 8, gtk_len);
+-				}
+-			}
+-		}
+-		w_eapol_send(0x030a, NULL, NULL, 0);
++		uint8_t gtk[32], gtk_idx = 1, gtk_len = w_unwrap_gtk(s_ptk + 16, info, k + 95, dlen, gtk, &gtk_idx);
++		w_eapol_send(s_ptk, 0x030a, NULL, NULL, 0);
+ 		delay_ms(5);				/* message 4 out in the clear before the keys go in */
+ 		w_install_key(0, 0, WMI_CIPHER_CCMP, s_ptk + 32, 16);
+-		if (gtk_len)
+-			w_install_key(1, gtk_idx, s_group_cipher == 2 ? WMI_CIPHER_TKIP : WMI_CIPHER_CCMP, gtk, gtk_len);
++		w_use_gtk(gtk, gtk_len, gtk_idx);
+ 		w_peer_param(PEER_PARAM_AUTHORIZE, 1);
+ 		s_ptk_set = 1;
+ 		memset(gtk, 0, sizeof(gtk));
