@@ -1,10 +1,10 @@
 name: compat
-# joycompat.dylib: what apps need to live without a Metal device (loaded by xnu/patches/0118)
+# hfsgrow (the iOS volume uses the whole partition) and joycompat.dylib: what apps need to live without a Metal device (loaded by xnu/patches/0118)
 on:
   workflow_dispatch:
   push:
     branches: [gpu, gpu-next]
-    paths: ['userspace/compat/**', '.github/workflows/compat.yml']
+    paths: ['userspace/compat/**', 'userspace/phone-tools/hfsgrow.c', '.github/workflows/compat.yml']
 permissions:
   contents: read
 jobs:
@@ -20,8 +20,11 @@ jobs:
             -Wall -Wno-deprecated-declarations -Wno-objc-method-access -fno-objc-arc -dynamiclib -install_name /usr/lib/joycompat.dylib \
             -framework Foundation -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework QuartzCore \
             -framework IOSurface -framework Accelerate -o out/joycompat.dylib userspace/compat/joycompat.m
-          codesign -f -s - out/joycompat.dylib
+          codesign -f -s - --pagesize 4096 out/joycompat.dylib
           otool -L out/joycompat.dylib
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O2 -Wall \
+            -o out/hfsgrow userspace/phone-tools/hfsgrow.c
+          codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/shell-ents.plist out/hfsgrow
       - uses: actions/upload-artifact@v4
         with:
           name: joycompat
