@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # bison and flex are built from source on Intel machines, 9 minutes: keep them between runs
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         id: brew
         with:
           path: ~/brewed
@@ -40,6 +40,13 @@ jobs:
           fi
           $O/bison/bin/bison --version | head -1; $O/flex/bin/flex --version
           printf '%s\n' $O/bison/bin $O/flex/bin >> "$GITHUB_PATH"
+      # saved here and not at the end: a build that fails later keeps them too
+      - uses: actions/cache/save@v4
+        if: steps.brew.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/brewed
+          key: bison-flex-${{ matrix.runner }}-1
       - name: Build direct AIR and freedreno Metal bundle
         run: python3 tools/build-sweet-native-metal.py
       - uses: actions/upload-artifact@v4

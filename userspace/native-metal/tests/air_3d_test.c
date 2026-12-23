@@ -318,6 +318,7 @@ static void t_cube(void)
    for (unsigned side = 0; side < 6; side++) { uint8_t c[4] = { 0 }; NEED(px(t, 0, side, 5, 2, c)); if (abs(c[0] - (int)(side * 51)) > 2 || abs(c[1] - 182) > 2 || abs(c[2] - 73) > 2) bad("side %u: %u %u %u", side, c[0], c[1], c[2]); }
    struct rwa_buffer *o = buf(NULL, 256); NEED(o); NEED(rwa_dispatch(r, &(struct rwa_bindings){ .buffers = &o, .buffer_count = 1, .textures = &t, .texture_count = 1 }, one, line, why, sizeof why) == 0 && rwa_finish(dev, why, sizeof why) == 0); const float *f = rwa_buffer_map(o);
    for (unsigned i = 0; i < 8; i++) if (fabsf(f[4 * i] - (i % 6) / 5.f) > .01f || fabsf(f[4 * i + 1] - i / 7.f) > .01f || fabsf(f[4 * i + 2] - (7 - i) / 7.f) > .01f) bad("read %u: %.2f %.2f %.2f", i, f[4 * i], f[4 * i + 1], f[4 * i + 2]);
+   if (soft) return;   /* the software renderer has no 16-bit numbers */
    struct rwa_texture *t2 = rwa_texture_create(dev, &(struct rwa_texture_shape){ .pixel_format = RGBA8, .type = T2D, .width = W, .height = W, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3 }, why, sizeof why); struct rwa_compute *n = kernel("k_image16"); NEED(t2 && n); const unsigned g[3] = { 4, 4, 1 }, q[3] = { 4, 4, 1 };
    NEED(rwa_dispatch(n, &(struct rwa_bindings){ .textures = &t2, .texture_count = 1 }, g, q, why, sizeof why) == 0); is4(t2, 15, 0, 255, 0, 128, "written with a 16-bit place");
 }

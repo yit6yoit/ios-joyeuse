@@ -331,7 +331,7 @@ def main():
     clangxx=output('xcrun','--sdk','iphoneos','--find','clang++')
     flags=['-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-fstack-protector-strong']
     venv=WORK/'venv';run(sys.executable,'-m','venv',venv)
-    run(venv/'bin/python3','-m','pip','install','meson==1.7.2','Mako==1.3.10','PyYAML==6.0.2','packaging==24.2','ninja==1.12.1')
+    run(venv/'bin/python3','-m','pip','install','meson==1.7.2','Mako==1.3.10','PyYAML==6.0.2','packaging==24.2','ninja==1.13.0')
     env=dict(os.environ);env['PATH']=str(venv/'bin')+os.pathsep+env.get('PATH','')
     cross=WORK/'ios.cross'
     cross.write_text('''[binaries]
