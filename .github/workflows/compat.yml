@@ -30,6 +30,9 @@ jobs:
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O1 -Wall \
             -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o out/imgtest userspace/phone-tools/imgtest.c
           codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/shell-ents.plist out/imgtest
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O2 -Wall \
+            -o out/prof userspace/phone-tools/prof.c
+          codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/prof-ents.plist out/prof
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O1 -Wall -fobjc-arc \
             -framework Foundation -o out/oslog userspace/phone-tools/oslog.m
           codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/oslog-ents.plist out/oslog
