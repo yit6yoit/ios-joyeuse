@@ -77,6 +77,9 @@ int rwa_visibility_end(struct rwa_device *, struct rwa_buffer *, size_t offset, 
 int rwa_buffer_peek(struct rwa_device *, struct rwa_buffer *, size_t offset, size_t size, void *, char *, size_t);
 bool rwa_pixel_format_usable(struct rwa_device *, unsigned pixel_format, unsigned samples, bool render, bool write);
 unsigned rwa_texture_levels(const struct rwa_texture *);
+/* What a function takes, as JSON text (air_reflect.inc); rwa_reflect_free it. */
+char *rwa_reflect(const void *air, size_t);
+void rwa_reflect_free(char *);
 unsigned rwa_texture_slices(const struct rwa_texture *);
 #ifdef __cplusplus
 }

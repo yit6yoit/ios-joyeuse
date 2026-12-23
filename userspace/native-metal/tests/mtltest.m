@@ -164,6 +164,24 @@ static void t_scene(void)
     if (getenv("MTLTEST_RAW")) { NSMutableData *raw = [NSMutableData dataWithLength:SIZE * SIZE * 4]; [t getBytes:raw.mutableBytes bytesPerRow:SIZE * 4 fromRegion:MTLRegionMake2D(0, 0, SIZE, SIZE) mipmapLevel:0]; [raw writeToFile:@(getenv("MTLTEST_RAW")) atomically:NO]; }
 }
 
+/* what a pipeline says it takes: Unity and SceneKit find their buffers and textures by these names */
+static MTLArgument *arg(NSArray *l, const char *n) { for (MTLArgument *x in l) if ([x.name isEqualToString:@(n)]) return x; return nil; }
+static void t_reflection(void)
+{
+    NSError *e = nil; MTLRenderPipelineReflection *r = nil; MTLRenderPipelineDescriptor *d = [[[MTLRenderPipelineDescriptor alloc] init] autorelease]; d.vertexFunction = fn(@"vm"); d.fragmentFunction = fn(@"ft"); d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor]; const MTLVertexFormat f[3] = { MTLVertexFormatFloat3, MTLVertexFormatFloat2, MTLVertexFormatFloat3 }; for (unsigned i = 0; i < 3; i++) { v.attributes[i].format = f[i]; v.attributes[i].offset = i * 12; } v.layouts[0].stride = 32; d.vertexDescriptor = v;
+    id p = [[dev newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo reflection:&r error:&e] autorelease]; NEED(p && r);
+    MTLArgument *u = arg(r.vertexArguments, "u"), *t = arg(r.fragmentArguments, "t"), *s = arg(r.fragmentArguments, "s"); NEED(u && t && s);
+    if (u.type != MTLArgumentTypeBuffer || u.index != 1 || u.bufferDataSize != 80 || u.bufferDataType != MTLDataTypeStruct) bad("u: type %lu index %lu size %lu data %lu", (unsigned long)u.type, (unsigned long)u.index, (unsigned long)u.bufferDataSize, (unsigned long)u.bufferDataType);
+    MTLStructMember *m = [u.bufferStructType memberByName:@"m"], *c = [u.bufferStructType memberByName:@"c"]; if (!m || !c || m.offset != 0 || c.offset != 64 || m.dataType != MTLDataTypeFloat4x4 || c.dataType != MTLDataTypeFloat4) bad("members of u: %s", u.bufferStructType.description.UTF8String);
+    if (t.type != MTLArgumentTypeTexture || t.textureType != MTLTextureType2D || t.textureDataType != MTLDataTypeFloat || t.isDepthTexture || s.type != MTLArgumentTypeSampler) bad("texture and sampler: %s", r.fragmentArguments.description.UTF8String);
+    if (!arg(r.vertexArguments, "vertexBuffer.0")) bad("the vertex buffer is missing: %s", r.vertexArguments.description.UTF8String);
+    NSArray *at = d.vertexFunction.vertexAttributes; if (at.count != 3 || ![[at[1] name] isEqualToString:@"uv"] || [at[1] attributeIndex] != 1 || [(MTLVertexAttribute *)at[1] attributeType] != MTLDataTypeFloat2) bad("vertexAttributes: %lu", (unsigned long)at.count);
+    MTLFunctionConstant *red = fn(@"fk").functionConstantsDictionary[@"red"]; if (!red || red.index != 0 || red.type != MTLDataTypeBool) bad("function constants: %s", fn(@"fk").functionConstantsDictionary.description.UTF8String);
+    MTLComputePipelineReflection *k = nil; p = [[dev newComputePipelineStateWithFunction:fn(@"kf") options:MTLPipelineOptionArgumentInfo reflection:&k error:&e] autorelease]; NEED(p && k); MTLArgument *o = arg(k.arguments, "o"); NEED(o); if (o.index != 0 || o.bufferDataType != MTLDataTypeUInt || o.access == MTLArgumentAccessReadOnly) bad("o: %s", o.description.UTF8String);
+    if (@available(iOS 16, *)) { if (r.vertexBindings.count != r.vertexArguments.count || k.bindings.count != 1 || ![k.bindings[0].name isEqualToString:@"o"]) bad("bindings"); }
+}
+
 /* every method Metal's protocols (the private ones too) ask of an object: the ones without an answer would stop the caller */
 static unsigned audit_methods(id o, Protocol *p, NSMutableSet *seen)
 {
@@ -180,7 +198,7 @@ static void t_methods(void)
     printf("     %u required methods have no answer\n", missing);
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "scene", t_scene }, { "methods", t_methods } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "scene", t_scene }, { "methods", t_methods } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

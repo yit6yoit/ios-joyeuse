@@ -590,3 +590,6 @@ struct rwa_texture *rwa_texture_view(struct rwa_texture *p,unsigned first_level,
    v->shape.mip_levels=levels;v->shape.array_length=layers;
    return v;
 }
+
+char *rwa_reflect(const void *air,size_t size){return air?air_reflect(air,size):NULL;}
+void rwa_reflect_free(char *text){free(text);}

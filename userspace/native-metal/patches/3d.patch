@@ -1072,6 +1072,16 @@
     /* The render targets a fragment shader READS -- Metal's `[[color(n)]]` argument,
      * framebuffer fetch -- one bit per target. It is separate from num_render_targets,
      * which is what the stage writes, because the two need not overlap: QuartzCore's
+@@ -376,6 +382,9 @@
+ unsigned air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
+                                        struct air_constant_value **out);
+ 
++/* What the module's function takes, as JSON (air_reflect.inc); free() it. NULL when there is no function. */
++char *air_reflect(const void *bitcode, size_t size);
++
+ /* What the module is, without translating it: the stage from its metadata
+  * (MESA_SHADER_NONE for visible functions, -1 when unknown) and the air.*
+  * functions it calls, NUL-separated in *calls.
 --- a/tools/mesa/air/air_private.h
 +++ b/tools/mesa/air/air_private.h
 @@ -44,6 +44,7 @@
@@ -1082,17 +1092,21 @@
     const struct air_type *pointee;   /* for sizes, and for loads without a type */
  };
  
-@@ -183,6 +184,9 @@
+@@ -183,6 +184,13 @@
      */
     nir_deref_instr **ret_fields;
     unsigned num_ret_fields;
 +   nir_variable *clip_out[8];     /* one scalar per clip distance */
 +   unsigned num_clip_out;
 +   struct hash_table *ptr_phis;   /* air_inst -> struct ptr_phi: pointers that change around a loop */
++   struct parked *parked;         /* pointers put into a thread's own memory (air_to_nir.c, park_pointer) */
++   struct park_copy *park_copies;
++   struct air_ptr *park_places;
++   unsigned num_parked, num_park_copies, num_park_places;
  
     /* What each module global resolves to, decided once (plan_globals) and
      * turned into a value in whichever function needs it (materialise_globals).
-@@ -246,6 +250,7 @@
+@@ -246,6 +254,7 @@
  nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
  
  /* the NIR type of an AIR type: bit size and components */
@@ -1100,6 +1114,14 @@
  unsigned air_nir_bit_size(struct air_ctx *c, const struct air_type *t);
  unsigned air_nir_components(const struct air_type *t);
  
+@@ -263,6 +272,7 @@
+                       unsigned align);
+ bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
+ struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
++bool air_park_copy(struct air_ctx *c, const struct air_ptr *dst, const struct air_ptr *src, uint32_t bytes);
+ 
+ /* air.* and llvm.* calls; the result is set on the instruction by the callee */
+ bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
 --- a/tools/mesa/air/air_to_nir.c
 +++ b/tools/mesa/air/air_to_nir.c
 @@ -132,6 +132,32 @@
@@ -1515,7 +1537,162 @@
     nir_def *x = air_get_ssa(c, in->operands[0]);
     nir_def *y = air_get_ssa(c, in->operands[1]);
     if (!x || !y)
-@@ -2555,7 +2805,7 @@
+@@ -2471,6 +2721,154 @@
+    return "a constant of an unknown kind";
+ }
+ 
++/* A pointer put into a thread's own memory. There it is two numbers: which place it points into (counted from 1) and the
++ * offset within. Which places a cell may hold is known while translating; a pointer read back that could be one of several
++ * becomes a choice between them. What cannot be followed is refused, never guessed. */
++struct parked {
++   uint32_t at;          /* the cell, in private memory */
++   unsigned place;       /* index into park_places */
++   bool fixed;           /* every store of this place put the same offset */
++   uint32_t offset;
++   bool read, read_fixed;
++};
++struct park_copy { uint32_t to, from, bytes; };
++
++static bool
++scratch_cell(const struct air_ptr *p, uint32_t *at)
++{
++   if (p->class != AIR_PTR_SCRATCH || (p->offset && !nir_src_is_const(nir_src_for_ssa(p->offset))))
++      return false;
++   *at = p->offset ? nir_src_as_uint(nir_src_for_ssa(p->offset)) : 0;
++   return true;
++}
++
++static bool
++park_add(struct air_ctx *c, uint32_t at, unsigned place, bool fixed, uint32_t offset)
++{
++   struct parked *known = NULL;
++   bool read = false;
++   for (unsigned i = 0; i < c->num_parked; i++) {
++      struct parked *p = &c->parked[i];
++      if (p->at != at && p->at < at + 8 && at < p->at + 8)
++         return air_error(c, "instruction: two pointers stored across each other");
++      if (p->at != at)
++         continue;
++      read |= p->read;
++      if (p->place == place)
++         known = p;
++   }
++   if (known && (!known->fixed || (fixed && offset == known->offset)))
++      return true;
++   if (known ? known->read_fixed : read)
++      return air_error(c, "instruction: a pointer in memory that changes after it was read");
++   if (known) {
++      known->fixed = false;
++   } else {
++      c->parked = reralloc(c->mem_ctx, c->parked, struct parked, c->num_parked + 1);
++      c->parked[c->num_parked++] = (struct parked){ .at = at, .place = place, .fixed = fixed, .offset = offset };
++   }
++   for (unsigned i = 0; i < c->num_park_copies; i++) {
++      const struct park_copy k = c->park_copies[i];
++      if (at >= k.from && at + 8 <= k.from + k.bytes && !park_add(c, k.to + (at - k.from), place, fixed, offset))
++         return false;
++   }
++   return true;
++}
++
++static bool
++park_pointer(struct air_ctx *c, const struct air_ptr *cell, const struct air_val *v)
++{
++   uint32_t at;
++   if (v->kind != AIR_VAL_PTR || v->ptr.class == AIR_PTR_ARGBUF || !scratch_cell(cell, &at))
++      return air_error(c, "instruction: a store of a pointer into memory, which this frontend has no address to write");
++   if (v->ptr.class == AIR_PTR_NONE)   /* null or undefined: never read through */
++      return true;
++   unsigned place;
++   for (place = 0; place < c->num_park_places; place++) {
++      const struct air_ptr *q = &c->park_places[place];
++      if (q->class == v->ptr.class && q->binding == v->ptr.binding && q->is_image == v->ptr.is_image)
++         break;
++   }
++   if (place == c->num_park_places) {
++      c->park_places = reralloc(c->mem_ctx, c->park_places, struct air_ptr, place + 1);
++      c->park_places[c->num_park_places++] = v->ptr;
++   }
++   const bool fixed = !v->ptr.offset || nir_src_is_const(nir_src_for_ssa(v->ptr.offset));
++   const uint32_t offset = fixed && v->ptr.offset ? nir_src_as_uint(nir_src_for_ssa(v->ptr.offset)) : 0;
++   if (!park_add(c, at, place, fixed, offset))
++      return false;
++   nir_def *off = v->ptr.offset ? nir_u2u32(&c->b, v->ptr.offset) : nir_imm_int(&c->b, 0);
++   return air_store_ptr(c, *cell, nir_vec2(&c->b, nir_imm_int(&c->b, place + 1), off), 4);
++}
++
++static struct air_val *
++unpark_pointer(struct air_ctx *c, const struct air_ptr *cell)
++{
++   static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++   uint32_t at;
++   struct air_val *v = NULL;
++   nir_def *which = NULL, *offset = NULL;
++   if (!scratch_cell(cell, &at)) {
++      air_error(c, "instruction: a pointer loaded from a place in private memory chosen at run time");
++      return NULL;
++   }
++   for (unsigned i = 0; i < c->num_parked; i++) {
++      struct parked *p = &c->parked[i];
++      if (p->at != at)
++         continue;
++      p->read = true;
++      p->read_fixed |= p->fixed;
++      struct air_ptr q = c->park_places[p->place];
++      if (!p->fixed && !offset && !(offset = air_load_ptr(c, air_ptr_add(c, *cell, nir_imm_int(&c->b, 4)), &u32, 4)))
++         return NULL;
++      q.offset = !p->fixed ? offset : p->offset || q.offset ? nir_imm_int(&c->b, p->offset) : NULL;
++      struct air_val *one = air_val_ptr(c, q);
++      if (v) {
++         if (!which && !(which = air_load_ptr(c, *cell, &u32, 4)))
++            return NULL;
++         v = air_val_ptr_select(c, nir_ieq_imm(&c->b, which, p->place + 1), one, v);
++      } else {
++         v = one;
++      }
++   }
++   if (!v)
++      air_error(c, "instruction: a pointer loaded from private memory where none was put");
++   return v;
++}
++
++/* the numbers are copied like any others; what they may stand for goes along, also for pointers stored later (a loop) */
++bool
++air_park_copy(struct air_ctx *c, const struct air_ptr *dst, const struct air_ptr *src, uint32_t bytes)
++{
++   struct park_copy k = { .bytes = bytes };
++   if (src->class != AIR_PTR_SCRATCH)
++      return true;
++   if (dst->class != AIR_PTR_SCRATCH || !scratch_cell(dst, &k.to) || !scratch_cell(src, &k.from))
++      return c->num_parked == 0 || air_error(c, "instruction: private memory with pointers in it copied where this cannot follow");
++   c->park_copies = reralloc(c->mem_ctx, c->park_copies, struct park_copy, c->num_park_copies + 1);
++   c->park_copies[c->num_park_copies++] = k;
++   for (unsigned i = 0; i < c->num_parked; i++) {
++      const struct parked p = c->parked[i];
++      if (p.at >= k.from && p.at + 8 <= k.from + bytes && !park_add(c, k.to + (p.at - k.from), p.place, p.fixed, p.offset))
++         return false;
++   }
++   return true;
++}
++
++/* a pointer's two numbers read as a number, to be put somewhere else: where it goes would not be known */
++static bool
++reads_parked(struct air_ctx *c, const struct air_ptr *p, const struct air_type *t)
++{
++   uint32_t at;
++   if (!c->num_parked || !scratch_cell(p, &at))
++      return false;
++   const uint64_t n = air_type_alloc_size(c->m, t);
++   for (unsigned i = 0; i < c->num_parked; i++)
++      if (c->parked[i].at < at + n && at < c->parked[i].at + 8)
++         return true;
++   return false;
++}
++
+ static bool
+ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+ {
+@@ -2555,7 +2953,7 @@
        nir_def *i = air_get_ssa(c, in->operands[1]);
        if (!v || !i)
           return false;
@@ -1524,7 +1701,12 @@
        return true;
     }
     case AIR_OP_INSERTELT: {
-@@ -2567,7 +2817,7 @@
+@@ -2564,10 +2962,12 @@
+       nir_def *i = air_get_ssa(c, in->operands[2]);
+       if (!v || !x || !i)
+          return false;
++      if (!nir_num_components_valid(v->num_components))
++         return air_error(c, "instruction: a vector of %u numbers", v->num_components);
        if (!nir_src_is_const(nir_src_for_ssa(i))) {
           /* each component compared against the index and selected: exact */
           air_set(c, &in->base,
@@ -1533,7 +1715,7 @@
           return true;
        }
        air_set(c, &in->base,
-@@ -2703,6 +2953,8 @@
+@@ -2703,6 +3103,8 @@
        }
        if (p->kind == AIR_VAL_PTR)
           note_unfolded_scratch_load(c, in, p->ptr);
@@ -1542,13 +1724,35 @@
        if (p->kind == AIR_VAL_PTR_CELL ||
            (p->kind == AIR_VAL_PTR_SELECT && in->base.type->kind == AIR_TYPE_POINTER)) {
           if (in->base.type->kind != AIR_TYPE_POINTER)
-@@ -2767,12 +3019,13 @@
-       if (val_is_pointerish(sv))
+@@ -2733,6 +3135,15 @@
+          air_set(c, &in->base, res);
+          return true;
+       }
++      if (p->ptr.class == AIR_PTR_SCRATCH && in->base.type->kind == AIR_TYPE_POINTER) {
++         struct air_val *res = unpark_pointer(c, &p->ptr);
++         if (!res)
++            return false;
++         air_set(c, &in->base, res);
++         return true;
++      }
++      if (reads_parked(c, &p->ptr, in->base.type))
++         return air_error(c, "instruction: a pointer in private memory read as a number");
+       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
+       if (!res)
+          return false;
+@@ -2764,15 +3175,18 @@
+          p->elems[0] = sv;
+          return true;
+       }
+-      if (val_is_pointerish(sv))
++      if (val_is_pointerish(sv) && p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a store of a pointer into memory, which this "
                               "frontend has no address to write");
 -      if (p->kind == AIR_VAL_PTR_SELECT)
 -         return air_error(c, "instruction: a store through a chosen pointer, which would "
 -                             "have to write both of them");
++      if (val_is_pointerish(sv))
++         return park_pointer(c, &p->ptr, sv);
 +      if (odd_int(in->operands[0]->type))
 +         return air_error(c, "instruction: a %u-bit integer stored into memory", odd_int(in->operands[0]->type));
        nir_def *v = air_get_ssa(c, in->operands[0]);
@@ -1559,7 +1763,7 @@
        if (p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a store to something that is not a pointer");
        shadow_store(c, in, p->ptr, v);
-@@ -2810,6 +3063,47 @@
+@@ -2810,6 +3224,47 @@
     return n;
  }
  
@@ -1607,7 +1811,7 @@
  static bool
  emit_return(struct air_ctx *c, const struct air_inst *in)
  {
-@@ -2832,20 +3126,8 @@
+@@ -2832,20 +3287,8 @@
         * their padding field exactly that way, so this is the normal case and
         * not a defect.
         */
@@ -1630,7 +1834,7 @@
     }
     if (c->ret_deref) {
        nir_def *d = air_get_ssa(c, in->operands[0]);
-@@ -2863,9 +3145,18 @@
+@@ -2863,9 +3306,18 @@
        for (unsigned i = 0; i < v->num_elems; i++) {
           if (!c->outputs[i].var)
              return air_error(c, "interface: field %u of the result has no output", i);
@@ -1650,7 +1854,7 @@
                         BITFIELD_MASK(v->elems[i]->def->num_components));
        }
        return true;
-@@ -2874,7 +3165,8 @@
+@@ -2874,7 +3326,8 @@
        return air_error(c, "instruction: a returned value that is not a number");
     if (!c->num_outputs || !c->outputs[0].var)
        return air_error(c, "interface: a returned value with no output");
@@ -1660,28 +1864,28 @@
     return true;
  }
  
-@@ -2957,50 +3249,53 @@
+@@ -2957,50 +3410,53 @@
  
  /* Sweet: an array/struct argument passed with values, one NIR parameter per
   * SSA leaf (translate_callee decided it is no parameter of its own). */
 +static unsigned val_count_leaves(struct air_ctx *c, const struct air_val *v);
++static bool
++arg_is_flat(struct air_ctx *c, struct air_val **argv, const bool *is_param, unsigned i)
++{
++   return argv && argv[i] && !is_param[i] && val_count_leaves(c, argv[i]);
++}
++
++/* A pointer whose place the translator does not know yet: its byte offset is a value of the caller. */
  static bool
 -arg_is_flat(const struct air_function *f, struct air_val **argv, const bool *is_param,
 -            unsigned i)
-+arg_is_flat(struct air_ctx *c, struct air_val **argv, const bool *is_param, unsigned i)
++ptr_offset_is_value(struct air_ctx *c, const struct air_ptr *ptr)
  {
 -   const struct air_type *at = f->args[i].type;
 -   return argv && argv[i] && !is_param[i] && at &&
 -          (at->kind == AIR_TYPE_ARRAY || at->kind == AIR_TYPE_STRUCT) &&
 -          argv[i]->kind == AIR_VAL_AGG && !val_holds_ptr(argv[i]) &&
 -          !val_carries_nothing(argv[i]);
-+   return argv && argv[i] && !is_param[i] && val_count_leaves(c, argv[i]);
-+}
-+
-+/* A pointer whose place the translator does not know yet: its byte offset is a value of the caller. */
-+static bool
-+ptr_offset_is_value(struct air_ctx *c, const struct air_ptr *ptr)
-+{
 +   uint64_t k;
 +   return ptr->offset && !fold_scalar(c, ptr->offset, &k);
  }
@@ -1737,7 +1941,7 @@
  static struct air_val *
  load_leaves(struct air_ctx *c, struct air_val *v, unsigned *pidx)
  {
-@@ -3008,6 +3303,24 @@
+@@ -3008,6 +3464,24 @@
        return NULL;
     if (v->kind == AIR_VAL_SSA)
        return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
@@ -1762,7 +1966,7 @@
     if (v->kind != AIR_VAL_AGG)
        return v;   /* NONE: no def of the caller in it */
     struct air_val *r = air_val_agg(c, v->num_elems);
-@@ -3017,18 +3330,17 @@
+@@ -3017,18 +3491,17 @@
  }
  
  static void
@@ -1788,7 +1992,7 @@
  }
  
  /* A function of the module, translated as a nir_function so that
-@@ -3073,22 +3385,7 @@
+@@ -3073,22 +3546,7 @@
         */
        bool ptr = argv && argv[i] && (argv[i]->kind == AIR_VAL_PTR ||
                                       val_holds_ptr(argv[i]));
@@ -1812,7 +2016,7 @@
        const struct air_type *at = f->args[i].type;
        if (!ptr && at && (at->kind == AIR_TYPE_ARRAY || at->kind == AIR_TYPE_STRUCT)) {
           if (!argv || !argv[i] ||
-@@ -3125,18 +3422,22 @@
+@@ -3125,18 +3583,22 @@
      * a number belongs", which was emit_return inside the callee asking for the
      * returned struct as a register.
      */
@@ -1840,7 +2044,7 @@
     nir_function *fn = nir_function_create(c->nir, f->base.name ? f->base.name : "callee");
     fn->num_params = nparams;
     fn->params = rzalloc_array(c->nir, nir_parameter, MAX2(nparams, 1));
-@@ -3145,14 +3446,12 @@
+@@ -3145,14 +3607,12 @@
     unsigned idx = 0;
     const struct glsl_type *ret_glsl = NULL;
     if (ret_struct) {
@@ -1857,7 +2061,7 @@
           };
        }
     } else if (has_ret) {
-@@ -3166,8 +3465,8 @@
+@@ -3166,8 +3626,8 @@
     }
     for (unsigned i = 0; i < f->num_args; i++) {
        if (!is_param[i]) {
@@ -1868,7 +2072,7 @@
           continue;
        }
        const struct air_type *at = f->args[i].type;
-@@ -3188,7 +3487,7 @@
+@@ -3188,7 +3648,7 @@
     nir_builder saved_b = c->b;
     const struct air_function *saved_fn = c->fn;
     struct hash_table *sv = c->values, *sb = c->blocks,
@@ -1877,7 +2081,7 @@
     nir_deref_instr *saved_ret = c->ret_deref;
     nir_deref_instr **saved_ret_fields = c->ret_fields;
     unsigned saved_num_ret_fields = c->num_ret_fields;
-@@ -3203,6 +3502,7 @@
+@@ -3203,6 +3663,7 @@
     c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
     c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
     c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
@@ -1885,7 +2089,7 @@
     c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
     /* as for the entry point: this translator emits an unstructured CFG with
      * nir_goto, and nir_goto_if asserts on a structured impl. A new impl is
-@@ -3223,18 +3523,13 @@
+@@ -3223,18 +3684,13 @@
      * call's source at inline time and nir_opt_deref removes the cast afterwards.
      */
     if (ret_struct) {
@@ -1909,7 +2113,7 @@
     } else if (has_ret) {
        c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
                                            nir_var_function_temp, ret_glsl, 0);
-@@ -3242,20 +3537,7 @@
+@@ -3242,20 +3698,7 @@
     unsigned pidx = nret;
     for (unsigned i = 0; i < f->num_args && ok; i++) {
        if (!is_param[i]) {
@@ -1931,7 +2135,7 @@
           continue;
        }
        air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
-@@ -3269,6 +3551,7 @@
+@@ -3269,6 +3712,7 @@
     c->blocks = sb;
     c->phi_cursors = sp;
     c->phi_regs = sr;
@@ -1939,7 +2143,7 @@
     c->const_cursor = saved_consts;
     c->edges = saved_edges;
     c->ret_deref = saved_ret;
-@@ -3322,7 +3605,9 @@
+@@ -3322,7 +3766,9 @@
  
     const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
     bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
@@ -1950,7 +2154,7 @@
  
     nir_variable *tmp = NULL;
     /* One local per member for a struct return, in the member order
-@@ -3331,16 +3616,12 @@
+@@ -3331,16 +3777,12 @@
      * same thing an extractvalue of an undef field already reads.
      */
     nir_variable **fields = ret_struct ?
@@ -1970,7 +2174,7 @@
           call->params[idx++] =
              nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
        }
-@@ -3351,8 +3632,8 @@
+@@ -3351,8 +3793,8 @@
     /* operand 0 is the callee; the arguments follow it */
     for (unsigned i = 0; i < f->num_args; i++) {
        if (!is_param[i]) {
@@ -1981,7 +2185,7 @@
           continue;
        }
        nir_def *a = air_get_ssa(c, in->operands[i + 1]);
-@@ -3364,11 +3645,8 @@
+@@ -3364,11 +3806,8 @@
     nir_builder_instr_insert(&c->b, &call->instr);
  
     if (ret_struct) {
@@ -1995,7 +2199,7 @@
     } else if (has_ret) {
        air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
     }
-@@ -3586,6 +3864,136 @@
+@@ -3586,6 +4025,136 @@
   * a missing operand from a reachable block is a refusal and only an edge the
   * entry cannot reach at all is passed over.
   */
@@ -2132,7 +2336,7 @@
  static bool
  resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in,
                      const struct air_edges *edges)
-@@ -3596,21 +4004,10 @@
+@@ -3596,21 +4165,10 @@
            !edge_possible(edges, in->targets[k]->index, in->parent->index))
           continue;
        struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
@@ -2158,7 +2362,7 @@
     }
     if (!first)
        return air_error(c, "instruction: a phi of pointers with no reachable operand");
-@@ -3843,7 +4240,8 @@
+@@ -3843,7 +4401,8 @@
           if (in->op != AIR_OP_PHI)
              continue;
           struct hash_entry *re = _mesa_hash_table_search(c->phi_regs, in);
@@ -2168,7 +2372,7 @@
              continue; /* a phi in an unreachable block, or one of pointers */
           for (unsigned k = 0; k < in->num_operands; k++) {
              struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
-@@ -3852,6 +4250,18 @@
+@@ -3852,6 +4411,18 @@
              if (!edge_possible(&edges, in->targets[k]->index, bi))
                 continue; /* an edge the function constants rule out */
              c->b.cursor = *(nir_cursor *)ce->data;
@@ -2187,7 +2391,7 @@
              nir_def *val = air_get_ssa(c, in->operands[k]);
              if (!val)
                 return false;
-@@ -4201,6 +4611,7 @@
+@@ -4201,6 +4772,7 @@
     c.blocks = _mesa_pointer_hash_table_create(ctx);
     c.phi_cursors = _mesa_pointer_hash_table_create(ctx);
     c.phi_regs = _mesa_pointer_hash_table_create(ctx);
@@ -2195,7 +2399,7 @@
     c.num_params = fn->num_args;
     c.params = rzalloc_array(ctx, struct air_val *, MAX2(c.num_params, 1));
  
-@@ -4333,6 +4744,8 @@
+@@ -4333,6 +4905,8 @@
      * point, which every consumer of this NIR assumes.
      */
     if (_mesa_hash_table_num_entries(c.fns)) {
@@ -2204,7 +2408,7 @@
        NIR_PASS(_, c.nir, nir_inline_functions);
        NIR_PASS(_, c.nir, nir_opt_deref);
        nir_remove_non_entrypoints(c.nir);
-@@ -4344,6 +4757,7 @@
+@@ -4344,6 +4918,7 @@
     }
  
     drop_unread_scratch(c.nir);
@@ -2212,6 +2416,12 @@
     nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));
  
     if (info) {
+@@ -4402,3 +4977,5 @@
+       *error = NULL;
+    return c.nir;
+ }
++
++#include "air_reflect.inc"
 --- a/tools/mesa/air/air_intrinsics.c
 +++ b/tools/mesa/air/air_intrinsics.c
 @@ -179,6 +179,66 @@
@@ -2360,7 +2570,7 @@
     } else if (!strcmp(op, "fast_exp10") || !strcmp(op, "exp10")) {
        r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], 3.321928094887362)); /* log2(10) */
     } else if (!strcmp(op, "fast_log") || !strcmp(op, "log")) {
-@@ -489,7 +621,9 @@
+@@ -489,10 +621,12 @@
     } else if (!strcmp(op, "popcount")) {
        r = nir_bit_count(&c->b, a[0]);
     } else if (!strcmp(op, "clz")) {
@@ -2370,7 +2580,11 @@
 +      r = nir_u2uN(&c->b, r, a[0]->bit_size);
     } else if (!strcmp(op, "ctz")) {
        /* Metal's ctz returns the type's width when the value is zero */
-       nir_def *lsb = nir_find_lsb(&c->b, a[0]);
+-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
++      nir_def *lsb = nir_u2uN(&c->b, nir_find_lsb(&c->b, a[0]), a[0]->bit_size);
+       r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
+                     nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+    } else if (!strcmp(op, "reverse_bits")) {
 @@ -704,10 +838,27 @@
      * can make a wrong compare-exchange show, and an atomic that is only
      * compiled is the one kind this project will not claim.
@@ -2460,6 +2674,26 @@
     if (!strcmp(op, "quad_shuffle_xor")) {
        /* quad_shuffle_xor(data, mask) hands each lane the value of the lane
         * whose number is its own exclusive-ored with the mask. Within a quad
+@@ -1079,8 +1280,8 @@
+ static bool
+ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+ {
+-   if (!strncmp(name, "llvm.lifetime.", 14))
+-      return true; /* scope markers: nothing to emit */
++   if (!strncmp(name, "llvm.lifetime.", 14) || !strcmp(name, "llvm.assume"))
++      return true; /* scope markers and hints for the optimizer: nothing to emit */
+    if (!strncmp(name, "llvm.memcpy.", 12)) {
+       /* a copy between two of our pointers, of a constant length */
+       struct air_val *dst = air_get(c, in->operands[1]);
+@@ -1105,7 +1306,7 @@
+          if (!v || !air_store_ptr(c, d, v, 4))
+             return false;
+       }
+-      return true;
++      return air_park_copy(c, &dst->ptr, &src->ptr, bytes);
+    }
+    if (!strncmp(name, "llvm.memset.", 12)) {
+       struct air_val *dst = air_get(c, in->operands[1]);
 @@ -1530,6 +1731,25 @@
     if (!is_float)
        coord = nir_u2u32(&c->b, coord);
@@ -2704,15 +2938,17 @@
  /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
   * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
   * refuses a depth texture through it by name, so a caller that wants to know what a depth
-@@ -939,6 +953,7 @@
+@@ -938,7 +952,9 @@
+ 			length:(NSUInteger)length;
  @end
  
++#include "SweetNativeReflection.inc"
  #include "SweetNativeLibrary.inc"
 +#include "SweetNative3D.inc"
  
  static void (*native_layer_set_format)(id,SEL,NSUInteger);
  static void native_layer_format(id self,SEL sel,NSUInteger format)
-@@ -1037,8 +1052,47 @@
+@@ -1037,8 +1053,47 @@
      if(!path){if(error)*error=native_error("bundle has no default.metallib");return nil;}
      return [self newLibraryWithFile:path error:error];
  }
@@ -2762,7 +2998,7 @@
  }
  - (struct rwa_device *)mesaDevice
  { NATIVE_OBJECT_LOCK; 
-@@ -1100,6 +1154,10 @@
+@@ -1100,6 +1155,10 @@
  		    (at = strstr(args, "metal_profile=")) != NULL && (at == args || at[-1] == ' ')) {
  			profile = (NSUInteger)strtoul(at + strlen("metal_profile="), NULL, 10);
  		}
@@ -2773,7 +3009,7 @@
  		rw_print("feature profile %lu, which is what Metal reads this device's "
  		         "whole capability surface out of (metal_profile= to change it; 0 claims Apple1 "
  		         "alone, 1 adds Apple2, which is the lowest rung MPS asks about)\n",
-@@ -1153,24 +1211,25 @@
+@@ -1153,24 +1212,25 @@
  	id vertex = [descriptor vertexFunction];
  	id fragment = [descriptor fragmentFunction];
  
@@ -2806,7 +3042,7 @@
  
  	/*
  	 * THE COLOUR ATTACHMENTS, each one's format AND ITS BLEND STATE.
-@@ -1336,7 +1395,7 @@
+@@ -1336,7 +1396,7 @@
  	    vertex_air != nil ? [vertex_air bytes] : NULL,
  	    vertex_air != nil ? [vertex_air length] : 0,
  	    vertex != nil ? [[vertex name] UTF8String] : NULL,
@@ -2815,7 +3051,7 @@
  	    &shape, &info, why, sizeof(why));
  
  	if (render == NULL) {
-@@ -1359,7 +1418,7 @@
+@@ -1359,7 +1419,7 @@
  		rw_blend_result(info.blend_enabled_mask, info.color_write_masks);
  	}
  	native_drawlog_remember(render, [[descriptor label] UTF8String],
@@ -2824,7 +3060,21 @@
  	return [[SweetNativeMetalRenderPipeline alloc] initWithRedwoodDevice:self
  								 render:render
  								   info:&info
-@@ -1563,6 +1622,21 @@
+@@ -1372,10 +1432,11 @@
+ 				     error:(NSError **)error
+ { NATIVE_OBJECT_LOCK; 
+ 	(void)options;
++	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+ 	if (reflection != NULL) {
+-		*reflection = nil;   /* reflection is Metal's compiler's, and ours is nil */
++		*reflection = sweet_render_reflection(state, descriptor);   /* SweetNativeReflection.inc */
+ 	}
+-	return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
++	return state;
+ }
+ 
+ /*
+@@ -1563,6 +1624,21 @@
  		rw_print("%s\n", why);
  		return nil;
  	}
@@ -2846,7 +3096,7 @@
  	return [[SweetNativeMetalTexture alloc] initWithRedwoodDevice:self
  							 texture:texture
  							   shape:&shape];
-@@ -1592,6 +1666,7 @@
+@@ -1592,6 +1668,7 @@
  		.normalized_coordinates = [descriptor normalizedCoordinates] ? 1 : 0,
  		.lod_min = [descriptor lodMinClamp],
  		.lod_max = [descriptor lodMaxClamp],
@@ -2854,7 +3104,50 @@
  	};
  	struct rwa_sampler *sampler = mesa.sampler_create(_mesa, &state, why, sizeof(why));
  
-@@ -2096,7 +2171,11 @@
+@@ -1885,11 +1962,12 @@
+ 				      error:(NSError **)error
+ { NATIVE_OBJECT_LOCK; 
+ 	(void)options;
++	id state = [self pipelineForFunction:[descriptor computeFunction] descriptor:descriptor
++				      error:error];
+ 	if (reflection != NULL) {
+-		*reflection = nil;   /* reflection needs Metal's compiler; saying nil is honest */
++		*reflection = sweet_compute_reflection(state, [descriptor computeFunction]);
+ 	}
+-	return [self pipelineForFunction:[descriptor computeFunction] descriptor:descriptor
+-				  error:error];
++	return state;
+ }
+ 
+ - (id)newComputePipelineStateWithDescriptor:(id)descriptor error:(NSError **)error
+@@ -1902,6 +1980,26 @@
+  * re-sends to self, so overriding it is not strictly needed -- but a descriptor is what the
+  * pipeline state's base class demands, and making one here keeps the three entry points
+  * reaching the same code with the same arguments. */
++- (id)newComputePipelineStateWithFunction:(id)function options:(NSUInteger)options reflection:(id *)reflection error:(NSError **)error
++{ NATIVE_OBJECT_LOCK; 
++	(void)options;
++	id state = [self newComputePipelineStateWithFunction:function error:error];
++	if (reflection != NULL) {
++		*reflection = sweet_compute_reflection(state, function);
++	}
++	return state;
++}
++- (void)newComputePipelineStateWithFunction:(id)function options:(NSUInteger)options
++			  completionHandler:(void (^)(id, id, NSError *))handler
++{ NATIVE_OBJECT_LOCK; 
++	NSError *error = nil;
++	id reflection = nil;
++	id state = [self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
++	if (handler != NULL) {
++		handler(state, reflection, error);
++	}
++	[state release];
++}
+ /* The same hole on the compute side, and the same reason. */
+ - (void)newComputePipelineStateWithFunction:(id)function
+ 			  completionHandler:(void (^)(id, NSError *))handler
+@@ -2096,7 +2194,11 @@
   * both, and without it that forward would die on an unrecognized selector naming OUR
   * class (docs/metal.md 10.1's trap).
   */
@@ -2867,7 +3160,7 @@
  - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
  			     pixelFormat:(NSUInteger)format
  			     sampleCount:(NSUInteger)samples
-@@ -2128,22 +2207,33 @@
+@@ -2128,22 +2230,33 @@
  
  /* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
   * contract allows nil and a zero size-and-align, so these decline rather than lie. */
@@ -2909,7 +3202,7 @@
  /*
   * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
   * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
-@@ -2380,6 +2470,8 @@
+@@ -2380,6 +2493,8 @@
  @end
  
  @implementation SweetNativeMetalBuffer
@@ -2918,7 +3211,7 @@
  
  + (void)load
  { NATIVE_OBJECT_LOCK; 
-@@ -2541,6 +2633,8 @@
+@@ -2541,6 +2656,8 @@
  @end
  
  @implementation SweetNativeMetalTexture
@@ -2927,7 +3220,7 @@
  
  - (void)nativeAttachSurface:(void *)surface { NATIVE_OBJECT_LOCK; 
      if(_nativeSurface)CFRelease(_nativeSurface);
-@@ -2589,8 +2683,14 @@
+@@ -2589,8 +2706,14 @@
  		mesa.texture_destroy(_texture);
  	}
      if(_nativeSurface)CFRelease(_nativeSurface);
@@ -2942,7 +3235,7 @@
  
  - (struct rwa_texture *)mesaTexture { NATIVE_OBJECT_LOCK;  return _texture; }
  
-@@ -2606,9 +2706,9 @@
+@@ -2606,9 +2729,9 @@
  - (NSUInteger)usage                { NATIVE_OBJECT_LOCK;  return _shape.usage; }
  - (BOOL)isFramebufferOnly          { NATIVE_OBJECT_LOCK;  return NO; }
  - (BOOL)allowGPUOptimizedContents  { NATIVE_OBJECT_LOCK;  return NO; }
@@ -2955,7 +3248,7 @@
  - (id)buffer                       { NATIVE_OBJECT_LOCK;  return nil; }
  - (NSUInteger)bufferOffset         { NATIVE_OBJECT_LOCK;  return 0; }
  - (NSUInteger)bufferBytesPerRow    { NATIVE_OBJECT_LOCK;  return 0; }
-@@ -2652,10 +2752,14 @@
+@@ -2652,10 +2775,14 @@
  	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
  			     (unsigned)region.size.depth };
  
@@ -2972,7 +3265,7 @@
  	}
  }
  
-@@ -2681,10 +2785,13 @@
+@@ -2681,10 +2808,13 @@
  	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
  			     (unsigned)region.size.depth };
  
@@ -2988,7 +3281,7 @@
  	}
  }
  
-@@ -2723,7 +2830,37 @@
+@@ -2723,7 +2853,37 @@
  /* A view of a texture is another texture over the same memory, and the compiler library has
   * no call for that yet; nil is the honest answer, and it is better than a view that aliases
   * nothing. */
@@ -3027,7 +3320,7 @@
  
  /*
   * THE REST OF WHAT <MTLTexture>, <MTLTextureSPI>, <MTLResource> AND <MTLResourceSPI>
-@@ -2800,13 +2937,7 @@
+@@ -2800,13 +2960,7 @@
  		}
  		rw_print("texture view refused by the backend: %s\n", vwhy);
  	}
@@ -3042,7 +3335,7 @@
  }
  - (id)newTextureViewWithPixelFormat:(NSUInteger)format
  			textureType:(NSUInteger)type
-@@ -2814,7 +2945,9 @@
+@@ -2814,7 +2968,9 @@
  			     slices:(NSRange)slices
  			    swizzle:(MTLTextureSwizzleChannels)swizzle
  { NATIVE_OBJECT_LOCK; 
@@ -3053,7 +3346,7 @@
  	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
  					    slices:slices];
  }
-@@ -2832,6 +2965,7 @@
+@@ -2832,6 +2988,7 @@
   * as red. MTLTextureSwizzleChannelsDefault is that same quadruple. */
  - (MTLTextureSwizzleChannels)swizzle
  { NATIVE_OBJECT_LOCK; 
@@ -3061,7 +3354,7 @@
  	return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
  					     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
  }
-@@ -3143,8 +3277,16 @@
+@@ -3143,8 +3300,16 @@
      [pipeline release];[render release];[depth release];[depthStencilState release];[indexBuffer release];
      for(unsigned i=0;i<8;i++)[color[i] release];
      for(unsigned i=0;i<RW_MAX_BUFFERS;i++){[vertexBuffers[i] release];[buffers[i] release];[textures[i] release];[samplers[i] release];}
@@ -3078,7 +3371,7 @@
  @end
  
  /*
-@@ -3493,7 +3635,18 @@
+@@ -3493,7 +3658,18 @@
  };
  
  static id native_blit_encoder_new(id commandBuffer);
@@ -3097,7 +3390,7 @@
  	SweetNativeMetalCommandQueue *_queue;
  	NSMutableArray *_work;
  	NSError *_error;
-@@ -3595,6 +3748,7 @@
+@@ -3595,6 +3771,7 @@
  { NATIVE_OBJECT_LOCK; 
  	[self redwoodReturnSlot];
  	[_work release];
@@ -3105,7 +3398,7 @@
  	[_error release];
  	[_scheduled release];
  	[_completed release];
-@@ -3620,15 +3774,14 @@
+@@ -3620,15 +3797,14 @@
  		rw_print("a render pass needs a descriptor\n");
  		return nil;
  	}
@@ -3123,7 +3416,7 @@
  }
  
  /* The rest of what MTLCommandBuffer requires of a driver. Each declines rather than being
-@@ -3638,8 +3791,48 @@
+@@ -3638,8 +3814,48 @@
  - (id)blitCommandEncoderWithDescriptor:(id)descriptor { NATIVE_OBJECT_LOCK;  (void)descriptor; return native_blit_encoder_new(self); }
  - (id)resourceStateCommandEncoder { NATIVE_OBJECT_LOCK;  return nil; }
  - (id)accelerationStructureCommandEncoder { NATIVE_OBJECT_LOCK;  return nil; }
@@ -3174,7 +3467,7 @@
  
  - (id)computeCommandEncoderWithDispatchType:(NSUInteger)type
  { NATIVE_OBJECT_LOCK; 
-@@ -3653,19 +3846,27 @@
+@@ -3653,19 +3869,27 @@
  }
  - (void)recordWork:(SweetNativeMetalWork *)work
  { NATIVE_OBJECT_LOCK; 
@@ -3205,7 +3498,7 @@
      if(_status==RW_CB_ERROR){[self redwoodReturnSlot];[self redwoodDeliverHandlers];return;}
      if(_status>=RW_CB_COMMITTED){[self failWith:"command buffer committed twice"];return;}
      _status = RW_CB_COMMITTED;
-@@ -3682,6 +3883,16 @@
+@@ -3682,6 +3906,16 @@
              case 2: brc=rwa_generate_mipmaps(md,[work->color[0] mesaTexture],why,sizeof why);break;
              case 3: brc=rwa_copy_buffer(md,[work->color[0] mesaBuffer],work->blitSrcOffset,[work->color[1] mesaBuffer],
                                          work->blitDstOffset,work->blitBytes,why,sizeof why);break;
@@ -3222,7 +3515,7 @@
              case 4: brc=rwa_fill_buffer(md,[work->color[0] mesaBuffer],work->blitDstOffset,work->blitBytes,work->blitValue,why,sizeof why);break;
              }
              if(brc){rw_print("the blit failed: %s\n",why);[self failWith:why];goto done;}
-@@ -3703,7 +3914,8 @@
+@@ -3703,7 +3937,8 @@
              if(rwa_clear([[_queue device] mesaDevice],targets,work->colorCount,work->nativeClearMask,
                           work->nativeClearColors,[work->depth mesaTexture],
                           work->clearsDepth?&work->clearDepth:NULL,work->clearsStencil?&work->clearStencil:NULL,
@@ -3232,7 +3525,7 @@
          }
          if(work->nativeClearOnly)continue;
  		if (work->render != nil) {
-@@ -3744,6 +3956,15 @@
+@@ -3744,6 +3979,15 @@
  			.threadgroup_bytes = work->threadgroupBytes,
  		};
  
@@ -3248,7 +3541,7 @@
  		/* rwa_dispatch_buffers when the library has it, which is the same call with
  		 * Metal's offsets passed as well; a library too old to have it is used
  		 * through rwa_dispatch, and then a kernel with a set is refused by name
-@@ -3803,6 +4024,8 @@
+@@ -3803,6 +4047,8 @@
  	struct rwa_buffer *fragment_buffers[RW_MAX_BUFFERS] = { NULL };
  	struct rwa_texture *fragment_textures[RW_MAX_BUFFERS] = { NULL };
  	struct rwa_sampler *fragment_samplers[RW_MAX_BUFFERS] = { NULL };
@@ -3257,7 +3550,7 @@
  	/* and Metal's own table for each stage: the same entries as the arrays above with
  	 * the OFFSET beside each, which rwa_bindings has nowhere to put. One array for
  	 * both of the things an offset means -- which encoding of an argument buffer, and
-@@ -3884,6 +4107,10 @@
+@@ -3884,6 +4130,10 @@
  	for (unsigned i = 0; i < work->samplerCount; i++) {
  		fragment_samplers[i] = [work->samplers[i] mesaSampler];
  	}
@@ -3268,7 +3561,7 @@
  	struct rwa_draw draw = {
  		.color = color,
  		.color_count = work->colorCount,
-@@ -3899,7 +4126,9 @@
+@@ -3899,7 +4149,9 @@
  		.depth_stencil = [work->depthStencilState mesaDepthStencil],
  		.stencil_reference = { work->stencilReference[0], work->stencilReference[1] },
  		.depth_range = work->hasDepthRange ? work->depthRange : NULL,
@@ -3279,7 +3572,7 @@
  		/* and the streams the layout fetches from, at Metal's own indices with
  		 * Metal's own offsets; the count is what the library needs covered, which
  		 * is the highest index the pipeline fetches from plus one. */
-@@ -3943,8 +4172,18 @@
+@@ -3943,8 +4195,18 @@
          .native_viewport={work->nativeViewport[0],work->nativeViewport[1],work->nativeViewport[2],work->nativeViewport[3]},
          .native_scissor={work->nativeScissor[0],work->nativeScissor[1],work->nativeScissor[2],work->nativeScissor[3]},
          .native_blend={work->nativeBlend[0],work->nativeBlend[1],work->nativeBlend[2],work->nativeBlend[3]},
@@ -3298,7 +3591,7 @@
  	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
  		snprintf(why, size, "the index buffer of this draw did not come from the "
  		         "compiler library, so there is nothing to read the indices out of");
-@@ -4098,6 +4337,7 @@
+@@ -4098,6 +4360,7 @@
          _scheduled=nil;completed=all;
      }
      _completed=nil;_nativePending=NO;
@@ -3306,7 +3599,7 @@
      if(rc)[self failWith:why];
      else if(_status!=RW_CB_ERROR)_status=RW_CB_COMPLETED;
      *queue=[_queue redwoodCompletionQueue];
-@@ -4107,6 +4347,7 @@
+@@ -4107,6 +4370,7 @@
  
  - (void)redwoodDeliverHandlers
  { NATIVE_OBJECT_LOCK; 
@@ -3314,7 +3607,7 @@
  	NSArray *scheduled = _scheduled;
  	NSArray *completed = _nativePending ? nil : _completed;
      /* 26b8 flicker: kept for the completion thread, which delivers them after the fence (native_late_scheduled) */
-@@ -4208,6 +4449,14 @@
+@@ -4208,6 +4472,14 @@
      float _nativeClearColors[8][4];
      unsigned _nativeDiscardLoad, _nativeDiscardStore, _nativeOwnTargets;
      unsigned _nativeColorLevel[8], _nativeColorLayer[8];   /* 26c */
@@ -3329,7 +3622,7 @@
  	id _vertexBuffers[RW_MAX_BUFFERS];
  	NSUInteger _vertexBufferOffsets[RW_MAX_BUFFERS];
  	id _fragmentBuffers[RW_MAX_BUFFERS];
-@@ -4219,14 +4468,15 @@
+@@ -4219,14 +4491,15 @@
  	BOOL _complained;
  }
  
@@ -3347,7 +3640,7 @@
  
  	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
  	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
-@@ -4238,7 +4488,7 @@
+@@ -4238,7 +4511,7 @@
  		if (texture == nil) {
  			continue;
  		}
@@ -3356,7 +3649,7 @@
          {
              const bool surface=[(id<MTLTexture>)texture iosurface]!=NULL || [(id<MTLTexture>)texture parentTexture]!=nil;
              const NSUInteger la=[attachment loadAction],sa=[attachment storeAction];
-@@ -4251,29 +4501,11 @@
+@@ -4251,29 +4524,11 @@
  		_nativeColorLayer[i] = (unsigned)([texture textureType] == MTLTextureType3D ? [attachment depthPlane]
  		                                                                         : [attachment slice]);
  		_colorCount = i + 1;
@@ -3391,7 +3684,7 @@
  		if ([attachment loadAction] == MTLLoadActionClear) {
  			MTLClearColor c = [attachment clearColor];
  
-@@ -4310,11 +4542,19 @@
+@@ -4310,11 +4565,19 @@
  	id stex = [sa texture];
  
  	if (ztex != nil && stex != nil && ztex != stex) {
@@ -3416,7 +3709,7 @@
  		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
  			_clearDepth = (float)[za clearDepth];
  			_clearsDepth = YES;
-@@ -4329,7 +4569,18 @@
+@@ -4329,7 +4592,18 @@
  
  - (id)device { NATIVE_OBJECT_LOCK;  return [_commandBuffer device]; }
  
@@ -3436,7 +3729,7 @@
  
  /*
   * One table, two meanings, and the offset is no longer thrown away.
-@@ -4350,7 +4601,7 @@
+@@ -4350,7 +4624,7 @@
  		_complained = YES;
  		return;
  	}
@@ -3445,7 +3738,7 @@
  	_vertexBufferOffsets[index] = offset;
  	if (index + 1 > _vertexBufferCount) {
  		_vertexBufferCount = (unsigned)index + 1;
-@@ -4377,7 +4628,7 @@
+@@ -4377,7 +4651,7 @@
  		_complained = YES;
  		return;
  	}
@@ -3454,7 +3747,7 @@
  	_fragmentBufferOffsets[index] = offset;
  	if (index + 1 > _fragmentBufferCount) {
  		_fragmentBufferCount = (unsigned)index + 1;
-@@ -4407,7 +4658,7 @@
+@@ -4407,7 +4681,7 @@
  	if (index >= RW_MAX_BUFFERS) {
  		return;
  	}
@@ -3463,7 +3756,7 @@
  	if (index + 1 > _fragmentTextureCount) {
  		_fragmentTextureCount = (unsigned)index + 1;
  	}
-@@ -4418,7 +4669,7 @@
+@@ -4418,7 +4692,7 @@
  	if (index >= RW_MAX_BUFFERS) {
  		return;
  	}
@@ -3472,7 +3765,7 @@
  	if (index + 1 > _fragmentSamplerCount) {
  		_fragmentSamplerCount = (unsigned)index + 1;
  	}
-@@ -4449,9 +4700,9 @@
+@@ -4449,9 +4723,9 @@
      if(r.x>UINT32_MAX||r.y>UINT32_MAX||r.width>UINT32_MAX||r.height>UINT32_MAX){[_commandBuffer failWith:"scissor exceeds 32-bit range"];return;}
      _nativeScissor[0]=r.x;_nativeScissor[1]=r.y;_nativeScissor[2]=r.width;_nativeScissor[3]=r.height;_nativeFlags|=2;
  }
@@ -3485,7 +3778,7 @@
  
  /* The depth/stencil state, recorded like the pipeline state: nothing runs at encode time,
   * so what a draw tests against is whatever was bound when that draw was encoded. A state
-@@ -4465,7 +4716,7 @@
+@@ -4465,7 +4739,7 @@
  		         class_getName(object_getClass(state)));
  		state = nil;
  	}
@@ -3494,7 +3787,7 @@
  }
  - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
  { NATIVE_OBJECT_LOCK; 
-@@ -4544,6 +4795,12 @@
+@@ -4544,6 +4818,12 @@
      memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);
      memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);
      memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);
@@ -3507,7 +3800,7 @@
      _nativeClearMask=0;_clears=NO;_clearsDepth=NO;_clearsStencil=NO;
  	work->primitive = (unsigned)primitive;
  	work->vertexStart = (unsigned)start;
-@@ -4656,26 +4913,31 @@
+@@ -4656,26 +4936,31 @@
  
  - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
  { NATIVE_OBJECT_LOCK; 
@@ -3544,7 +3837,7 @@
  }
  - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range
  { NATIVE_OBJECT_LOCK; 
-@@ -4786,9 +5048,11 @@
+@@ -4786,9 +5071,11 @@
  	indirectBuffer:(id)indirectBuffer
    indirectBufferOffset:(NSUInteger)offset
  { NATIVE_OBJECT_LOCK; 
@@ -3559,7 +3852,7 @@
  }
  - (void)drawIndexedPrimitives:(NSUInteger)primitive
  		    indexType:(NSUInteger)type
-@@ -4797,8 +5061,11 @@
+@@ -4797,8 +5084,11 @@
  	       indirectBuffer:(id)indirectBuffer
  	 indirectBufferOffset:(NSUInteger)indirectOffset
  { NATIVE_OBJECT_LOCK; 
@@ -3573,7 +3866,7 @@
  }
  
  /* Raster state the contract does not carry yet. Collected here with one line each so that
-@@ -4816,23 +5083,16 @@
+@@ -4816,23 +5106,16 @@
  }
  - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count
  { NATIVE_OBJECT_LOCK; 
@@ -3600,7 +3893,7 @@
  }
  /* The stencil reference, which Metal keeps on the encoder and not in the state object, so
   * it is recorded with the draw like the clear colour. */
-@@ -4846,9 +5106,23 @@
+@@ -4846,9 +5129,23 @@
  	_stencilReference[0] = front;
  	_stencilReference[1] = back;
  }
@@ -3625,7 +3918,7 @@
  }
  - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const void *)mappings
  { NATIVE_OBJECT_LOCK; 
-@@ -4868,6 +5142,7 @@
+@@ -4868,6 +5165,7 @@
  - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
  { NATIVE_OBJECT_LOCK; 
      if(index>=8)return;
@@ -3633,7 +3926,7 @@
      if(action==MTLStoreActionDontCare && (_nativeOwnTargets&(1u<<index)))_nativeDiscardStore|=1u<<index;
      else _nativeDiscardStore&=~(1u<<index);
  }
-@@ -4878,7 +5153,7 @@
+@@ -4878,7 +5176,7 @@
      work->colorCount=_colorCount;for(unsigned i=0;i<8;i++)work->color[i]=_color[i];
      [_commandBuffer recordWork:work];[work release];
  }
@@ -3642,7 +3935,7 @@
  - (void)setStencilStoreAction:(NSUInteger)action               { NATIVE_OBJECT_LOCK;  (void)action; }
  - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
  { NATIVE_OBJECT_LOCK; 
-@@ -5549,7 +5824,7 @@
+@@ -5549,7 +5847,7 @@
   * -endEncoding undefined, and this driver would still record it; refusing that is separate
   * work and nothing has asked for it.
   */
@@ -3651,7 +3944,7 @@
  { NATIVE_OBJECT_LOCK; 
      if(_nativeClearMask || _clearsDepth || _clearsStencil) {
          SweetNativeMetalWork *work=[SweetNativeMetalWork new];work->nativeClearOnly=YES;
-@@ -5557,11 +5832,31 @@
+@@ -5557,11 +5855,31 @@
          work->nativeClearMask=_nativeClearMask;memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);
          memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);
          work->depth=_depth;work->clearDepth=_clearDepth;work->clearStencil=_clearStencil;
@@ -3685,7 +3978,7 @@
      [super endEncoding];
  }
  
-@@ -5576,6 +5871,7 @@
+@@ -5576,6 +5894,7 @@
  	id _textures[RW_MAX_BUFFERS];
  	id _samplers[RW_MAX_BUFFERS];
  	unsigned _highest, _highestTexture, _highestSampler;
@@ -3693,7 +3986,7 @@
  	BOOL _complained;
  }
  
-@@ -5590,11 +5886,17 @@
+@@ -5590,11 +5909,17 @@
  	return self;
  }
  
@@ -3712,7 +4005,7 @@
  }
  
  - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
-@@ -5611,7 +5913,7 @@
+@@ -5611,7 +5936,7 @@
  	 * library takes a `constant` binding at any offset (uploading the block when the
  	 * GPU cannot fetch from that offset) and refuses a `device` one the GPU cannot
  	 * fetch from, by name, where the shader's own address space is in hand. */
@@ -3721,7 +4014,7 @@
  	_offsets[index] = offset;
  	if (index + 1 > _highest) {
  		_highest = (unsigned)index + 1;
-@@ -5625,7 +5927,7 @@
+@@ -5625,7 +5950,7 @@
  		         (unsigned long)index, RW_MAX_BUFFERS);
  		return;
  	}
@@ -3730,7 +4023,7 @@
  	if (index + 1 > _highestTexture) {
  		_highestTexture = (unsigned)index + 1;
  	}
-@@ -5645,7 +5947,7 @@
+@@ -5645,7 +5970,7 @@
  		         (unsigned long)index, RW_MAX_BUFFERS);
  		return;
  	}
@@ -3739,7 +4032,7 @@
  	if (index + 1 > _highestSampler) {
  		_highestSampler = (unsigned)index + 1;
  	}
-@@ -5716,6 +6018,7 @@
+@@ -5716,6 +6041,7 @@
  	work->size[1] = (unsigned)size.height;
  	work->size[2] = (unsigned)size.depth;
  	work->threadgroupBytes = (unsigned)_threadgroupLength;
@@ -3747,7 +4040,7 @@
  	[_commandBuffer recordWork:work];
  	[work release];
  }
-@@ -5725,23 +6028,14 @@
+@@ -5725,23 +6051,14 @@
   * threads the application did not ask for. */
  - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
  { NATIVE_OBJECT_LOCK; 
@@ -3779,7 +4072,7 @@
  }
  
  - (void)useResource:(id)resource usage:(NSUInteger)usage { NATIVE_OBJECT_LOCK;  (void)resource; (void)usage; }
-@@ -5830,9 +6124,10 @@
+@@ -5830,9 +6147,10 @@
  			  indirectBufferOffset:(NSUInteger)offset
  			 threadsPerThreadgroup:(MTLSize)size
  { NATIVE_OBJECT_LOCK; 
@@ -3793,3 +4086,30 @@
  }
  - (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
  { NATIVE_OBJECT_LOCK; 
+--- a/userland/src/SweetNativeLibrary.inc
++++ b/userland/src/SweetNativeLibrary.inc
+@@ -64,9 +64,9 @@
+ - (NSData *)bitcodeData { NATIVE_OBJECT_LOCK; return _nativeAIR;}
+ - (NSString *)label { NATIVE_OBJECT_LOCK; return _nativeName;}
+ - (void)setLabel:(NSString *)label { NATIVE_OBJECT_LOCK; (void)label;}
+-- (NSDictionary *)functionConstantsDictionary { NATIVE_OBJECT_LOCK; return @{};}
+-- (NSArray *)vertexAttributes { NATIVE_OBJECT_LOCK; return @[];}
+-- (NSArray *)stageInputAttributes { NATIVE_OBJECT_LOCK; return @[];}
++- (NSDictionary *)functionConstantsDictionary { NATIVE_OBJECT_LOCK; return sweet_function_constants(_nativeAIR);}
++- (NSArray *)vertexAttributes { NATIVE_OBJECT_LOCK; return sweet_attributes(_nativeAIR,YES);}
++- (NSArray *)stageInputAttributes { NATIVE_OBJECT_LOCK; return sweet_attributes(_nativeAIR,NO);}
+ - (NSUInteger)patchType { NATIVE_OBJECT_LOCK; return 0;}
+ - (NSInteger)patchControlPointCount { NATIVE_OBJECT_LOCK; return 0;}
+ - (NSUInteger)options { NATIVE_OBJECT_LOCK; return 0;}
+@@ -74,7 +74,10 @@
+     return [_nativeDevice redwoodArgumentEncoderForFunction:self bufferIndex:index];
+ }
+ - (id)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(id *)reflection { NATIVE_OBJECT_LOCK; 
+-    if(reflection)*reflection=nil;return [self newArgumentEncoderWithBufferIndex:index];
++    if(reflection){*reflection=nil;
++        for(MTLArgument *a in sweet_arguments(self,nil))if(a.type==MTLArgumentTypeBuffer && a.index==index)*reflection=a;
++    }
++    return [self newArgumentEncoderWithBufferIndex:index];
+ }
+ @end
+ @implementation SweetNativeLibrary

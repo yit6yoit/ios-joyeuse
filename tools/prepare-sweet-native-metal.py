@@ -2231,8 +2231,8 @@ def adapt_3d(donor,frontend):
     """What games and WebGL need: raster state, vertex textures, views, copies, resolves, visibility counts, indirect
     draws, events, heaps, shaders from source text (joyeuse). Last, on the finished sources: patches/3d.patch."""
     air=donor/'tools/mesa/air';src=frontend.parent
-    shutil.copy2(NATIVE/'backend/air_3d.inc',air/'air_3d.inc')
-    for name in ('SweetNative3D.inc','SweetNative3DParallel.inc','SweetNative3DParallelImpl.inc'):
+    for name in ('air_3d.inc','air_reflect.inc'):shutil.copy2(NATIVE/'backend'/name,air/name)
+    for name in ('SweetNativeReflection.inc','SweetNative3D.inc','SweetNative3DParallel.inc','SweetNative3DParallelImpl.inc'):
         shutil.copy2(NATIVE/'frontend'/name,src/name)
     with (NATIVE/'patches/3d.patch').open('rb') as patch:
         subprocess.run(['patch','--batch','--forward','--fuzz=0','-p1'],cwd=donor,stdin=patch,check=True)
