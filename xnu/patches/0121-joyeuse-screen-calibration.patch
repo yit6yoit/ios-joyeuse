@@ -1,0 +1,66 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: tell iOS what the panel can do
+
+Without backlight-calibration-parameters CoreBrightness limits the screen to 1 nit: a black screen as soon as the
+brightness service exists. 2, 140 and 450 nits (minimum, middle, maximum) for the LCD of joyeuse.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d495595..40d4a7b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -138,8 +138,9 @@ class IOMobileFramebufferUserClient;
+  * joyeuse: the screen's brightness. CoreBrightness (in backboardd) looks for a service of this class with
+  * backlight-control = true. Without it the slider moved and nothing happened, and automatic brightness was off.
+  * It sets brightness-nits (nits x 65536, negative = off) or IODisplayParameters/brightness (0..65536); both become a
+- * linear level of the WLED behind the LCD (bsd/dev/sweet_backlight.c). Without calibration data CoreBrightness counts
+- * with 5 to 400 nits, so 400 is the brightest level here. sweetblctl=0 leaves the level alone.
++ * linear level of the WLED behind the LCD (bsd/dev/sweet_backlight.c). backlight-calibration-parameters is needed:
++ * without it CoreBrightness takes the slider's 1.0 for the panel's maximum in nits, and asks for 1 nit at most, a black
++ * screen. sweetblctl=0 leaves the level alone.
+  * The service and the keys were worked out in DC28088/ios-sweet (0130, 0131) for an AMOLED panel.
+  */
+ class AppleARMBacklight : public IOService {
+@@ -285,7 +286,8 @@ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
+ #define JOY_BL_SCALE    65536u
+ #define JOY_BL_RAW_MAX  4095u
+-#define JOY_BL_NITS     400u
++#define JOY_BL_NITS     450u    /* the panel's typical maximum */
++#define JOY_BL_RAW_MIN  12u
+ 
+ bool
+ AppleARMBacklight::start(IOService *provider)
+@@ -298,6 +300,24 @@ AppleARMBacklight::start(IOService *provider)
+ 	setName("backlight");
+ 	setProperty("backlight-control", true);
+ 	setProperty("DisplayStateControlSupported", false);
++	/* all x 65536: nits, and milliamperes of the backlight (linear, 25 mA at most) */
++	const struct { const char *key; uint32_t value; } cal[] = {
++		{"lMinPanel", 2}, {"lMidPanel", 140}, {"lMaxPanel", JOY_BL_NITS},
++		{"lMinProduct", 2}, {"lMidProduct", 140}, {"lMaxProduct", JOY_BL_NITS},
++		{"current-for-mid-backlight", 8}, {"current-for-max-backlight", 25}, {"hardware-max-current-limit", 25},
++	};
++	OSDictionary *panel = OSDictionary::withCapacity(sizeof(cal) / sizeof(cal[0]));
++	for (const auto &c : cal) {
++		OSNumber *n = OSNumber::withNumber(c.value * 65536ull, 32);
++		if (panel != NULL && n != NULL) {
++			panel->setObject(c.key, n);
++		}
++		OSSafeReleaseNULL(n);
++	}
++	if (panel != NULL) {
++		setProperty("backlight-calibration-parameters", panel);
++	}
++	OSSafeReleaseNULL(panel);
+ 	publish();
+ 	registerService();
+ 	IOLog("SWEET BL: brightness service, level %u of %u\n", raw, JOY_BL_RAW_MAX);
+@@ -366,7 +386,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	}
+ 	/* never quite 0: the display's own off (sweet_backlight_set) does that, and a wake must be visible */
+ 	unsigned raw = (unsigned)(value * JOY_BL_RAW_MAX / JOY_BL_SCALE);
+-	raw = raw < 4 ? 4 : raw;
++	raw = raw < JOY_BL_RAW_MIN ? JOY_BL_RAW_MIN : raw;
+ 	const int error = sweet_backlight_level(raw);
+ 	if (fLevelsLogged < 40 || error) {
+ 		++fLevelsLogged;
