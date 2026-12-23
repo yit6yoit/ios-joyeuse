@@ -7,6 +7,7 @@ address comes from the sweet live FDT.
 Usage:  mkadt.py OUT.adt [--device sweet|miatoll] [--dump] [--qemu] [--highmem]
                       [--phys 0xBASE] [--mem 0xSIZE] [--novatek-fw FILE]
                       [--adreno-fw DIR] [--rig-script FILE] [--wlan] [--haptics]
+                      [--bt-fw DIR]
 
 Device profiles: sweet = Redmi Note 10 Pro (SM7150), miatoll = Redmi Note 9
 Pro (SM7125). Both are the same Atoll platform and the stock miatoll boot.img
@@ -92,6 +93,10 @@ u64 = lambda *v: struct.pack('<%dQ' % len(v), *v)
 cstr = lambda s: s.encode() + b'\0'
 
 
+# Locally administered; the kernel gives it to the Bluetooth chip and iOS reads it here.
+BT_ADDRESS = bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4d])
+
+
 def node(name, props=(), children=()):
     n = adt.Node()
     n.props = [('name', 0, cstr(name))] + [(k, 0, v) for k, v in props]
@@ -146,7 +151,7 @@ def rig_node(path):
 
 
 def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None, novatek_fw=None,
-          adreno_fw=None, rig_script=None, wlan=False, haptics=False):
+          adreno_fw=None, rig_script=None, wlan=False, haptics=False, bt_fw=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     device: key of DEVICES (sweet or miatoll). phys/mem: override the single
     highmem window (hex); read the shim's MEM0.. lines at boot to see the live
@@ -204,7 +209,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         # not here: lsd and installd then take 5 s per app and the extension registry (wallpaper, widgets) never
         # fills (found by ios-flame). Locally administered; Wi-Fi: the one wland gives the firmware.
         ('mac-address-wifi0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4c])),
-        ('mac-address-bluetooth0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4d])),
+        ('mac-address-bluetooth0', BT_ADDRESS),
         ('mac-address-ethernet0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4e])),
     ], [node('memory-map', [ph()]),
         # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
@@ -337,6 +342,22 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
             ('compatible', cstr('flame,wcn3990')),
         ]))
 
+    # bluetoothd starts only when this node has local-mac-address; 3 = H4BC, the value of a real iPhone X. The
+    # kernel's driver (bsd/dev/sweet_bt.c, sweetbt=1) takes the chip's firmware from here (DC28088/ios-sweet).
+    if bt_fw is not None:
+        fw = [(f'fw-{f}', open(os.path.join(bt_fw, f), 'rb').read()) for f in ('crbtfw21.tlv', 'crnv21.bin')]
+        arm_io.children.append(node('bluetooth', [
+            ph(),
+            ('device_type', cstr('bluetooth')),
+            ('compatible', cstr('bluetooth,wcn3990')),
+            ('local-mac-address', BT_ADDRESS),
+            ('transport-encoding', u32(3)),
+            ('transport-speed', u32(3000000)),
+            ('vendor-id', u32(0x05ac)),
+            ('product-id', u32(0x12a0)),
+        ] + fw))
+        print(f'bluetooth firmware: {[len(d) for _, d in fw]} bytes from {bt_fw}', file=sys.stderr)
+
     extra = []
     if adreno_fw is not None:
         extra.append(adreno_node(adreno_fw))
@@ -382,11 +403,12 @@ if __name__ == '__main__':
     phys = int(phys_s, 0) if phys_s else None
     mem = int(mem_s, 0) if mem_s else None
     novatek_fw = flag_value('--novatek-fw')
+    bt_fw = flag_value('--bt-fw')
     adreno_fw, rig_script = flag_value('--adreno-fw'), flag_value('--rig-script')
     if (phys_s or mem_s) and not highmem:
         print('warning: --phys/--mem only apply with --highmem', file=sys.stderr)
     root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem, novatek_fw=novatek_fw,
-                 adreno_fw=adreno_fw, rig_script=rig_script, wlan=wlan, haptics=haptics)
+                 adreno_fw=adreno_fw, rig_script=rig_script, wlan=wlan, haptics=haptics, bt_fw=bt_fw)
     blob = adt.serialize(root)
     open(out, 'wb').write(blob)
     if dump:
