@@ -1,0 +1,45 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: pictures drawn by the CPU keep the row length their app asked for
+
+Four-byte surfaces were rounded to 64-byte rows whoever made them, while the
+app kept writing with the rows it had asked for: logos in Mail and icons in
+Maps came out as diagonal stripes. Only surfaces CoreAnimation renders into
+need the rounding; the graphics plug-in reads the others through an aligned
+copy. The first 40 unusual rows are logged with their properties.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -351,9 +351,30 @@
+      * be imported as backboardd render targets (usage 0x5): App Library background
+      * and the search status bar went black. 4/8-byte surfaces are rendered by the
+      * GPU, as before 0182; CPU-written glyph masks (LA08/A8) keep their rows. */
++    /* ios-joyeuse 0113: that rounding sheared 4-byte pictures an app decodes on the CPU (logos in Mail, icons on
++     * Maps' first page): the app writes them with the rows it asked for. Such a surface has only the basic
++     * properties; the ones CoreAnimation renders into come with a memory region, a name and more (10-12 keys). */
++    const bool cpu_picture = s->bytesPerElement == 4 && props->getCount() <= 7 &&
++        props->getObject("IOSurfaceMemoryRegion") == NULL;
+     const bool keep_asked = asked != 0 && !roundall && strcmp(creator, "backboardd") != 0 &&
+-        s->bytesPerElement < 4;
+-    if (keep_asked && (asked & 63)) {
++        (s->bytesPerElement < 4 || cpu_picture);
++    if (asked && (asked & 63) && s->bytesPerElement >= 4) {
++        static unsigned listed;
++        if (listed++ < 40) {
++            char keys[160] = {0};
++            OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
++            OSObject *k;
++            while (it != NULL && (k = it->getNextObject()) != NULL) {
++                OSSymbol *y = OSDynamicCast(OSSymbol, k);
++                const char *n = y ? y->getCStringNoCopy() : "?";
++                strlcat(keys, " ", sizeof(keys));
++                strlcat(keys, strncmp(n, "IOSurface", 9) ? n : n + 9, sizeof(keys));
++            }
++            OSSafeReleaseNULL(it);
++            IOLog("SWEET SURF: %s asks %u-byte rows for %ux%u fmt %#x, %s:%s\n", creator, asked,
++                s->width, s->height, s->pixelFormat, keep_asked ? "kept" : "rounded", keys);
++        }
++    } else if (keep_asked && (asked & 63)) {
+         static unsigned kept;
+         if (kept++ < 32) {
+             IOLog("SWEET SURF: %s keeps its %u-byte rows for %ux%u fmt %#x\n",
