@@ -1,0 +1,83 @@
+name: phone-tools
+# A command line for test phones: dropbear (key login, USB cable only), dash, toybox, and ios-flame's helpers
+# (MIT) to open, register and inspect apps. Installed with the USB file server (xnu/patches/0103).
+on:
+  workflow_dispatch:
+  push:
+    branches: [gpu]
+    paths: ['userspace/phone-tools/**', '.github/workflows/phone-tools.yml']
+permissions:
+  contents: read
+env:
+  DROPBEAR: dropbear-2024.86
+  DASH: dash-0.5.12
+  TOYBOX: toybox-0.8.11
+  FLAME_REPO: https://github.com/Yofuness/ios-flame.git
+  FLAME_COMMIT: f09fdb58a2c074d131072947b247240532b7d97d
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch sources
+        run: |
+          mkdir -p src out && cd src
+          curl -fsSLO https://matt.ucc.asn.au/dropbear/releases/$DROPBEAR.tar.bz2
+          curl -fsSLO http://gondor.apana.org.au/~herbert/dash/files/$DASH.tar.gz
+          curl -fsSLO https://landley.net/toybox/downloads/$TOYBOX.tar.gz
+          shasum -a 256 *.tar.* | tee ../out/SOURCES.sha256
+          for t in *.tar.*; do tar xf $t; done
+          git init -q flame && git -C flame fetch -q --depth 1 "$FLAME_REPO" "$FLAME_COMMIT"
+          git -C flame checkout -q FETCH_HEAD
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "CLANG=$(xcrun --sdk iphoneos --find clang)" >> "$GITHUB_ENV"
+      - name: Helpers
+        run: |
+          cd src/flame/phone/tools
+          cc() { "$CLANG" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 "$@"; }
+          O=$GITHUB_WORKSPACE/out
+          for c in pstack psx; do cc -o $O/$c $c.c; done
+          for m in openapp oslog prefs nettest; do cc -fobjc-arc -framework Foundation -o $O/$m $m.m; done
+          cc -fobjc-arc -framework Foundation -framework MobileCoreServices -o $O/lsreg lsreg.m
+          cc -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics -o $O/imgtest imgtest.m
+      - name: dropbear
+        run: |
+          export CC="$CLANG -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0"
+          cd src/$DROPBEAR && cp $GITHUB_WORKSPACE/userspace/phone-tools/localoptions.h .
+          ./configure --host=aarch64-apple-darwin --disable-zlib --disable-syslog --disable-lastlog \
+            --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline >/dev/null
+          make -j4 PROGRAMS="dropbear dropbearkey scp" MULTI=1 >/dev/null
+          cp dropbearmulti $GITHUB_WORKSPACE/out/
+      - name: dash
+        run: |
+          # strchrnul exists only from iOS 18, but configure finds it on this macOS
+          cd src/$DASH
+          ./configure --host=aarch64-apple-darwin CC="$CLANG -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0" \
+            CC_FOR_BUILD=cc CFLAGS_FOR_BUILD=-O2 ac_cv_func_strchrnul=no >/dev/null
+          make -j4 >/dev/null
+          cp src/dash $GITHUB_WORKSPACE/out/
+      - name: toybox
+        continue-on-error: true
+        run: |
+          command -v gsed || HOMEBREW_NO_AUTO_UPDATE=1 brew install gnu-sed >/dev/null
+          export PATH="$(brew --prefix)/opt/gnu-sed/libexec/gnubin:$PATH"
+          cd src/$TOYBOX
+          make macos_defconfig >/dev/null
+          make -j4 HOSTCC=cc CC="$CLANG" LDFLAGS="-arch arm64 -isysroot $SDK" toybox \
+            CFLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=16.0 -I$GITHUB_WORKSPACE/userspace/phone-tools/include"
+          cp toybox $GITHUB_WORKSPACE/out/
+      - name: Sign
+        run: |
+          cd out; T=../src/flame/phone/tools
+          for b in *; do
+            file "$b" | grep -q Mach-O || continue
+            e=$T/$b-ents.plist; [ -f "$e" ] || e=../userspace/phone-tools/shell-ents.plist
+            codesign --force --sign - --pagesize 4096 --entitlements "$e" "$b"
+            codesign --verify --strict "$b"
+          done
+          shasum -a 256 * > SHA256SUMS; cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-tools-ios16
+          path: out/
