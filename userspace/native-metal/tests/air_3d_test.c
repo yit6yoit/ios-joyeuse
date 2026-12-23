@@ -140,6 +140,15 @@ static void t_depth(void)
       is4(t, 8, 8, 0, 0, clamp ? 255 : 0, clamp ? "depth clamp" : "depth clip");
    }
 }
+static void t_depth_none(void)
+{  /* a depth and a stencil test in a pass that has no buffer for them: both do nothing */
+   const struct rwa_stencil_face never = { .compare_function = 0, .read_mask = 255, .write_mask = 255 };
+   struct rwa_texture *t = tex(RGBA8, T2D, W, 0, 0, 0), *z = tex(D32, T2D, W, 0, 0, 0); struct rwa_depth_stencil *no = zs(0, true), *st = rwa_depth_stencil_create(dev, &(struct rwa_depth_stencil_state){ .depth_compare_function = 1, .depth_write_enabled = true, .front = never, .back = never }, why, sizeof why); NEED(t && z && no && st);
+   struct rwa_render *p = pipe1("v_buffer", "f_color"), *q = pipe_with("v_buffer", "f_color", (struct rwa_render_shape){ .color_format = { RGBA8 }, .color_count = 1, .depth_format = D32 }); NEED(p && q);
+   for (unsigned i = 0; i < 2; i++) { NEED(clear(t, 0, 0, 0, NULL, 0, 0)); struct D a = { .vb = { full(.5f), uni(1, 0, 0, 1) }, .d = { .depth_stencil = i ? st : no } }; DRAW(p, a, t, 3, 3); is4(t, 8, 8, 255, 0, 0, i ? "a stencil test without a buffer" : "a depth test without a buffer"); }
+   NEED(clear(t, 0, 0, 0, z, 1, 0)); struct D b = { .vb = { full(.5f), uni(0, 1, 0, 1) }, .d = { .depth = z, .depth_stencil = st } }; DRAW(q, b, t, 3, 3); is4(t, 8, 8, 0, 255, 0, "a stencil test with a depth buffer only");
+   struct D c = { .vb = { full(.75f), uni(0, 0, 1, 1) }, .d = { .depth = z, .depth_stencil = st } }; DRAW(q, c, t, 3, 3); is4(t, 8, 8, 0, 255, 0, "its depth test still works");
+}
 static void t_depth_only(void)
 {  /* a shadow map: no fragment function, no colour; into slice 1 of an array; then read with a comparison sampler */
    struct rwa_texture *z = tex(D32, T2D, W, 0, 0, 0), *t = tex(RGBA8, T2D, W, 0, 0, 0); NEED(z && t);
@@ -449,7 +458,7 @@ static void t_over_buffer(void)
       const uint8_t *q = m + 256 + 15 * 64 + 11 * 4; if (q[0] != 0 || q[1] != 255 || q[2] != 0) bad("drawn into the buffer: %u %u %u", q[0], q[1], q[2]); }
 }
 static const struct { const char *name; void (*run)(void); } tests[] = {
-   { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
+   { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "depth-none", t_depth_none }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
    { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "samples-command", t_samples_command }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
    { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset }, { "pvrtc", t_pvrtc }, { "gather-compare", t_gather_compare }, { "over-buffer", t_over_buffer },
 };

@@ -647,7 +647,43 @@
  
        nir_alu_type have;
        const char *word;
-@@ -5002,6 +5259,8 @@
+@@ -4727,6 +4984,7 @@
+ struct rwa_depth_stencil {
+    struct rwa_device *device;
+    void *cso;
++   void *part[2];   /* without the stencil test, without the depth test: for a pass that has only one of the two */
+ };
+ 
+ /* MTLCompareFunction, spelled out so a refusal names what the caller passed. */
+@@ -4905,6 +5163,17 @@
+       free(ds);
+       return NULL;
+    }
++   struct pipe_depth_stencil_alpha_state part = dsa;
++   memset(part.stencil, 0, sizeof part.stencil);
++   ds->part[0] = device->pipe->create_depth_stencil_alpha_state(device->pipe, &part);
++   part = dsa;
++   part.depth_enabled = part.depth_writemask = 0;
++   ds->part[1] = device->pipe->create_depth_stencil_alpha_state(device->pipe, &part);
++   if (!ds->part[0] || !ds->part[1]) {
++      say(why, why_size, "%s would not make both halves of a depth/stencil state", rwa_device_name(device));
++      rwa_depth_stencil_destroy(ds);
++      return NULL;
++   }
+    return ds;
+ }
+ 
+@@ -4922,6 +5191,9 @@
+     */
+    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
+    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
++   for (unsigned i = 0; i < 2; i++)
++      if (state->part[i])
++         state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->part[i]);
+    free(state);
+ }
+ 
+@@ -5002,6 +5274,8 @@
     { 37, "MTLVertexFormatUInt2", PIPE_FORMAT_R32G32_UINT, AIR_ATTRIB_UINT, 8 },
     { 38, "MTLVertexFormatUInt3", PIPE_FORMAT_R32G32B32_UINT, AIR_ATTRIB_UINT, 12 },
     { 39, "MTLVertexFormatUInt4", PIPE_FORMAT_R32G32B32A32_UINT, AIR_ATTRIB_UINT, 16 },
@@ -656,7 +692,7 @@
     { 42, "MTLVertexFormatUChar4Normalized_BGRA", PIPE_FORMAT_B8G8R8A8_UNORM,
           AIR_ATTRIB_FLOAT, 4 },
     { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1 },
-@@ -5166,7 +5425,7 @@
+@@ -5166,7 +5440,7 @@
            * attribute is in vertex_attributes_read either way, and a pipeline whose
            * constants make the predicate false may configure nothing here.
            */
@@ -665,7 +701,7 @@
              say(why, why_size, "%s reads vertex attribute %u (%s, %s) and the vertex "
                                 "descriptor configures no format there, so the fetch "
                                 "would read a slot nothing was set up for", vname,
-@@ -5282,14 +5541,6 @@
+@@ -5282,14 +5556,6 @@
               sf, step_function_name(0));
           return false;
        }
@@ -680,7 +716,7 @@
        out->element[loc] = (struct pipe_vertex_element){
           .src_format = f->pipe,
           .src_offset = (uint16_t)d->offset,
-@@ -5375,6 +5626,8 @@
+@@ -5375,6 +5641,8 @@
      * the draw binds the streams it names instead of the quad.
      */
     struct rwa_vertex_state vstate;
@@ -689,7 +725,7 @@
  };
  
  /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
-@@ -5570,7 +5823,7 @@
+@@ -5570,7 +5838,7 @@
   * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
   */
  static_assert(sizeof(struct rwa_color_blend) == 32 &&
@@ -698,7 +734,7 @@
                   offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
                   offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
                   offsetof(struct rwa_render_shape, color_blend) == 792 &&
-@@ -6094,6 +6347,8 @@
+@@ -6094,6 +6362,8 @@
        }
        out->independent_blend_enable = 1;
     }
@@ -707,7 +743,7 @@
     return true;
  }
  
-@@ -6110,7 +6365,8 @@
+@@ -6110,7 +6380,8 @@
        say(why, why_size, "a render pipeline with no attachment description");
        return NULL;
     }
@@ -717,7 +753,7 @@
        say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
        return NULL;
     }
-@@ -6120,7 +6376,8 @@
+@@ -6120,7 +6391,8 @@
      * nothing for the fragment shader to write at all, and the draw would "succeed"
      * having left no mark.
      */
@@ -727,7 +763,7 @@
        say(why, why_size, "a render pipeline with no colour attachments and no depth "
                           "attachment: there would be nothing for the fragment shader to "
                           "write");
-@@ -6219,6 +6476,8 @@
+@@ -6219,6 +6491,8 @@
      * of why the measurement below this is the Adreno's and not this machine's.
      */
     for (unsigned i = 0; i < shape->color_count; i++) {
@@ -736,7 +772,7 @@
        const struct rwa_pixel_format *fmt = pixel_format(shape->color_format[i]);
        if (!fmt) {
           say(why, why_size, "colour attachment %u: pixel format %u is %s", i,
-@@ -6258,6 +6517,8 @@
+@@ -6258,6 +6532,8 @@
     render->shape = *shape;
  
     struct rwa_render_info out = { 0 };
@@ -745,7 +781,7 @@
  
     /* The fragment shader first. Its AIR -> NIR errors surface here, at creation, which
      * is the half of docs/metal.md 10.18 a driver must put in the right NSError: a link
-@@ -6265,13 +6526,15 @@
+@@ -6265,13 +6541,15 @@
      * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
      */
     struct air_constant_value *ffc;
@@ -765,7 +801,7 @@
     if (!fs) {
        say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
        goto fail;
-@@ -6302,7 +6565,7 @@
+@@ -6302,7 +6580,7 @@
      * writes depth needs a depthAttachmentPixelFormat -- so refusing is both what the API
      * says and what keeps a GPU answering.
      */
@@ -774,7 +810,7 @@
        say(why, why_size, "%s stores to [[depth]] and this pipeline has no depth attachment, "
                           "so there is nowhere for that store to go",
            render->finfo.entry_point ? render->finfo.entry_point : "the fragment function");
-@@ -6315,7 +6578,16 @@
+@@ -6315,7 +6593,16 @@
      * to end. A supplied module is translated and bound, but a vertex shader that reads
      * vertex attributes is refused, because the contract carries no layout to feed them.
      */
@@ -791,7 +827,7 @@
     if (vertex_bitcode) {
        if (vertex_size < 4) {
           say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
-@@ -6415,7 +6687,9 @@
+@@ -6415,7 +6702,9 @@
     /* Compile both stages now. A failure here is a creation failure and says so; the
      * stages are linked later, at the draw.
      */
@@ -802,7 +838,7 @@
        goto fail;
     render->fs_cso = make_stage_cso(device, fs, why, why_size);
     if (!render->fs_cso)
-@@ -6453,6 +6727,21 @@
+@@ -6453,6 +6742,21 @@
     if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
                                 &out.color_write_masks, why, why_size))
        goto fail;
@@ -824,7 +860,7 @@
     render->blend = device->pipe->create_blend_state(device->pipe, &blend);
     /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
      * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
-@@ -6670,8 +6959,11 @@
+@@ -6670,8 +6974,11 @@
  attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
                        char *why, size_t why_size)
  {
@@ -837,7 +873,7 @@
        say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
            what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
            texture_type_name(want_type));
-@@ -6686,12 +6978,15 @@
+@@ -6686,12 +6993,15 @@
     return true;
  }
  
@@ -854,7 +890,7 @@
              .u.tex.level = texture->native_base_level, .u.tex.first_layer = texture->native_base_layer,
              .u.tex.last_layer = texture->native_base_layer });
     struct pipe_surface *surface = NULL;
-@@ -6702,13 +6997,21 @@
+@@ -6702,13 +7012,21 @@
  static struct pipe_surface *
  native_render_surface_at(struct rwa_texture *texture, unsigned level, unsigned layer)
  {
@@ -877,7 +913,7 @@
  static uint64_t native_now_ns(void);
  static void native_draw_checkpoint(struct rwa_device *d,uint64_t *at,unsigned phase)
  {
-@@ -6739,11 +7042,7 @@
+@@ -6739,11 +7057,7 @@
      * state's, and a fragment shader writing a colour a different format would read back
      * as the right bits the wrong way.
      */
@@ -890,7 +926,7 @@
     /* And the depth attachment either is there or is not, on both sides. Metal requires
      * the pass's formats to be the pipeline's; a pass with a depth texture the pipeline
      * knows nothing of would be tested against state the pipeline was not compiled with,
-@@ -6752,13 +7051,6 @@
+@@ -6752,13 +7066,6 @@
      */
     unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
                                                     : render->shape.stencil_format;
@@ -904,7 +940,7 @@
     enum mesa_prim prim;
     if (!mesa_prim_from_metal(draw->primitive, &prim, why, why_size))
        return -1;
-@@ -6767,9 +7059,7 @@
+@@ -6767,9 +7074,7 @@
         * nothing and leaves every attachment as it was, which reads like a shader that
         * stored nothing rather than like a draw that never ran.
         */
@@ -915,7 +951,7 @@
     }
  
     /*
-@@ -6840,7 +7130,12 @@
+@@ -6840,7 +7145,12 @@
           return -1;
        }
        index_start = (unsigned)(draw->index_buffer_offset / index_size);
@@ -929,7 +965,7 @@
                    draw->index_buffer_offset, draw->vertex_count, index_size,
                    prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP,
                    &min_index, &max_index);
-@@ -6879,12 +7174,22 @@
+@@ -6879,12 +7189,22 @@
     const struct rwa_vertex_state *vst = &render->vstate;
     int64_t low_vertex = (int64_t)min_index + (index_size ? draw->base_vertex : 0);
     int64_t high_vertex = (int64_t)max_index + (index_size ? draw->base_vertex : 0);
@@ -955,7 +991,7 @@
        if (!s || !s->buffer) {
           say(why, why_size, "the vertex descriptor fetches from buffer index %u and "
                              "nothing is bound there (the draw covers %u stream slot%s): "
-@@ -6892,36 +7197,7 @@
+@@ -6892,36 +7212,7 @@
               draw->vertex_stream_count, draw->vertex_stream_count == 1 ? "" : "s");
           return -1;
        }
@@ -993,7 +1029,7 @@
     }
  
     /* Each colour attachment: a 2D texture, made as a render target, of the format the
-@@ -6929,13 +7205,12 @@
+@@ -6929,13 +7220,12 @@
      */
     unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
     unsigned w = 0, h = 0;
@@ -1011,7 +1047,7 @@
        snprintf(what, sizeof(what), "colour attachment %u", i);
        if (!attachment_shape_fits(t, samples, what, why, why_size))
           return -1;
-@@ -6944,7 +7219,10 @@
+@@ -6944,7 +7234,10 @@
                              "MTLTextureUsageRenderTarget", i, t->format_name);
           return -1;
        }
@@ -1023,7 +1059,7 @@
           say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
                              "attachment %u is %u", i, t->shape.pixel_format, i,
               render->shape.color_format[i]);
-@@ -6958,9 +7236,10 @@
+@@ -6958,9 +7251,10 @@
        }
        unsigned tw = u_minify(t->shape.width, lv);
        unsigned th = u_minify(t->shape.height ? t->shape.height : 1, lv);
@@ -1035,7 +1071,7 @@
        } else {
           w = MIN2(w, tw);
           h = MIN2(h, th);
-@@ -6981,7 +7260,7 @@
+@@ -6981,7 +7275,7 @@
               t->format_name);
           return -1;
        }
@@ -1044,7 +1080,7 @@
           say(why, why_size, "the depth attachment is pixel format %u and the pipeline's is "
                              "%u", t->shape.pixel_format, zs_format);
           return -1;
-@@ -6992,29 +7271,46 @@
+@@ -6992,29 +7286,46 @@
                              "could be drawn into", t->format_name);
           return -1;
        }
@@ -1103,7 +1139,7 @@
                           why_size) != 0)
           return -1;
     }
-@@ -7032,9 +7328,11 @@
+@@ -7032,9 +7343,11 @@
      * the next driver rather than by this comment.
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -1117,7 +1153,7 @@
        surf[i] = (draw->native_color_level[i] || draw->native_color_layer[i])
           ? native_render_surface_at(draw->color[i], draw->native_color_level[i], draw->native_color_layer[i])
           : native_render_surface(draw->color[i]);
-@@ -7048,11 +7346,13 @@
+@@ -7048,11 +7361,13 @@
        fb.cbufs[i] = surf[i];
     }
     if (draw->depth) {
@@ -1133,7 +1169,7 @@
              pipe_surface_reference(&surf[j], NULL);
           return -1;
        }
-@@ -7062,12 +7362,8 @@
+@@ -7062,12 +7377,8 @@
        device->batch_fb.height == fb.height && device->batch_fb.samples == fb.samples &&
        device->batch_fb.nr_cbufs == fb.nr_cbufs;
     for (unsigned i=0; same && i<fb.nr_cbufs; i++)
@@ -1148,7 +1184,23 @@
     if (!same) {
        pipe->set_framebuffer_state(pipe, &fb);
        if(device->in_command)util_copy_framebuffer_state(&device->batch_fb,&fb);
-@@ -7125,7 +7421,7 @@
+@@ -7116,8 +7427,13 @@
+    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
+     * behaviour with no MTLDepthStencilState set: no test and no write.
+     */
+-   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso
+-                                                                  : render->dsa);
++   /* A test without its buffer does nothing in Metal, and WebGL draws that way. Gallium leaves that to its caller:
++    * freedreno looks into the depth attachment as soon as the test is on, and there is none. */
++   const bool with_depth = zsurf && format_has_depth(zsurf->format), with_stencil = zsurf && format_has_stencil(zsurf->format);
++   void *dsa = render->dsa;
++   if (draw->depth_stencil && (with_depth || with_stencil))
++      dsa = with_depth && with_stencil ? draw->depth_stencil->cso : draw->depth_stencil->part[with_depth ? 0 : 1];
++   pipe->bind_depth_stencil_alpha_state(pipe, dsa);
+    /* Metal keeps the reference value on the encoder and not in the state object, so it
+     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
+     * width; Metal's is a uint32 and only those bits can match anything.
+@@ -7125,7 +7441,7 @@
     pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
        .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
                       (uint8_t)(draw->stencil_reference[1] & 0xff) } });
@@ -1157,7 +1209,7 @@
     pipe->bind_vs_state(pipe, render->vs_cso);
     pipe->bind_fs_state(pipe, render->fs_cso);
  
-@@ -7185,7 +7481,7 @@
+@@ -7185,7 +7501,7 @@
           }
           if (!(vst->stream_mask & (1u << k)))
              continue;
@@ -1166,7 +1218,7 @@
           vbs[k].buffer_offset = (unsigned)s->offset;
           pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
        }
-@@ -7206,13 +7502,13 @@
+@@ -7206,13 +7522,13 @@
     int rc = -1;
     if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                    render->frag_compare_sampler,
@@ -1182,7 +1234,7 @@
                    &vbound, why, why_size) != 0)
        goto unbind;
  
-@@ -7268,11 +7564,12 @@
+@@ -7268,11 +7584,12 @@
         */
        const bool strip = prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP;
        struct pipe_draw_info info = {
@@ -1196,7 +1248,7 @@
           .instance_count = instances,
           .start_instance = draw->base_instance,
        };
-@@ -7304,7 +7601,7 @@
+@@ -7304,7 +7621,7 @@
      * sampler state (rwa_sampler_destroy).
      */
     if (!device->in_command) pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
