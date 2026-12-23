@@ -1,0 +1,136 @@
+From: ios-joyeuse
+Subject: [PATCH] USB network survives a reconnect (joyeuse 0128)
+
+A bus reset (the cable pulled and put back, the PC resetting its port) takes the
+USB configuration away. The driver kept its configured flag, so it never set up
+the data endpoints again and the USB network stayed dead until the next start.
+End the running transfers on a reset and set up the endpoints whenever the host
+configures the phone.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 33c6276..f960247 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -182,7 +182,10 @@ sweet_usb_probe(void)
+ #define DEPCMD_SETEPCONFIG      1
+ #define DEPCMD_SETTRANSFRESOURCE 2
+ #define DEPCMD_SETSTALL         4
++#define DEPCMD_CLEARSTALL       5
+ #define DEPCMD_STARTTRANSFER    6
++#define DEPCMD_ENDTRANSFER      8
++#define DEPCMD_FORCERM          (1u << 11)
+ #define DEPCMD_DEPSTARTCFG      9
+ #define DEPCMD_CMDACT           (1u << 10)
+ 
+@@ -229,6 +232,7 @@ static struct {
+ 	bool        data_in;        /* data stage direction */
+ 	uint32_t    events;
+ 	bool        configured;
++	uint8_t     xfer[8];        /* per endpoint: 0x80 | the running transfer's resource index (joyeuse 0128) */
+ 	uint8_t     data_alt;       /* data interface alternate setting */
+ 	/* network */
+ 	ifnet_t     ifp;
+@@ -316,7 +320,9 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 		ud_sync(buf, len);
+ 	}
+ 	uint64_t tpa = ud.dma_pa + trb;
+-	ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
++	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0 && ep < 8) {
++		ud.xfer[ep] = 0x80 | ((dwc_rd(DEPCMD(ep)) >> 16) & 0x7f);
++	}
+ }
+ 
+ static void
+@@ -403,13 +409,42 @@ ud_notify_connected(void)
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+ 
+-/* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
++/*
++ * joyeuse 0128: a bus reset (the cable pulled and put back, the PC resetting its port) takes the configuration away.
++ * The transfers of the data endpoints must be ended by software, and the endpoints set up again when the host configures
++ * us the next time. Before this, `configured` stayed set and the network was dead until the next start.
++ */
+ static void
+-ud_configure(void)
++ud_unconfigure(void)
+ {
+-	if (ud.configured) {
++	static const uint8_t eps[] = { EP_RX, EP_TX, EP_INT };
++
++	if (!ud.configured) {
+ 		return;
+ 	}
++	lck_mtx_lock(ud.lock);
++	ud.configured = false;
++	for (unsigned i = 0; i < sizeof(eps); i++) {
++		unsigned ep = eps[i];
++		if (ud.xfer[ep] & 0x80) {
++			ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_FORCERM | ((uint32_t)(ud.xfer[ep] & 0x7f) << 16), 0, 0, 0);
++			ud.xfer[ep] = 0;
++			delay(100);             /* as Linux: the controller takes a moment to let go of it */
++		}
++		ud_epcmd(ep, DEPCMD_CLEARSTALL, 0, 0, 0);
++	}
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++	ud.tx_busy = false;
++	ud.data_alt = 0;
++	lck_mtx_unlock(ud.lock);
++	printf("SWEET USB: data endpoints stopped\n");
++}
++
++/* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
++static void
++ud_configure(void)
++{
++	ud_unconfigure();
+ 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG | (2u << 16), 0, 0, 0) ||
+ 	    ud_epcmd(EP_RX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_RX << 25), 0) ||
+ 	    ud_epcmd(EP_RX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
+@@ -459,6 +494,8 @@ ud_setup(void)
+ 	} else if (req == 9) {          /* SET_CONFIGURATION */
+ 		if (value == 1) {
+ 			ud_configure();
++		} else {
++			ud_unconfigure();
+ 		}
+ 		printf("SWEET USB: configured (%u)\n", value);
+ 	} else if (req == 8) {          /* GET_CONFIGURATION */
+@@ -730,6 +767,20 @@ ud_event(uint32_t ev)
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
++			ud_unconfigure();
++			if (ud.state == EP0_DATA || ud.state == EP0_STATUS) {   /* cut off in a control transfer: wait for the next */
++				for (unsigned e = 0; e < 2; e++) {
++					if (ud.xfer[e] & 0x80) {
++						ud_epcmd(e, DEPCMD_ENDTRANSFER | DEPCMD_FORCERM |
++						    ((uint32_t)(ud.xfer[e] & 0x7f) << 16), 0, 0, 0);
++						ud.xfer[e] = 0;
++						delay(100);
++					}
++				}
++			}
++			if (ud.state != EP0_SETUP) {
++				ud_start_setup();
++			}
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+ 			uint32_t speed = dwc_rd(DSTS) & 7;
+@@ -748,12 +799,16 @@ ud_event(uint32_t ev)
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+ 
++	if (type == 1 && ep < 8 && ep != EP_TX) {
++		ud.xfer[ep] = 0;        /* this transfer is over (EP_TX: under the lock, below) */
++	}
+ 	if (ep == EP_RX && type == 1) {
+ 		ud_rx_done();
+ 		return;
+ 	}
+ 	if (ep == EP_TX && type == 1) {
+ 		lck_mtx_lock(ud.lock);
++		ud.xfer[EP_TX] = 0;
+ 		ud.tx_busy = false;
+ 		ud_tx_kick_locked();
+ 		lck_mtx_unlock(ud.lock);
