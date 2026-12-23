@@ -238,6 +238,8 @@ int main(int n, char **a)
         if (bundle) {
             char path[1024]; snprintf(path, sizeof path, "%s/SweetNativeMetal", bundle); if (!dlopen(path, RTLD_NOW)) { printf("%s\n", dlerror()); return 2; } Class c = objc_getClass("SweetNativeMetalDevice"); io_iterator_t it = 0; io_service_t s = 0; const char *plugin = getenv("MTLTEST_SERVICE") ?: "AGXAccelerator";
             IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(plugin), &it); if (it) s = IOIteratorNext(it); if (!c || !s) { printf("class %p, service %s %x\n", (void *)c, plugin, s); return 2; } dev = [[c alloc] initWithAcceleratorPort:s];
+            // what Metal's _MTLAddDevice does with a device it found itself: without it the lists of limits and families are missing
+            for (unsigned i = 0; dev && i < 2; i++) ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName(i ? "initFeatureQueries" : "initLimits"));
         } else dev = MTLCreateSystemDefaultDevice();
         if (!dev) { puts("no device"); return 2; } printf("device %s, Apple2 %d Apple3 %d Apple4 %d Apple5 %d\n", dev.name.UTF8String, [dev supportsFamily:MTLGPUFamilyApple2], [dev supportsFamily:MTLGPUFamilyApple3], [dev supportsFamily:MTLGPUFamilyApple4], [dev supportsFamily:MTLGPUFamilyApple5]);
         queue = [dev newCommandQueue]; NSError *e = nil; const double t0 = now(); lib = [dev newLibraryWithSource:source options:nil error:&e]; printf("shader text %s in %.0f ms%s%s\n", lib ? "compiled" : "NOT compiled", (now() - t0) * 1000, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); if (!queue || !lib) return 2;

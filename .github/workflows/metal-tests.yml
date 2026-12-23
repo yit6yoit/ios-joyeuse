@@ -1,10 +1,11 @@
-# Compiles the 3D test shaders of userspace/native-metal/tests with Apple's compiler; nothing else.
+# Compiles the 3D test shaders of userspace/native-metal/tests with Apple's compiler, and the Metal test tool alone (the
+# full driver build takes a quarter of an hour).
 name: metal-tests
 on:
   workflow_dispatch:
   push:
     branches: [gpu-next]
-    paths: ['userspace/native-metal/tests/shaders3d.metal', '.github/workflows/metal-tests.yml']
+    paths: ['userspace/native-metal/tests/shaders3d.metal', 'userspace/native-metal/tests/mtltest.m', '.github/workflows/metal-tests.yml']
 permissions:
   contents: read
 jobs:
@@ -16,6 +17,9 @@ jobs:
       - run: |
           mkdir -p out && cd out
           xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -Wall -o shaders3d.metallib ../userspace/native-metal/tests/shaders3d.metal
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -fno-objc-arc -fblocks -Wall -Werror=implicit-function-declaration \
+            -framework Foundation -framework Metal -framework IOKit -framework IOSurface -o mtltest ../userspace/native-metal/tests/mtltest.m
+          codesign --force --sign - --pagesize 4096 --entitlements ../userspace/phone-tools/shell-ents.plist mtltest
           ls -la
       - uses: actions/upload-artifact@v4
         with:
