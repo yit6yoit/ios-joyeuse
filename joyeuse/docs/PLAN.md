@@ -57,7 +57,8 @@ code and was seen in scans, but the router was too far away for it to be chosen,
 the fast rates goes wrong, the next one falls back to 802.11g by itself (`/var/local/wlan-ht.trying`).
 
 **3D graphics, 2026-12-23.** The graphics plug-in (`userspace/native-metal`) takes shaders as text, through iOS's own compiler, and
-says it is GPU family Apple 3, which WebKit asks for. WebGL's own test page: 15 of 15, WebGL 2: 21 of 21. What was in the way,
+says it is GPU family Apple 3, which WebKit asks for. Our test page: WebGL 14 of 15 in the last run (copying a 2D
+canvas into WebGL came out empty once, 15 of 15 before; still to be looked into), WebGL 2 21 of 21. What was in the way,
 for the next time a picture stays empty:
 
 - *Shader outputs:* one that is switched off by a function constant must not be written at all, and the position has to be the
