@@ -3051,7 +3051,13 @@
     /* is_new_style_shadow because Metal's sample_compare returns ONE value, which the
      * declaration says too -- air.sample_compare_depth_2d.f32 returns { float, i8 }, not
      * { <4 x float>, i8 } the way a colour sample does. NIR's old-style shadow
-@@ -1931,7 +2217,7 @@
+@@ -1926,12 +2212,12 @@
+     * accident; this says what the operation is.
+     */
+    tex_instr->is_shadow = t.compare;
+-   tex_instr->is_new_style_shadow = t.compare;
++   tex_instr->is_new_style_shadow = t.compare && op != nir_texop_tg4;   /* a gather gives all four */
+    tex_instr->dest_type = dest_type;
     tex_instr->coord_components = ncoord;
     tex_instr->texture_index = tex.binding;
     tex_instr->sampler_index = have_sampler ? samp.binding : 0;
