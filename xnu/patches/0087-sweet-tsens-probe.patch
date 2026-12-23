@@ -1,0 +1,245 @@
+diff --git a/iokit/Kernel/arm/SweetTSENS.cpp b/iokit/Kernel/arm/SweetTSENS.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetTSENS.cpp
+@@ -0,0 +1,214 @@
++/*
++ * SweetTSENS: read-only probe of the two Qualcomm TSENS (tsens24xx)
++ * temperature-sensor blocks on the Snapdragon 720G. Matches the /arm-io
++ * "tsens0"/"tsens1" nodes that tools/mkadt.py adds with --tsens.
++ *
++ * Boot-arg sweettsens=N (default: absent = driver stays dormant, nothing is
++ * mapped or read): log all sensors every N seconds (N = 1..600).
++ *
++ * Only loads; nothing is written, so it cannot change how the sensors run.
++ * Register layout, checked against both the downstream tsens2xxx.c (MiCode
++ * Xiaomi_Kernel_OpenSource, curtana-q-oss) and mainline tsens-v2.c:
++ *   SROT +0x00 HW_VER, +0x04 CTRL (bit 0 = TSENS_EN)
++ *   TM   +0xa0 + 4*id  sensor status: [11:0] LAST_TEMP (signed, 0.1 degC),
++ *                      [21] VALID, [19:16] min/lower/upper/critical flags
++ *   TM   +0xe4         TRDY (mainline bit 0, downstream bit 3: both logged)
++ * Sensor ids per block are from this phone's thermal-zones (joyeuse_info.txt).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <libkern/c++/OSData.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define SWEET_TSENS_SOC_BASE    0x01000000ull   /* tools/mkadt.py SOC_BASE: reg = physical - this */
++#define SWEET_TSENS_PAGE        0x4000ull       /* arm64 kernel page */
++#define SWEET_TSENS_SROT_VER    0x00u
++#define SWEET_TSENS_SROT_CTRL   0x04u
++#define SWEET_TSENS_STATUS      0xa0u
++#define SWEET_TSENS_TRDY        0xe4u
++#define SWEET_TSENS_MAX_SENSORS 16u
++#define SWEET_TSENS_MAX_ROUNDS  1000u
++
++static const char *const sweet_tsens_names[2][SWEET_TSENS_MAX_SENSORS] = {
++	{ "aoss0", "cpu0", "cpu1", "cpu2", "cpu3", "cpu4", "cpu5", "cpuss0",
++	  "cpuss1", "big0", "big1", "big2", "big3", "gpuss0", "gpuss1", NULL },
++	{ "aoss1", "cwlan", "video", "ddr0", "q6hvx", "camera", "mdm-core", "mdm-dsp",
++	  "npu", "ddr1", NULL, NULL, NULL, NULL, NULL, NULL },
++};
++
++class SweetTSENS : public IOService
++{
++	OSDeclareDefaultStructors(SweetTSENS);
++
++	vm_offset_t fTm;
++	vm_offset_t fSrot;
++	uint32_t fBlock;
++	uint32_t fPeriodS;
++	uint32_t fRounds;
++	IOWorkLoop *fWorkLoop;
++	IOTimerEventSource *fTimer;
++
++	static vm_offset_t mapRegs(uint64_t phys, uint32_t len);
++	uint32_t rd(vm_offset_t base, uint32_t off);
++	void dump(void);
++	static void fired(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetTSENS, IOService);
++
++/* Map [phys, phys+len) on 16 KiB boundaries; the returned pointer is for phys itself. */
++vm_offset_t
++SweetTSENS::mapRegs(uint64_t phys, uint32_t len)
++{
++	uint64_t base = phys & ~(SWEET_TSENS_PAGE - 1);
++	uint64_t off = phys - base;
++	uint64_t size = (off + len + SWEET_TSENS_PAGE - 1) & ~(SWEET_TSENS_PAGE - 1);
++	vm_offset_t va = ml_io_map((vm_offset_t)base, (vm_size_t)size);
++
++	return va ? va + (vm_offset_t)off : 0;
++}
++
++uint32_t
++SweetTSENS::rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++bool
++SweetTSENS::start(IOService *provider)
++{
++	uint32_t period = 0;
++
++	if (!PE_parse_boot_argn("sweettsens", &period, sizeof(period)) || period == 0) {
++		return false;   /* dormant: no mapping, no reads, no log */
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
++	OSData *blk = OSDynamicCast(OSData, provider->getProperty("sweet,block"));
++
++	if (reg == NULL || reg->getLength() < 32 || blk == NULL || blk->getLength() < 4) {
++		IOLog("SWEET TSENS: bad reg/block property\n");
++		return false;
++	}
++	const uint64_t *r = (const uint64_t *)reg->getBytesNoCopy();
++	fBlock = *(const uint32_t *)blk->getBytesNoCopy();
++	if (fBlock > 1) {
++		IOLog("SWEET TSENS: unknown block %u\n", fBlock);
++		return false;
++	}
++	const uint64_t tmPhys = r[0] + SWEET_TSENS_SOC_BASE;
++	const uint64_t srotPhys = r[2] + SWEET_TSENS_SOC_BASE;
++
++	fTm = mapRegs(tmPhys, 0x200);
++	fSrot = mapRegs(srotPhys, 0x8);
++	if (fTm == 0 || fSrot == 0) {
++		IOLog("SWEET TSENS: tsens%u map failed\n", fBlock);
++		return false;
++	}
++	fPeriodS = period > 600 ? 600 : period;
++	fWorkLoop = IOWorkLoop::workLoop();
++	fTimer = fWorkLoop ? IOTimerEventSource::timerEventSource(this, &SweetTSENS::fired) : NULL;
++	if (fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		IOLog("SWEET TSENS: no timer\n");
++		return false;
++	}
++	IOLog("SWEET TSENS: tsens%u TM 0x%llx SROT 0x%llx, read-only, every %u s\n",
++	    fBlock, (unsigned long long)tmPhys, (unsigned long long)srotPhys, fPeriodS);
++	fTimer->setTimeoutMS(1000);
++	registerService();
++	return true;
++}
++
++void
++SweetTSENS::dump(void)
++{
++	const uint32_t ver = rd(fSrot, SWEET_TSENS_SROT_VER);
++	const uint32_t ctrl = rd(fSrot, SWEET_TSENS_SROT_CTRL);
++	const uint32_t trdy = rd(fTm, SWEET_TSENS_TRDY);
++	char line[200];
++	size_t used = 0;
++	int maxTemp = -100000;
++	const char *maxName = "-";
++	unsigned valid = 0;
++
++	line[0] = 0;
++	for (uint32_t id = 0; id < SWEET_TSENS_MAX_SENSORS; id++) {
++		const char *name = sweet_tsens_names[fBlock][id];
++
++		if (name == NULL) {
++			continue;
++		}
++		const uint32_t st = rd(fTm, SWEET_TSENS_STATUS + 4 * id);
++		int n;
++
++		if (st & (1u << 21)) {
++			int code = (int)(st & 0xfff);
++
++			if (code & 0x800) {
++				code -= 0x1000;
++			}
++			valid++;
++			if (code > maxTemp) {
++				maxTemp = code;
++				maxName = name;
++			}
++			n = snprintf(line + used, sizeof(line) - used, " %s=%s%d.%d", name,
++			    code < 0 ? "-" : "", (code < 0 ? -code : code) / 10, (code < 0 ? -code : code) % 10);
++		} else {
++			n = snprintf(line + used, sizeof(line) - used, " %s=--", name);
++		}
++		if (n < 0 || (size_t)n >= sizeof(line) - used) {
++			IOLog("SWEET TSENS: t%u%s\n", fBlock, line);
++			line[0] = 0;
++			used = 0;
++			id--;           /* redo this sensor on a fresh line */
++			continue;
++		}
++		used += (size_t)n;
++		if (used > 130) {
++			IOLog("SWEET TSENS: t%u%s\n", fBlock, line);
++			line[0] = 0;
++			used = 0;
++		}
++	}
++	if (used) {
++		IOLog("SWEET TSENS: t%u%s\n", fBlock, line);
++	}
++	if (valid) {
++		IOLog("SWEET TSENS: t%u srot_ver=%08x ctrl=%08x trdy=%08x valid=%u max=%s%d.%d (%s)\n",
++		    fBlock, ver, ctrl, trdy, valid, maxTemp < 0 ? "-" : "",
++		    (maxTemp < 0 ? -maxTemp : maxTemp) / 10, (maxTemp < 0 ? -maxTemp : maxTemp) % 10, maxName);
++	} else {
++		IOLog("SWEET TSENS: t%u srot_ver=%08x ctrl=%08x trdy=%08x valid=0 (no valid sensor)\n",
++		    fBlock, ver, ctrl, trdy);
++	}
++}
++
++void
++SweetTSENS::fired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetTSENS *self = (SweetTSENS *)owner;
++
++	self->dump();
++	if (++self->fRounds < SWEET_TSENS_MAX_ROUNDS) {
++		sender->setTimeoutMS(self->fPeriodS * 1000);
++	}
++}
++
++#endif /* SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -87,6 +87,11 @@
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'qcom,kgsl-3d0';"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetTSENS;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,tsens24xx';"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetAdrenoProbe.cpp                            optional iokitcpp
++iokit/Kernel/arm/SweetTSENS.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

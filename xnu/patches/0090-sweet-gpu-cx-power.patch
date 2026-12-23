@@ -1,0 +1,347 @@
+diff --git a/iokit/Kernel/arm/SweetGPUPower.cpp b/iokit/Kernel/arm/SweetGPUPower.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGPUPower.cpp
+@@ -0,0 +1,315 @@
++/*
++ * SweetGPUPower: first hardware step toward the Adreno 618, a reversible
++ * power-up of the GPU's CX domain. Matches the same /arm-io kgsl-3d0 node as
++ * SweetAdrenoProbe, in its own match category. Boot-arg sweetgpu=1 (default:
++ * absent = dormant, nothing is mapped or written). Runs once, 6 s after start.
++ *
++ * What it mirrors: the first calls of the downstream KGSL gmu_start()
++ * (MiCode/Xiaomi_Kernel_OpenSource, curtana-q-oss, drivers/gpu/msm/kgsl_gmu.c):
++ * enable the CX power domain, then the GMU clocks in the order of the device
++ * tree ("gmu_clk", "cxo_clk", "axi_clk", "memnoc_clk"). It does NOT vote RPMh,
++ * load firmware, boot the GMU, program the SMMU or touch the GX domain. The
++ * downstream GDSC driver (drivers/clk/qcom/gdsc-regulator.c) votes the CX rail
++ * to LOW_SVS first; here the level the bootloader left is used, so an enable
++ * timeout is a possible, harmless outcome and is reported.
++ *
++ * Steps (each is logged BEFORE the write, after a short sleep so the live log
++ * and the persistent log have caught up if the bus hangs):
++ *   1 read the baseline, 2 precondition checks, 3 CX GDSC on, 4 four clocks on,
++ *   5 read-only checks (GMU register file, GPU SMMU ARM ID registers),
++ *   6 revert everything this probe switched on, in reverse order.
++ * Registers (all verified in earlier notes; GMU/SMMU from the live device tree):
++ *   GPUCC 0x05090000: CX_GDSCR +0x106c, GX_GDSCR +0x100c, cx_gmu_clk +0x1098,
++ *     cxo_clk +0x109c, gmu RCG +0x1120/+0x1124.
++ *   GCC 0x00100000: gcc_ddrss_gpu_axi_clk +0x4452c, gcc_gpu_memnoc_gfx_clk +0x7100c.
++ *   GMU register N (downstream numbering) is at 0x05000000 + N*4.
++ *   GPU SMMU (ARM SMMUv2) 0x05040000.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define SWG_GCC_PA          0x00100000ull
++#define SWG_GCC_SIZE        0x00090000ull
++#define SWG_GPUCC_PA        0x05090000ull
++#define SWG_GMU_PA          0x0507c000ull   /* 16 KiB window holding GMU regs 0x1F400..0x1FFFF */
++#define SWG_SMMU_PA         0x05040000ull
++#define SWG_WIN             0x00004000ull   /* arm64 page */
++
++#define SWG_CX_GDSCR        0x106cu
++#define SWG_GX_GDSCR        0x100cu
++#define SWG_AHB_CLK         0x1078u
++#define SWG_RCG_CMD         0x1120u
++#define SWG_RCG_CFG         0x1124u
++
++#define SWG_PWR_ON          (1u << 31)
++#define SWG_HW_CONTROL      (1u << 1)
++#define SWG_SW_COLLAPSE     (1u << 0)
++#define SWG_CLK_DIS_WAIT    (0xfu << 12)
++#define SWG_CLK_OFF         (1u << 31)
++#define SWG_CLK_EN          (1u << 0)
++
++struct swg_clk {
++	const char *name;
++	bool inGcc;
++	uint32_t off;
++};
++
++/* Order is the downstream enable order. */
++static const swg_clk swg_clks[] = {
++	{ "gpu_cc_cx_gmu_clk", false, 0x1098 },
++	{ "gpu_cc_cxo_clk", false, 0x109c },
++	{ "gcc_ddrss_gpu_axi_clk", true, 0x4452c },
++	{ "gcc_gpu_memnoc_gfx_clk", true, 0x7100c },
++};
++#define SWG_NCLK (sizeof(swg_clks) / sizeof(swg_clks[0]))
++
++struct swg_gmu_reg {
++	const char *name;
++	uint32_t word;
++};
++
++static const swg_gmu_reg swg_gmu_regs[] = {
++	{ "CM3_SYSRESET", 0x1F800 }, { "CM3_BOOT_CONFIG", 0x1F801 }, { "CM3_FW_BUSY", 0x1F81A },
++	{ "CM3_FW_INIT_RESULT", 0x1F81C }, { "CM3_CFG", 0x1F82D }, { "ICACHE_CONFIG", 0x1F400 },
++	{ "RPMH_CTRL", 0x1F8E8 }, { "RPMH_POWER_STATE", 0x1F8EC }, { "HFI_CTRL_STATUS", 0x1F980 },
++	{ "GENERAL_0", 0x1F9C5 },
++};
++
++/* Hardware access in one place so the sequencing can be tested against a model. */
++static inline uint32_t
++swg_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++swg_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++class SweetGPUPower : public IOService
++{
++	OSDeclareDefaultStructors(SweetGPUPower);
++
++	IOWorkLoop *fWorkLoop;
++	IOTimerEventSource *fTimer;
++	vm_offset_t fGcc, fCc, fGmu, fSmmu;
++
++	static vm_offset_t mapWin(uint64_t pa, uint64_t size);
++	bool pollSet(vm_offset_t base, uint32_t off, uint32_t mask, bool wantSet, unsigned usTimeout);
++	void step(const char *what);
++	void run(void);
++	static void fired(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGPUPower, IOService);
++
++vm_offset_t
++SweetGPUPower::mapWin(uint64_t pa, uint64_t size)
++{
++	uint64_t base = pa & ~(SWG_WIN - 1);
++	uint64_t off = pa - base;
++	uint64_t len = (off + size + SWG_WIN - 1) & ~(SWG_WIN - 1);
++	vm_offset_t va = ml_io_map((vm_offset_t)base, (vm_size_t)len);
++
++	return va ? va + (vm_offset_t)off : 0;
++}
++
++bool
++SweetGPUPower::pollSet(vm_offset_t base, uint32_t off, uint32_t mask, bool wantSet, unsigned usTimeout)
++{
++	for (unsigned i = 0; i < usTimeout; i++) {
++		const bool isSet = (swg_rd(base, off) & mask) != 0;
++
++		if (isSet == wantSet) {
++			return true;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++/* Log what is about to happen, then wait so both logs are flushed before the write. */
++void
++SweetGPUPower::step(const char *what)
++{
++	IOLog("SWEET GPU: %s\n", what);
++	IOSleep(1200);
++}
++
++bool
++SweetGPUPower::start(IOService *provider)
++{
++	uint32_t on = 0;
++
++	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || on == 0) {
++		return false;   /* dormant */
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fWorkLoop = IOWorkLoop::workLoop();
++	fTimer = fWorkLoop ? IOTimerEventSource::timerEventSource(this, &SweetGPUPower::fired) : NULL;
++	if (fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		IOLog("SWEET GPU: no timer\n");
++		return false;
++	}
++	IOLog("SWEET GPU: CX power-up probe armed (reversible), runs in 6 s\n");
++	fTimer->setTimeoutMS(6000);
++	registerService();
++	return true;
++}
++
++void
++SweetGPUPower::run(void)
++{
++	bool clkEnabled[SWG_NCLK] = { false };
++	bool cxRequested = false;   /* we cleared SW_COLLAPSE: always set it again at the end */
++	bool cxOn = false;
++	bool clocksOk = true;       /* every clock the register reads below depend on is running */
++	uint32_t v;
++	uint32_t cxGdscrInitial;
++
++	fGcc = mapWin(SWG_GCC_PA, SWG_GCC_SIZE);
++	fCc = mapWin(SWG_GPUCC_PA, SWG_WIN);
++	fGmu = mapWin(SWG_GMU_PA, SWG_WIN);
++	fSmmu = mapWin(SWG_SMMU_PA, SWG_WIN);
++	if (!fGcc || !fCc || !fGmu || !fSmmu) {
++		IOLog("SWEET GPU: map failed (gcc=%d cc=%d gmu=%d smmu=%d), nothing touched\n",
++		    fGcc != 0, fCc != 0, fGmu != 0, fSmmu != 0);
++		return;
++	}
++
++	/* 1 baseline (reads only) */
++	IOLog("SWEET GPU: baseline cx_gdscr=%08x gx_gdscr=%08x cc_ahb=%08x gmu_rcg cmd=%08x cfg=%08x\n",
++	    swg_rd(fCc, SWG_CX_GDSCR), swg_rd(fCc, SWG_GX_GDSCR), swg_rd(fCc, SWG_AHB_CLK),
++	    swg_rd(fCc, SWG_RCG_CMD), swg_rd(fCc, SWG_RCG_CFG));
++	for (size_t i = 0; i < SWG_NCLK; i++) {
++		IOLog("SWEET GPU: baseline %s=%08x\n", swg_clks[i].name,
++		    swg_rd(swg_clks[i].inGcc ? fGcc : fCc, swg_clks[i].off));
++	}
++
++	/* 2 preconditions */
++	v = swg_rd(fCc, SWG_CX_GDSCR);
++	if (v & SWG_HW_CONTROL) {
++		IOLog("SWEET GPU: CX GDSC is under HW control (%08x), aborting, nothing written\n", v);
++		return;
++	}
++	if (swg_rd(fCc, SWG_GX_GDSCR) & SWG_PWR_ON) {
++		IOLog("SWEET GPU: GX domain is already on, aborting, nothing written\n");
++		return;
++	}
++	cxOn = (v & SWG_PWR_ON) != 0;
++	cxGdscrInitial = v;
++
++	/* 3 CX GDSC */
++	if (cxOn) {
++		IOLog("SWEET GPU: CX GDSC already on (%08x), will not be switched off\n", v);
++	} else {
++		step("enabling CX GDSC (CLK_DIS_WAIT=8, clear SW_COLLAPSE)");
++		v = (v & ~SWG_CLK_DIS_WAIT) | (8u << 12);
++		swg_wr(fCc, SWG_CX_GDSCR, v);
++		v &= ~SWG_SW_COLLAPSE;
++		cxRequested = true;
++		swg_wr(fCc, SWG_CX_GDSCR, v);
++		IODelay(1);
++		if (pollSet(fCc, SWG_CX_GDSCR, SWG_PWR_ON, true, 5000)) {
++			cxOn = true;
++			IODelay(2);
++			IOLog("SWEET GPU: CX GDSC on, cx_gdscr=%08x\n", swg_rd(fCc, SWG_CX_GDSCR));
++		} else {
++			IOLog("SWEET GPU: CX GDSC did not power on in 5 ms, cx_gdscr=%08x (CX rail level too low?)\n",
++			    swg_rd(fCc, SWG_CX_GDSCR));
++		}
++	}
++
++	/* 4 clocks, only if CX is on */
++	if (cxOn) {
++		for (size_t i = 0; i < SWG_NCLK; i++) {
++			const vm_offset_t base = swg_clks[i].inGcc ? fGcc : fCc;
++			char msg[80];
++
++			v = swg_rd(base, swg_clks[i].off);
++			if ((v & SWG_CLK_EN) && !(v & SWG_CLK_OFF)) {
++				IOLog("SWEET GPU: %s already running (%08x), left alone\n", swg_clks[i].name, v);
++				continue;
++			}
++			snprintf(msg, sizeof(msg), "enabling %s", swg_clks[i].name);
++			step(msg);
++			swg_wr(base, swg_clks[i].off, v | SWG_CLK_EN);
++			clkEnabled[i] = true;
++			if (pollSet(base, swg_clks[i].off, SWG_CLK_OFF, false, 5000)) {
++				IOLog("SWEET GPU: %s running, %08x\n", swg_clks[i].name, swg_rd(base, swg_clks[i].off));
++			} else {
++				IOLog("SWEET GPU: %s did not start in 5 ms (%08x), stopping the sequence here\n",
++				    swg_clks[i].name, swg_rd(base, swg_clks[i].off));
++				clocksOk = false;
++				break;
++			}
++		}
++
++		/* 5 read-only checks, only with every clock confirmed running (a block behind a stopped clock can hang the bus) */
++		if (!clocksOk) {
++			IOLog("SWEET GPU: skipping the GMU/SMMU register reads: a clock is not running\n");
++		} else {
++			for (size_t i = 0; i < sizeof(swg_gmu_regs) / sizeof(swg_gmu_regs[0]); i++) {
++				IOLog("SWEET GPU: GMU %s (reg %05x at 0x%x) = %08x\n", swg_gmu_regs[i].name, swg_gmu_regs[i].word,
++				    0x05000000u + swg_gmu_regs[i].word * 4u,
++				    swg_rd(fGmu, swg_gmu_regs[i].word * 4u - (uint32_t)(SWG_GMU_PA - 0x05000000ull)));
++			}
++			IOLog("SWEET GPU: SMMU sCR0=%08x IDR0=%08x IDR1=%08x IDR2=%08x\n", swg_rd(fSmmu, 0x0),
++			    swg_rd(fSmmu, 0x20), swg_rd(fSmmu, 0x24), swg_rd(fSmmu, 0x28));
++			IOLog("SWEET GPU: SMMU PIDR0-3=%08x %08x %08x %08x CIDR0-3=%08x %08x %08x %08x (CIDR expect 0d f0 05 b1)\n",
++			    swg_rd(fSmmu, 0xfe0), swg_rd(fSmmu, 0xfe4), swg_rd(fSmmu, 0xfe8), swg_rd(fSmmu, 0xfec),
++			    swg_rd(fSmmu, 0xff0), swg_rd(fSmmu, 0xff4), swg_rd(fSmmu, 0xff8), swg_rd(fSmmu, 0xffc));
++		}
++	}
++
++	/* 6 revert, reverse order */
++	step("reverting: clocks off, then CX GDSC collapse");
++	for (size_t i = SWG_NCLK; i-- > 0;) {
++		if (clkEnabled[i]) {
++			const vm_offset_t base = swg_clks[i].inGcc ? fGcc : fCc;
++
++			swg_wr(base, swg_clks[i].off, swg_rd(base, swg_clks[i].off) & ~SWG_CLK_EN);
++		}
++	}
++	if (cxRequested) {
++		uint32_t restore = swg_rd(fCc, SWG_CX_GDSCR);
++		restore = (restore & ~SWG_CLK_DIS_WAIT) |
++		    (cxGdscrInitial & SWG_CLK_DIS_WAIT) | SWG_SW_COLLAPSE;
++		swg_wr(fCc, SWG_CX_GDSCR, restore);
++		IODelay(10);
++	}
++	IOLog("SWEET GPU: done, final cx_gdscr=%08x gx_gdscr=%08x\n", swg_rd(fCc, SWG_CX_GDSCR),
++	    swg_rd(fCc, SWG_GX_GDSCR));
++	for (size_t i = 0; i < SWG_NCLK; i++) {
++		IOLog("SWEET GPU: final %s=%08x\n", swg_clks[i].name,
++		    swg_rd(swg_clks[i].inGcc ? fGcc : fCc, swg_clks[i].off));
++	}
++}
++
++void
++SweetGPUPower::fired(OSObject *owner, IOTimerEventSource *sender __unused)
++{
++	((SweetGPUPower *)owner)->run();
++}
++
++#endif /* SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -97,6 +97,12 @@
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'sweet,inventory';"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetGPUPower;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kgsl-3d0';"
++    "     'IOMatchCategory' = SweetGPUPower;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -20,6 +20,7 @@
+ iokit/Kernel/arm/SweetTSENS.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SweetPower.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetInventory.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetGPUPower.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

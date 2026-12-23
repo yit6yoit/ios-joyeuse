@@ -1,0 +1,972 @@
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 SPI touch support
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,5 +109,6 @@
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/sweet_touch_spi.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -52,6 +52,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_touch_spi_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -659,6 +660,7 @@
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
++	sweet_touch_spi_init();
+ 	return 0;
+ }
+ 
+--- /dev/null
++++ b/bsd/dev/sweet_touch_spi.c
+@@ -0,0 +1,939 @@
++/*
++ * JOYEUSE / miatoll (Redmi Note 9 Pro): FocalTech FT8756 SPI touch bring-up.
++ *
++ * Bus:    QUPv3 wrapper 1 SE5 (global SE11) at 0x0a94000, SPI mode 0, 8 bit,
++ *         pins GPIO53..56 = TLMM function 2 ("qup15"), WEST tile.
++ * Sideband: reset GPIO8 (active low), IRQ GPIO9 (active low), NORTH tile.
++ * Power:  touch_vddio = pm6150_l18 (1.8 V, RPMh "ldoa18"); LAB/IBB are the
++ *         panel bias rails and are already on while the display works.
++ * Protocol (read side only) follows the vendor focaltech_spi.c:
++ *   tx = [reg][0xA0][len>>8][len][0 0 0][len zero bytes][0 0]
++ *   rx = status byte at [3] (bits 0xA0 must be clear), data at [7],
++ *        then CRC16 (init 0xFFFF, poly 0x8408 reflected), low byte first.
++ *
++ * Normal probe reads the touch IC. Optional boot-arg bit 8 loads the vendor
++ * Huaxing firmware into volatile PRAM/DRAM and starts it; it does not erase
++ * or write nonvolatile flash. Firmware bytes are supplied in /chosen by
++ * tools/mkpayload.py --touch-firmware and are never embedded in this patch.
++ *
++ * Boot-arg sweettouchspi (bit flags, default 0 = off):
++ *   1  probe: clocks, SE, pins, reset pulse, read chip id, log everything
++ *   2  vote ldoa18 = 1800 mV through RPMh before the reset pulse
++ *   4  after a good chip id, poll touch reports and feed iOS HID events
++ *   8  load the supplied Huaxing image into volatile PRAM/DRAM and start it
++ * Other boot-args: sweettouchdelay (s, default 45), sweettouchspidiv
++ * (SE clock divider from 19.2 MHz, default 3 = 6.4 MHz; DT limit is 8 MHz).
++ * Keep sweettouch=0 so the old sweet I2C driver stays off.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void sweet_touch_spi_init(void);
++
++#define TS_SE_PA        0x00a94000u
++#define TS_GCC_PA       0x00100000u
++#define TS_WEST_PA      0x03500000u /* TLMM 0x3400000 + WEST 0x100000 */
++#define TS_NORTH_PA     0x03900000u /* TLMM 0x3400000 + NORTH 0x500000 */
++#define TS_GCC_VOTE     0x52008u    /* gcc-atoll: wrap1 core2x/core/ahb + S5 */
++#define TS_VOTE_MASK    ((0x0fu << 18) | (1u << 27))
++#define TS_RCG          0x18608u    /* gcc_qupv3_wrap1_s5_clk_src */
++#define TS_GPIO_CFG(n)  ((uint32_t)(n) * 0x1000u)
++#define TS_GPIO_IO(n)   (TS_GPIO_CFG(n) + 4u)
++#define TS_PIN_RESET    8u
++#define TS_PIN_IRQ      9u
++#define TS_PIN_SPI0     53u
++#define TS_PIN_SPI_N    4u
++#define TS_SPI_MUX      2u          /* gpio=0, mi2s_0=1, qup15=2 */
++#define TS_MAX_POINTS   10u         /* full 62-byte, 10-contact report */
++#define TS_MAX_ID       10u
++#define TS_MAX_XFER     80u         /* bounded stack buffers; FIFO is streamed */
++#define TS_CHIP_IDH     0x87u
++#define TS_CHIP_IDL     0x56u
++
++#define SE_STATUS       0x040u
++#define SE_MCLK         0x048u
++#define SE_FW           0x068u
++#define SE_CLK_SEL      0x07cu
++#define SE_BYTE_GRAN    0x254u
++#define SE_DMA          0x258u
++#define SE_SPI_CPHA     0x224u
++#define SE_SPI_LOOP     0x22cu
++#define SE_SPI_CPOL     0x230u
++#define SE_SPI_DEMUXINV 0x24cu
++#define SE_SPI_DEMUXSEL 0x250u
++#define SE_SPI_TRANSCFG 0x25cu
++#define SE_SPI_WORDLEN  0x268u
++#define SE_TX_LEN       0x26cu
++#define SE_RX_LEN       0x270u
++#define SE_SPI_DELAY    0x278u
++#define SE_CMD          0x600u
++#define SE_CTRL         0x604u
++#define SE_IRQ          0x610u
++#define SE_IRQ_EN       0x614u
++#define SE_IRQ_CLR      0x618u
++#define SE_TX           0x700u
++#define SE_RX           0x780u
++#define SE_TX_COUNT     0x800u
++#define SE_RX_COUNT     0x804u
++#define SE_TX_WM        0x80cu
++#define SE_HW_TX        0xe24u
++#define SE_HW_RX        0xe28u
++#define SE_RX_WM_IRQ    (1u << 26)
++#define SE_RX_LAST      (1u << 27)
++#define SE_TX_WM_IRQ    (1u << 30)
++#define SE_DONE         (1u << 0)
++/* overrun, illegal cmd, cmd failure, cancel, abort + FIFO errors (no I2C GP irqs) */
++#define SE_ERRORS       (0x3eu | (1u << 12) | (1u << 13) | (3u << 24) | (3u << 28))
++#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
++#define SPI_FULL_DUPLEX 3u
++/* Same 8-bit, 4 words/FIFO word, MSB-first packing the I2C driver verified. */
++#define SE_PACK0        0x0007f8feu
++#define SE_PACK1        0x000ffefeu
++
++static struct {
++	vm_offset_t se, gcc, west, north;
++	bool started, dead;
++	unsigned max_xfer, tx_depth, rx_depth, div;
++	uint32_t irq_last;
++	uint32_t active;
++	int x[TS_MAX_ID], y[TS_MAX_ID];
++} ts;
++static int ts_sleep_chan;
++
++static uint32_t
++ts_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++ts_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++ts_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ts_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++ts_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(ts_rd(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++ts_gpio(vm_offset_t tile, unsigned pin, unsigned mux, unsigned pull,
++    unsigned drive, bool out, bool high)
++{
++	uint32_t cfg = ts_rd(tile, TS_GPIO_CFG(pin));
++	if (out) {
++		/* Latch the wanted level before enabling the output driver. */
++		ts_wr(tile, TS_GPIO_IO(pin),
++		    (ts_rd(tile, TS_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	ts_wr(tile, TS_GPIO_CFG(pin), cfg);
++}
++
++static bool
++ts_clocks(void)
++{
++	ts_wr(ts.gcc, TS_GCC_VOTE, ts_rd(ts.gcc, TS_GCC_VOTE) | TS_VOTE_MASK);
++	uint32_t dfs = ts_rd(ts.gcc, TS_RCG + 0x14u);
++	uint32_t cfg = ts_rd(ts.gcc, TS_RCG + 4u);
++	printf("SWEET TOUCHSPI: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
++	    ts_rd(ts.gcc, TS_GCC_VOTE), ts_rd(ts.gcc, TS_RCG), cfg, dfs);
++	if (dfs & 1u) {
++		cfg = ts_rd(ts.gcc, TS_RCG + 0x1cu);
++		if ((cfg & 0x371fu) != 1u) {
++			printf("SWEET TOUCHSPI: DFS level0=%#x is not XO/1; need clock integration\n", cfg);
++			return false;
++		}
++	} else {
++		/* XO parent 0, HID divider 1 => 19.2 MHz. No PLL or voltage change. */
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
++		ts_wr(ts.gcc, TS_RCG + 4u, cfg);
++		ts_wr(ts.gcc, TS_RCG, ts_rd(ts.gcc, TS_RCG) | 1u);
++		if (!ts_wait_clear(ts.gcc, TS_RCG, 1u)) {
++			printf("SWEET TOUCHSPI: RCG update timeout\n");
++			return false;
++		}
++	}
++	const uint32_t branches[] = {0x18004, 0x18008, 0x1800c, 0x18010, 0x18604};
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		uint32_t state = ts_rd(ts.gcc, branches[i]);
++		if (branches[i] == 0x18010u && (state & (1u << 1))) {
++			printf("SWEET TOUCHSPI: S-AHB HWCG enabled; idle halt state accepted (%#x)\n", state);
++			continue;
++		}
++		if (state & (1u << 31)) {
++			printf("SWEET TOUCHSPI: GCC branch %#x halted (%#x)\n", branches[i], state);
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++ts_se_init(void)
++{
++	uint32_t fw = ts_rd(ts.se, SE_FW);
++	uint32_t tx = ts_rd(ts.se, SE_HW_TX), rx = ts_rd(ts.se, SE_HW_RX);
++	unsigned proto = (fw >> 8) & 0xffu;
++	unsigned depth = (tx >> 16) & 0x3fu;
++	printf("SWEET TOUCHSPI: se11 fw=%#x proto=%u status=%#x tx=%#x rx=%#x fifo-dis=%#x\n",
++	    fw, proto, ts_rd(ts.se, SE_STATUS), tx, rx, ts_rd(ts.se, 0x64));
++	if (proto != 1u || (ts_rd(ts.se, 0x64) & 1u) || ((tx >> 24) & 0x3fu) != 32u ||
++	    ((rx >> 24) & 0x3fu) != 32u || depth < 12u || ((rx >> 16) & 0x3fu) < 12u) {
++		printf("SWEET TOUCHSPI: need ABL-loaded SPI firmware (proto 1) and 32-bit FIFOs of >= 12 words; stopping\n");
++		return false;
++	}
++	if (ts_rd(ts.se, SE_STATUS) & 0x1001u) {
++		printf("SWEET TOUCHSPI: SE11 already busy; stopping\n");
++		return false;
++	}
++	ts.tx_depth = depth;
++	ts.rx_depth = (rx >> 16) & 0x3fu;
++	ts.max_xfer = TS_MAX_XFER;
++	ts_wr(ts.se, 0xe18, 0);
++	ts_wr(ts.se, 0xe1c, 0);
++	ts_wr(ts.se, 0x644, 0);
++	ts_wr(ts.se, SE_IRQ_CLR, 0xffffffffu);
++	ts_wr(ts.se, 0x648, 0xffffffffu);
++	ts_wr(ts.se, SE_DMA, 0);
++	ts_wr(ts.se, 0x28, ts_rd(ts.se, 0x28) | 0x7fu);
++	ts_wr(ts.se, 0xe30, ts_rd(ts.se, 0xe30) | 0x0fu);
++	ts_wr(ts.se, 0x24, 0x7f);
++	ts_wr(ts.se, 0x20, 1);
++	ts_wr(ts.se, SE_CLK_SEL, 0);
++	ts_wr(ts.se, SE_MCLK, (ts.div << 4) | 1u);
++	/* SPI mode 0, CS0, no loopback, no CS inversion, no extra delays. */
++	ts_wr(ts.se, SE_SPI_LOOP, 0);
++	ts_wr(ts.se, SE_SPI_DEMUXSEL, 0);
++	ts_wr(ts.se, SE_SPI_CPHA, 0);
++	ts_wr(ts.se, SE_SPI_CPOL, 0);
++	ts_wr(ts.se, SE_SPI_DEMUXINV, 0);
++	ts_wr(ts.se, SE_SPI_DELAY, 0);
++	ts_wr(ts.se, SE_SPI_WORDLEN, (ts_rd(ts.se, SE_SPI_WORDLEN) & ~0x3ffu) | (8u - 4u));
++	ts_wr(ts.se, SE_SPI_TRANSCFG, ts_rd(ts.se, SE_SPI_TRANSCFG) & ~1u);
++	ts_wr(ts.se, SE_BYTE_GRAN, 0);
++	ts_wr(ts.se, 0x260, SE_PACK0);
++	ts_wr(ts.se, 0x264, SE_PACK1);
++	ts_wr(ts.se, 0x284, SE_PACK0);
++	ts_wr(ts.se, 0x288, SE_PACK1);
++	ts_wr(ts.se, SE_TX_WM, 0);
++	ts_wr(ts.se, 0x810, 0);
++	ts_wr(ts.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
++	ts_wr(ts.se, SE_IRQ_EN, SE_EVENTS);
++	printf("SWEET TOUCHSPI: clk div=%u (%u kHz) fifo tx/rx=%u/%u words max-xfer=%u word-len=%#x packing=%#x/%#x\n",
++	    ts.div, 19200u / ts.div, ts.tx_depth, ts.rx_depth, ts.max_xfer, ts_rd(ts.se, SE_SPI_WORDLEN),
++	    ts_rd(ts.se, 0x260), ts_rd(ts.se, 0x264));
++	if (ts_rd(ts.se, 0x260) != SE_PACK0 || ts_rd(ts.se, 0x264) != SE_PACK1 ||
++	    ts_rd(ts.se, 0x284) != SE_PACK0 || ts_rd(ts.se, 0x288) != SE_PACK1) {
++		printf("SWEET TOUCHSPI: packing readback mismatch; stopping\n");
++		return false;
++	}
++	if ((ts_rd(ts.se, SE_TX_COUNT) & 0xfffffffu) || (ts_rd(ts.se, SE_RX_COUNT) & 0x1ffffffu)) {
++		printf("SWEET TOUCHSPI: inherited FIFO data; stopping\n");
++		return false;
++	}
++	return true;
++}
++
++static void
++ts_abort(void)
++{
++	ts_wr(ts.se, SE_CTRL, 2);
++	bool done = false;
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (ts_rd(ts.se, SE_IRQ) & (1u << 5)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done || !ts_wait_clear(ts.se, SE_STATUS, 1u)) {
++		ts.dead = true;
++		printf("SWEET TOUCHSPI: abort failed status=%#x irq=%#x; stopping\n",
++		    ts_rd(ts.se, SE_STATUS), ts_rd(ts.se, SE_IRQ));
++	}
++	for (unsigned i = 0; i < 64 && (ts_rd(ts.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
++		(void)ts_rd(ts.se, SE_RX);
++	}
++	ts_wr(ts.se, SE_IRQ_CLR, 0xffffffffu);
++	if (ts_rd(ts.se, SE_TX_COUNT) & 0xfffffffu) {
++		ts.dead = true;
++		printf("SWEET TOUCHSPI: TX FIFO not empty after abort; stopping\n");
++	}
++}
++
++/* One full-duplex FIFO transfer, CS asserted for its whole length. */
++static int
++ts_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
++	if (ts.dead || !len || len > ts.max_xfer) {
++		return EINVAL;
++	}
++	if (!ts_wait_clear(ts.se, SE_STATUS, 1u)) {
++		ts.dead = true;
++		return EBUSY;
++	}
++	ts_wr(ts.se, SE_IRQ_CLR, 0xffffffffu);
++	ts_wr(ts.se, SE_TX_WM, 1u);
++	ts_wr(ts.se, SE_TX_LEN, len);
++	ts_wr(ts.se, SE_RX_LEN, len);
++	ts_wr(ts.se, SE_CMD, SPI_FULL_DUPLEX << 27);
++	unsigned sent = 0, got = 0;
++	int err = ETIMEDOUT;
++	for (unsigned i = 0; i < 30000; ++i) {
++		uint32_t irq = ts_rd(ts.se, SE_IRQ);
++		ts.irq_last = irq;
++		if (irq & SE_ERRORS) {
++			err = EIO;
++			break;
++		}
++		if (irq & SE_TX_WM_IRQ) {
++			uint32_t queued = ts_rd(ts.se, SE_TX_COUNT) & 0xfffffffu;
++			if (queued > ts.tx_depth) {
++				err = EIO;
++				break;
++			}
++			unsigned free_words = ts.tx_depth - queued;
++			while (free_words-- && sent < len) {
++				uint32_t word = 0;
++				unsigned bytes = len - sent;
++				if (bytes > 4u) {
++					bytes = 4u;
++				}
++				for (unsigned j = 0; j < bytes; ++j) {
++					word |= (uint32_t)tx[sent + j] << (8u * j);
++				}
++				ts_wr(ts.se, SE_TX, word);
++				sent += bytes;
++			}
++			if (sent == len) {
++				ts_wr(ts.se, SE_TX_WM, 0);
++			}
++		}
++		uint32_t count = ts_rd(ts.se, SE_RX_COUNT) & 0x1ffffffu;
++		if (count > ts.rx_depth || count > (len - got + 3u) / 4u) {
++			err = EIO;
++			break;
++		}
++		while (count--) {
++			uint32_t word = ts_rd(ts.se, SE_RX);
++			for (unsigned j = 0; j < 4u && got < len; ++j) {
++				rx[got++] = (uint8_t)(word >> (8u * j));
++			}
++		}
++		if (irq & SE_DONE) {
++			irq = ts_rd(ts.se, SE_IRQ);
++			if (irq & SE_ERRORS) {
++				err = EIO;
++				break;
++			}
++			ts_wr(ts.se, SE_IRQ_CLR, irq);
++			if (got == len && sent == len) {
++				return 0;
++			}
++			err = EIO;
++			break;
++		}
++		ts_wr(ts.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
++		delay(1);
++	}
++	ts_abort();
++	return err;
++}
++
++static uint16_t
++ts_crc16(const uint8_t *p, unsigned n)
++{
++	uint16_t crc = 0xffffu;
++	for (unsigned i = 0; i < n; ++i) {
++		crc ^= p[i];
++		for (unsigned j = 0; j < 8; ++j) {
++			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0x8408u) : (uint16_t)(crc >> 1);
++		}
++	}
++	return crc;
++}
++
++static void
++ts_dump(const char *tag, const uint8_t *p, unsigned n)
++{
++	char line[3 * 16 + 1];
++	for (unsigned off = 0; off < n; off += 16) {
++		unsigned m = (n - off) < 16 ? (n - off) : 16;
++		for (unsigned j = 0; j < m; ++j) {
++			(void)snprintf(line + j * 3u, 4, "%02x ", p[off + j]);
++		}
++		printf("SWEET TOUCHSPI: %s +%u: %s\n", tag, off, line);
++	}
++}
++
++/* Vendor fts_read(): header 4 + 3 dummy + n data + 2 CRC, status in rx[3]. */
++static int
++ts_read(uint8_t reg, uint8_t *data, unsigned n, bool verbose)
++{
++	uint8_t tx[80], rx[80];
++	unsigned total = 7u + n + 2u;
++	if (!n || total > sizeof(tx)) {
++		return EINVAL;
++	}
++	int err = EIO;
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		memset(tx, 0, sizeof(tx));
++		memset(rx, 0, sizeof(rx));
++		tx[0] = reg;
++		tx[1] = 0xa0u;
++		tx[2] = (uint8_t)(n >> 8);
++		tx[3] = (uint8_t)n;
++		err = ts_xfer(tx, rx, total);
++		if (verbose) {
++			printf("SWEET TOUCHSPI: read reg=%#x n=%u try=%u err=%d irq=%#x status=%#x\n",
++			    reg, n, attempt, err, ts.irq_last, rx[3]);
++			ts_dump("tx", tx, total < 16u ? total : 16u);
++			ts_dump("rx", rx, total < 16u ? total : 16u);
++		}
++		if (!err) {
++			uint16_t want = (uint16_t)(rx[7u + n] | ((uint16_t)rx[8u + n] << 8));
++			if ((rx[3] & 0xa0u) == 0 && ts_crc16(rx + 7, n) == want) {
++				memcpy(data, rx + 7, n);
++				delay(150); /* vendor CS_HIGH_DELAY */
++				return 0;
++			}
++			err = EIO;
++		}
++		if (ts.dead) {
++			break;
++		}
++		delay(150);
++	}
++	return err;
++}
++
++static int
++ts_write(uint8_t cmd, const uint8_t *data, unsigned n)
++{
++	uint8_t tx[80], rx[80];
++	unsigned total = 4u + (n ? 3u + n : 0u);
++	if ((n && !data) || total > sizeof(tx)) {
++		return EINVAL;
++	}
++	memset(tx, 0, sizeof(tx));
++	tx[0] = cmd;
++	tx[1] = 0x00u;
++	tx[2] = (uint8_t)(n >> 8);
++	tx[3] = (uint8_t)n;
++	if (n) {
++		memcpy(tx + 7, data, n);
++	}
++	int err = EIO;
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		memset(rx, 0, sizeof(rx));
++		err = ts_xfer(tx, rx, total);
++		if (!err && (rx[3] & 0xa0u) == 0) {
++			delay(150);
++			return 0;
++		}
++		err = EIO;
++		if (ts.dead) {
++			break;
++		}
++		delay(150);
++	}
++	return err;
++}
++
++#define TS_FW_APPINFO_OFFSET 0x100u
++#define TS_FW_APP2_OFFSET    (88u * 1024u)
++#define TS_FW_ECC_MAX        32766u
++#define TS_FW_WRITE_CHUNK    56u
++#define TS_FW_ECC_OK         0xa5u
++
++static void
++ts_fw_reset_controller(void)
++{
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	ts_wait(2);
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
++	ts_wait(300);
++}
++
++static uint16_t
++ts_fw_ecc(const uint8_t *data, unsigned len)
++{
++	uint16_t ecc = 0;
++	for (unsigned i = 0; i < len; i += 2) {
++		ecc ^= (uint16_t)(((uint16_t)data[i] << 8) | data[i + 1]);
++		for (unsigned bit = 0; bit < 16; ++bit) {
++			ecc = (ecc & 1u) ? (uint16_t)((ecc >> 1) ^ 0x8408u) :
++			    (uint16_t)(ecc >> 1);
++		}
++	}
++	return ecc;
++}
++
++static int
++ts_fw_ecc_check(const uint8_t *data, unsigned len, uint32_t address)
++{
++	for (unsigned offset = 0; offset < len;) {
++		unsigned chunk = len - offset;
++		if (chunk > TS_FW_ECC_MAX) {
++			chunk = TS_FW_ECC_MAX;
++		}
++		uint32_t addr = address + offset;
++		uint8_t cmd[6] = {
++			(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr,
++			(uint8_t)(chunk >> 16), (uint8_t)(chunk >> 8), (uint8_t)chunk
++		};
++		int err = ts_write(0xccu, cmd, sizeof(cmd));
++		if (err) {
++			return err;
++		}
++		uint8_t ready = 0;
++		for (unsigned retry = 0; retry < 100; ++retry) {
++			err = ts_read(0xceu, &ready, 1, false);
++			if (err) {
++				return err;
++			}
++			if (ready == TS_FW_ECC_OK) {
++				break;
++			}
++			delay(1);
++		}
++		if (ready != TS_FW_ECC_OK) {
++			return ETIMEDOUT;
++		}
++		uint8_t result[2] = {0};
++		err = ts_read(0xcdu, result, sizeof(result), false);
++		if (err) {
++			return err;
++		}
++		uint16_t controller = (uint16_t)(((uint16_t)result[0] << 8) | result[1]);
++		uint16_t host = ts_fw_ecc(data + offset, chunk);
++		if (controller != host) {
++			printf("SWEET TOUCHSPI: firmware ECC mismatch addr=%#x host=%#x controller=%#x\n",
++			    addr, host, controller);
++			return EIO;
++		}
++		offset += chunk;
++	}
++	return 0;
++}
++
++static int
++ts_fw_write_region(const uint8_t *data, unsigned len, uint32_t address)
++{
++	for (unsigned offset = 0; offset < len;) {
++		unsigned chunk = len - offset;
++		if (chunk > TS_FW_WRITE_CHUNK) {
++			chunk = TS_FW_WRITE_CHUNK;
++		}
++		uint32_t addr = address + offset;
++		uint8_t set_addr[3] = {
++			(uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr
++		};
++		int err = ts_write(0xadu, set_addr, sizeof(set_addr));
++		if (err) {
++			return err;
++		}
++		err = ts_write(0xaeu, data + offset, chunk);
++		if (err) {
++			return err;
++		}
++		offset += chunk;
++	}
++	return 0;
++}
++
++static int
++ts_fw_load(const uint8_t *image, unsigned image_len)
++{
++	if (!image || image_len != 180224u ||
++	    image_len < TS_FW_APPINFO_OFFSET + 12u) {
++		printf("SWEET TOUCHSPI: firmware image size/availability invalid (%u)\n", image_len);
++		ts_fw_reset_controller();
++		return EINVAL;
++	}
++	const uint8_t *info = image + TS_FW_APPINFO_OFFSET;
++	unsigned code_len = ((unsigned)info[0] << 8) | info[1];
++	unsigned code_len_inv = ((unsigned)info[2] << 8) | info[3];
++	unsigned dram_len = ((unsigned)info[8] << 8) | info[9];
++	unsigned dram_len_inv = ((unsigned)info[10] << 8) | info[11];
++	unsigned app_size = code_len * 2u;
++	unsigned dram_size = dram_len * 2u;
++	if (!code_len || (code_len + code_len_inv != 0xffffu) ||
++	    !dram_len || (dram_len + dram_len_inv != 0xffffu) ||
++	    (app_size & 1u) || (dram_size & 1u) ||
++	    app_size > TS_FW_APP2_OFFSET || app_size + dram_size > image_len) {
++		printf("SWEET TOUCHSPI: firmware image header invalid app=%u dram=%u total=%u\n",
++		    app_size, dram_size, image_len);
++		ts_fw_reset_controller();
++		return EINVAL;
++	}
++	printf("SWEET TOUCHSPI: Huaxing image validated app=%u dram=%u total=%u\n",
++	    app_size, dram_size, image_len);
++
++	/* Follow the vendor upgrade path: hardware reset, 0x55, then ROM ID check. */
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	ts_wait(2);
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
++	ts_wait(8);
++	int err = ts_write(0x55u, NULL, 0);
++	if (err) {
++		ts_fw_reset_controller();
++		return err;
++	}
++	ts_wait(8);
++	uint8_t bootid[2] = {0};
++	err = ts_read(0x90u, bootid, sizeof(bootid), false);
++	if (err || bootid[0] != TS_CHIP_IDH || bootid[1] != TS_CHIP_IDL) {
++		printf("SWEET TOUCHSPI: refusing firmware write; boot id read err=%d id=%02x:%02x\n",
++		    err, bootid[0], bootid[1]);
++		ts_fw_reset_controller();
++		return err ? err : ENODEV;
++	}
++	printf("SWEET TOUCHSPI: firmware ROM ID confirmed %02x:%02x; uploading PRAM\n",
++	    bootid[0], bootid[1]);
++
++	err = ts_fw_write_region(image, app_size, 0);
++	if (err) {
++		printf("SWEET TOUCHSPI: PRAM transfer failed %d\n", err);
++	}
++	if (!err) {
++		err = ts_fw_ecc_check(image, app_size, 0);
++		if (err) {
++			printf("SWEET TOUCHSPI: PRAM ECC check failed %d\n", err);
++		}
++	}
++	if (!err) {
++		err = ts_fw_write_region(image + app_size, dram_size, 0x00d00000u);
++		if (err) {
++			printf("SWEET TOUCHSPI: DRAM transfer failed %d\n", err);
++		}
++	}
++	if (!err) {
++		err = ts_fw_ecc_check(image + app_size, dram_size, 0x00d00000u);
++		if (err) {
++			printf("SWEET TOUCHSPI: DRAM ECC check failed %d\n", err);
++		}
++	}
++	if (!err) {
++		err = ts_write(0x08u, NULL, 0);
++		if (err) {
++			printf("SWEET TOUCHSPI: start-app command failed %d\n", err);
++		}
++	}
++	if (err) {
++		printf("SWEET TOUCHSPI: volatile firmware load failed %d; resetting controller\n", err);
++		ts_fw_reset_controller();
++		return err;
++	}
++	ts_wait(50);
++	for (unsigned retry = 0; retry < 60 && !ts.dead; ++retry) {
++		uint8_t idh = 0, idl = 0;
++		int e1 = ts_read(0xa3u, &idh, 1, false);
++		int e2 = ts_read(0x9fu, &idl, 1, false);
++		if (!e1 && !e2 && idh == TS_CHIP_IDH && idl == TS_CHIP_IDL) {
++			printf("SWEET TOUCHSPI: volatile firmware running id=%02x:%02x after %u tries\n",
++			    idh, idl, retry + 1);
++			return 0;
++		}
++		ts_wait(50);
++	}
++	printf("SWEET TOUCHSPI: firmware started but application ID did not become valid\n");
++	ts_fw_reset_controller();
++	return EIO;
++}
++
++static int
++ts_fw_from_adt(const uint8_t **image, unsigned *image_len)
++{
++	DTEntry chosen = NULL;
++	const void *property = NULL;
++	unsigned int property_len = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "sweet,joyeuse-touch-firmware",
++	    &property, &property_len) != kSuccess || !property || !property_len) {
++		return ENOENT;
++	}
++	*image = (const uint8_t *)property;
++	*image_len = property_len;
++	return 0;
++}
++
++static void
++ts_report(uint32_t mask, const int *x, const int *y)
++{
++	for (unsigned id = 0; id < TS_MAX_ID; ++id) {
++		uint32_t bit = 1u << id;
++		if (mask & bit) {
++			if (!(ts.active & bit) || x[id] != ts.x[id] || y[id] != ts.y[id]) {
++				sweet_hid_touch((int)id, 1, x[id], y[id]);
++			}
++			ts.x[id] = x[id];
++			ts.y[id] = y[id];
++		} else if (ts.active & bit) {
++			sweet_hid_touch((int)id, 0, ts.x[id], ts.y[id]);
++		}
++	}
++	ts.active = mask;
++}
++
++/* d[0] = reg 0x01 (0x9X marker), d[1] = reg 0x02 (count), points from reg 0x03. */
++static int
++ts_poll_touch(void)
++{
++	uint8_t d[2 + 6 * TS_MAX_POINTS];
++	int x[TS_MAX_ID] = {0}, y[TS_MAX_ID] = {0};
++	uint32_t mask = 0, seen = 0;
++	int err = ts_read(0x01, d, sizeof(d), false);
++	if (err) {
++		return err;
++	}
++	if ((d[0] & 0xf0u) != 0x90u) {
++		return EIO;
++	}
++	unsigned n = d[1] & 15u, active = 0, count = n < TS_MAX_POINTS ? n : TS_MAX_POINTS;
++	if (n == 15u) {
++		return EIO; /* vendor "buffer is 0xFF, needs recovery" marker */
++	}
++	for (unsigned i = 0; i < count; ++i) {
++		const uint8_t *p = d + 2u + 6u * i;
++		unsigned id = p[2] >> 4, event = p[0] >> 6;
++		if (id >= TS_MAX_ID) {
++			break;
++		}
++		if (seen & (1u << id)) {
++			return EIO;
++		}
++		seen |= 1u << id;
++		if (event == 1u) {
++			continue; /* UP record */
++		}
++		if (event == 3u) {
++			return EIO;
++		}
++		unsigned px = ((unsigned)(p[0] & 15u) << 8) | p[1];
++		unsigned py = ((unsigned)(p[2] & 15u) << 8) | p[3];
++		if (px > 1079 || py > 2399) {
++			return EIO;
++		}
++		mask |= 1u << id;
++		x[id] = (int)px;
++		y[id] = (int)py;
++		++active;
++	}
++	if (n <= TS_MAX_POINTS && active != n) {
++		return EIO;
++	}
++	ts_report(mask, x, y);
++	return 0;
++}
++
++static void
++ts_thread(void *arg, wait_result_t result)
++{
++	int flags = 0, delay_s = 45, div = 3;
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("sweettouchspi", &flags, sizeof(flags));
++	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
++	(void)PE_parse_boot_argn("sweettouchspidiv", &div, sizeof(div));
++	if (delay_s < 0 || delay_s > 180) {
++		delay_s = 45;
++	}
++	if (div < 3 || div > 31) {
++		div = 3; /* never exceed the DT limit of 8 MHz from 19.2 MHz */
++	}
++	ts.div = (unsigned)div;
++	printf("SWEET TOUCHSPI: flags=%#x, starting in %d s\n", flags, delay_s);
++	ts_wait((unsigned)delay_s * 1000u);
++	ts.gcc = ml_io_map(TS_GCC_PA, 0x60000);
++	ts.west = ml_io_map(TS_WEST_PA, 0x40000);
++	ts.north = ml_io_map(TS_NORTH_PA, 0x10000);
++	ts.se = ml_io_map(TS_SE_PA, 0x4000);
++	if (!ts.gcc || !ts.west || !ts.north || !ts.se) {
++		printf("SWEET TOUCHSPI: MMIO mapping failed\n");
++		goto out;
++	}
++	if (!ts_clocks() || !ts_se_init()) {
++		goto out;
++	}
++	printf("SWEET TOUCHSPI: TLMM before: reset=%#x/%#x irq=%#x/%#x spi53=%#x spi54=%#x spi55=%#x spi56=%#x\n",
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)),
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_IRQ)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_IRQ)),
++	    ts_rd(ts.west, TS_GPIO_CFG(53)), ts_rd(ts.west, TS_GPIO_CFG(54)),
++	    ts_rd(ts.west, TS_GPIO_CFG(55)), ts_rd(ts.west, TS_GPIO_CFG(56)));
++	/* Hold the IC in reset while pins and rails settle; IRQ is an input. */
++	ts_gpio(ts.north, TS_PIN_IRQ, 0, 3, 3, false, false);
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	if (flags & 2) {
++		int perr = sweet_rpmh_vreg_enable("ldoa18", 1800);
++		if (perr) {
++			printf("SWEET TOUCHSPI: ldoa18 RPMh vote failed %d; stopping\n", perr);
++			goto out;
++		}
++		ts_wait(10);
++	}
++	for (unsigned i = 0; i < TS_PIN_SPI_N; ++i) {
++		ts_gpio(ts.west, TS_PIN_SPI0 + i, TS_SPI_MUX, 0, 2, false, false);
++	}
++	ts_wait(5);
++	/* Vendor reset: low >= 1 ms, high, then the firmware needs time to boot. */
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, false);
++	printf("SWEET TOUCHSPI: reset asserted cfg=%#x io=%#x\n",
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)));
++	ts_wait(2);
++	ts_gpio(ts.north, TS_PIN_RESET, 0, 3, 3, true, true);
++	ts_wait(300);
++	printf("SWEET TOUCHSPI: TLMM after: reset=%#x/%#x irq=%#x/%#x spi53=%#x spi54=%#x spi55=%#x spi56=%#x\n",
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)),
++	    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_IRQ)), ts_rd(ts.north, TS_GPIO_IO(TS_PIN_IRQ)),
++	    ts_rd(ts.west, TS_GPIO_CFG(53)), ts_rd(ts.west, TS_GPIO_CFG(54)),
++	    ts_rd(ts.west, TS_GPIO_CFG(55)), ts_rd(ts.west, TS_GPIO_CFG(56)));
++	uint8_t idh = 0, idl = 0, fw = 0, vendor = 0, mode = 0;
++	bool ok = false;
++	for (unsigned tries = 0; tries < 60 && !ts.dead; ++tries) {
++		bool verbose = tries < 3;
++		int e1 = ts_read(0xa3, &idh, 1, verbose);
++		int e2 = ts_read(0x9f, &idl, 1, verbose);
++		if (!e1 && !e2 && idh == TS_CHIP_IDH && idl == TS_CHIP_IDL) {
++			ok = true;
++			break;
++		}
++		if (verbose || (tries % 10u) == 0) {
++			printf("SWEET TOUCHSPI: chip id try %u: err=%d/%d id=%02x:%02x (want %02x:%02x)\n",
++			    tries, e1, e2, idh, idl, TS_CHIP_IDH, TS_CHIP_IDL);
++		}
++		ts_wait(50);
++	}
++	if (!ok) {
++		uint8_t bootid[2] = {0}, start2 = 0xaau;
++		int werr = ts_write(0x55u, &start2, 1u);
++		int rerr = EIO;
++		if (!werr) {
++			ts_wait(12);
++			rerr = ts_read(0x90u, bootid, sizeof(bootid), true);
++		}
++		printf("SWEET TOUCHSPI: boot-id fallback write=%d read=%d id=%02x:%02x\n",
++		    werr, rerr, bootid[0], bootid[1]);
++		if (!werr && !rerr && bootid[0] == TS_CHIP_IDH &&
++		    bootid[1] == TS_CHIP_IDL && (flags & 8)) {
++			ok = true;
++			idh = TS_CHIP_IDH;
++			idl = TS_CHIP_IDL;
++		} else {
++			/* The vendor boot-ID probe leaves the controller in ROM mode. */
++			ts_fw_reset_controller();
++			printf("SWEET TOUCHSPI: reset after boot-ID probe cfg=%#x io=%#x\n",
++			    ts_rd(ts.north, TS_GPIO_CFG(TS_PIN_RESET)),
++			    ts_rd(ts.north, TS_GPIO_IO(TS_PIN_RESET)));
++		}
++		if (!ok) {
++			printf("SWEET TOUCHSPI: FT8756 not found; stopping (see raw rx lines above)\n");
++			goto out;
++		}
++	}
++	if (flags & 8) {
++		const uint8_t *image = NULL;
++		unsigned image_len = 0;
++		int ferr = ts_fw_from_adt(&image, &image_len);
++		if (!ferr) {
++			ferr = ts_fw_load(image, image_len);
++		} else {
++			printf("SWEET TOUCHSPI: requested firmware load, ADT image unavailable %d\n", ferr);
++			ts_fw_reset_controller();
++		}
++		if (ferr) {
++			printf("SWEET TOUCHSPI: firmware load not completed (%d)\n", ferr);
++			goto out;
++		}
++		ok = true;
++		idh = TS_CHIP_IDH;
++		idl = TS_CHIP_IDL;
++	}
++	(void)ts_read(0xa6, &fw, 1, false);
++	(void)ts_read(0xa8, &vendor, 1, false);
++	(void)ts_read(0x00, &mode, 1, false);
++	printf("SWEET TOUCHSPI: FT8756 found id=%02x:%02x fw=%#x vendor=%#x mode=%#x irq-level=%u\n",
++	    idh, idl, fw, vendor, mode, ts_rd(ts.north, TS_GPIO_IO(TS_PIN_IRQ)) & 1u);
++	if (!(flags & 4)) {
++		printf("SWEET TOUCHSPI: probe only (sweettouchspi bit 4 not set); done\n");
++		goto out;
++	}
++	printf("SWEET TOUCHSPI: reporting touches, 1080x2400, poll=10ms\n");
++	unsigned errors = 0;
++	while (!ts.dead) {
++		int err = ts_poll_touch();
++		if (err) {
++			if ((errors++ % 100u) == 0) {
++				printf("SWEET TOUCHSPI: report err=%d irq=%#x\n", err, ts.irq_last);
++			}
++			if (errors == 10) {
++				ts_report(0, ts.x, ts.y);
++			}
++		} else {
++			errors = 0;
++		}
++		ts_wait(10);
++	}
++	ts_report(0, ts.x, ts.y);
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sweet_touch_spi_init(void)
++{
++	int flags = 0;
++	thread_t thread;
++	if (ts.started) {
++		return;
++	}
++	ts.started = true;
++	(void)PE_parse_boot_argn("sweettouchspi", &flags, sizeof(flags));
++	if (!flags) {
++		printf("SWEET TOUCHSPI: disabled (sweettouchspi=0)\n");
++		return;
++	}
++	kern_return_t kr = kernel_thread_start(ts_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET TOUCHSPI: kernel_thread_start failed %d\n", kr);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

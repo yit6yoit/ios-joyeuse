@@ -1,0 +1,816 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1981490..711a52e 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -86,11 +86,11 @@ sweet_spmi_init(void)
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Restrict access to the battery blocks; keys retain their own lanes. */
++	/* Restrict access to the battery blocks (SMB5 0x10-0x13, QG 0x48, QG SDAM 0xb6); keys retain their own lanes. */
+ 	unsigned peripheral = addr >> 8;
+ 	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+ 	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	    peripheral != 0x13 && peripheral != 0x48 && peripheral != 0xb6)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9969739..972dc67 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -1,7 +1,9 @@
+ /*
+  * Built-in iOS battery bring-up service. Default: 100%, AC, not charging.
+- * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+- * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
++ * sweetbattery=1: read-only PM6150 polling every 30 seconds. SOC is derived from
++ * the joyeuse battery profile (OCV tables from the device tree, SweetBatteryProfile.h)
++ * with IR compensation when the QG SDAM holds a valid Rbat; it is still an estimate,
++ * not the full Linux QG algorithm (no ESR learning, no coulomb counting, 25 C table).
+  * See report.md for binary evidence, register provenance and integration.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -12,6 +14,9 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#include "SweetBatteryProfile.h"
++#include "SweetBatterySched.h"
++#include "SweetBatterySoc.h"
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+@@ -28,6 +33,25 @@ private:
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
+ 	int fLastMode;
++	struct sweetbat_soc fTrack;     /* SOC tracker (coulomb counting + OCV correction), 0.01 % */
++	bool fHaveGood;         /* at least one fully valid measurement was published */
++	unsigned fFailCount;    /* consecutive invalid measurements while holding the last good values */
++	unsigned fTicksSincePoll;
++	bool fFullLatched;      /* published 100 % because the charger terminated plausibly */
++	bool fSdamValid;        /* QG SDAM magic matched at start */
++	unsigned fRbatMohm;     /* Android-learned battery resistance, 0 = unknown */
++	unsigned fSdamSoc;      /* SOC another OS last saved in the SDAM (preferred start value when valid) */
++	int fSdamSeed;          /* start value from a valid SDAM state, 0.01 %, -1 = none */
++	int fPonSeed;           /* start value from the power-on OCV, 0.01 %, -1 = none */
++	int fSeedSource;        /* SWEETBAT_SEED_* actually used */
++	bool fAnchored;         /* tracker runs in anchored mode */
++	int fSdamTemp;          /* Android's last saved temperature, dC, diagnostic only (stale) */
++	unsigned fTempBand;     /* from CHGR status 7: 0 normal 1 soft cold 2 soft hot 3 too cold 4 too hot */
++	bool fSocFromProfile;
++	struct sweetbat_sched fSched;   /* fast charger-state tick, see SweetBatterySched.h */
++	void readSdam(void);
++	void readQgAnchors(void);
++	bool readSignature(uint32_t *sig);
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -36,7 +60,6 @@ private:
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
+-	static unsigned estimatePercent(unsigned mv);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
+@@ -52,6 +75,19 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
++	sweetbat_soc_reset(&fTrack);
++	fHaveGood = false;
++	fFailCount = 0;
++	fTicksSincePoll = 0;
++	fFullLatched = false;
++	fSdamValid = false;
++	fRbatMohm = fSdamSoc = fTempBand = 0;
++	fSdamSeed = fPonSeed = -1;
++	fSeedSource = SWEETBAT_SEED_NONE;
++	fAnchored = false;
++	fSdamTemp = 0;
++	fSocFromProfile = false;
++	sweetbat_sched_init(&fSched);
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -128,6 +164,16 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+ 	putBool("SweetBatteryTemperatureEstimated", true);
++	/* Real hardware JEITA comparator state (SMB5 CHGR status 7), not a numeric temperature. */
++	putNumber("SweetBatteryTemperatureBand", fTempBand);
++	putBool("SweetBatterySocFromProfile", fSocFromProfile);
++	putBool("SweetBatteryRbatAssumed", fRbatMohm == 0);
++	putNumber("SweetBatterySeedSource", (UInt32)fSeedSource);     /* 0 none, 1 saved SDAM, 2 power-on OCV */
++	putNumber("SweetBatterySocMethod", fAnchored ? 3 : 2);     /* 3 = anchored + coulomb counting, 2 = loaded-voltage estimate + coulomb counting */
++	putBool("SweetBatterySdamValid", fSdamValid);
++	putNumber("SweetBatteryRbatMohm", fRbatMohm);
++	putNumber("SweetBatteryAndroidSavedSOC", fSdamSoc);
++	putNumber("SweetBatteryAndroidSavedTempDeciC", (UInt32)fSdamTemp);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -183,24 +229,82 @@ SweetBattery::readWord(unsigned address, uint16_t *value)
+ 	return false;
+ }
+ 
+-unsigned
+-SweetBattery::estimatePercent(unsigned mv)
++/* One-time read of the QG SDAM that Android last wrote. The data is stale under iOS: it is
++ * used only for Rbat (a slowly varying cell property) and as a diagnostic comparison.
++ * Layout and magic: qg-reg.h QG_SDAM_*_OFFSET, qpnp-qg.c SDAM_MAGIC_NUMBER 0x12345678. */
++void
++SweetBattery::readSdam(void)
+ {
+-	/* Generic single-cell curve, intentionally NOT advertised as QG SOC.
+-	 * Load sag, temperature, aging and charging introduce large errors. */
+-	static const unsigned volts[] = {3400, 3500, 3600, 3700, 3800, 3900,
+-	    4000, 4100, 4200, 4350};
+-	static const unsigned soc[] = {1, 5, 10, 20, 40, 60, 75, 85, 93, 100};
+-	if (mv <= volts[0]) {
+-		return soc[0];
++	uint8_t m[4], valid, soc, t0, t1, r0, r1;
++	bool ok = true;
++
++	for (unsigned i = 0; i < 4; i++) {
++		ok = ok && !sweet_spmi_read(0, 0xb680 + i, &m[i]);
++	}
++	if (!ok || ((uint32_t)m[0] | ((uint32_t)m[1] << 8) | ((uint32_t)m[2] << 16) |
++	    ((uint32_t)m[3] << 24)) != 0x12345678u) {
++		IOLog("SWEET BATTERY: QG SDAM not readable or magic mismatch; no Rbat, no saved state\n");
++		return;
++	}
++	if (sweet_spmi_read(0, 0xb646, &valid) || sweet_spmi_read(0, 0xb647, &soc) ||
++	    sweet_spmi_read(0, 0xb648, &t0) || sweet_spmi_read(0, 0xb649, &t1) ||
++	    sweet_spmi_read(0, 0xb64a, &r0) || sweet_spmi_read(0, 0xb64b, &r1)) {
++		return;
++	}
++	fSdamValid = true;
++	fSdamSoc = soc;
++	fSdamSeed = sweetbat_anchor_seed(valid == 1, soc);
++	fSdamTemp = (int)(int16_t)((unsigned)t0 | ((unsigned)t1 << 8));
++	fRbatMohm = (unsigned)r0 | ((unsigned)r1 << 8);
++	if (fRbatMohm < 20 || fRbatMohm > 500) {
++		fRbatMohm = 0;  /* implausible: do not compensate */
+ 	}
+-	for (unsigned i = 1; i < sizeof(volts) / sizeof(volts[0]); ++i) {
+-		if (mv < volts[i]) {
+-			return soc[i - 1] + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) /
+-			       (volts[i] - volts[i - 1]);
++	IOLog("SWEET BATTERY: QG SDAM valid=%u saved soc=%u%% temp=%d dC rbat=%u mohm (Android's last state, stale)\n",
++	    valid, soc, fSdamTemp, fRbatMohm);
++}
++
++/* Read-only boot diagnostics (patch 0097): the gauge's own open-circuit-voltage anchors, the ones
++ * qpnp-qg.c qg_determine_pon_soc() chooses its starting SOC from. They change nothing in the SOC
++ * path; they only log, so one boot shows which anchor agrees with the real charge level.
++ * S7_PON_OCV 0x4870, S3_GOOD_OCV 0x4874 (qg-reg.h), SDAM OCV 0xb64c (uV, 4 bytes),
++ * SDAM PON OCV 0xb6bc (raw, 2 bytes). Raw ADC to voltage: sweetbat_vraw_to_mv(). */
++void
++SweetBattery::readQgAnchors(void)
++{
++	static const struct { const char *name; unsigned addr; } raws[] = {
++		{ "S7_PON_OCV", 0x4870 }, { "S3_GOOD_OCV", 0x4874 }, { "SDAM_PON_OCV", 0xb6bc },
++	};
++	for (unsigned i = 0; i < sizeof(raws) / sizeof(raws[0]); i++) {
++		uint8_t lo, hi;
++		if (sweet_spmi_read(0, raws[i].addr, &lo) || sweet_spmi_read(0, raws[i].addr + 1, &hi)) {
++			IOLog("SWEET BATTERY: QG anchor %s unreadable\n", raws[i].name);
++			continue;
++		}
++		const unsigned raw = (unsigned)lo | ((unsigned)hi << 8);
++		const unsigned mv = sweetbat_vraw_to_mv(raw);
++		const bool ok = sweetbat_ocv_plausible_mv(mv);
++		const unsigned soc = ok ? sweetbat_soc_from_ocv(mv * 10, 0) : 0;
++		IOLog("SWEET BATTERY: QG anchor %s raw=0x%04x %umV plausible=%d profile-soc=%u.%02u%%\n",
++		    raws[i].name, raw, mv, ok, soc / 100, soc % 100);
++		if (i == 0) {
++			fPonSeed = sweetbat_pon_seed(mv);       /* S7_PON_OCV: the independent start value */
+ 		}
+ 	}
+-	return 100;
++	uint8_t b[4];
++	bool ok = true;
++	for (unsigned i = 0; i < 4; i++) {
++		ok = ok && !sweet_spmi_read(0, 0xb64c + i, &b[i]);
++	}
++	if (ok) {
++		const uint32_t uv = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++		const unsigned mv = uv / 1000;
++		const bool pl = sweetbat_ocv_plausible_mv(mv);
++		const unsigned soc = pl ? sweetbat_soc_from_ocv(mv * 10, 0) : 0;
++		IOLog("SWEET BATTERY: QG anchor SDAM_OCV %uuV plausible=%d profile-soc=%u.%02u%% (Android's last saved OCV; saved whole-%% soc=%u)\n",
++		    uv, pl, soc / 100, soc % 100, fSdamSoc);
++	} else {
++		IOLog("SWEET BATTERY: QG anchor SDAM_OCV unreadable\n");
++	}
+ }
+ 
+ void
+@@ -221,16 +325,29 @@ SweetBattery::poll(void)
+ 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+ 	valid = valid && mv >= 2800 && mv <= 4600;
+ 	if (!valid) {
++		/* A transient failed read must never become a fake "100 %, plugged in, full" state: once a good
++		 * sample was published, keep those values. The static fallback is only for "never had a sample". */
++		if (fReal && sweetbat_hold(fHaveGood)) {
++			if (fFailCount++ % 10 == 0) {
++				IOLog("SWEET BATTERY: measurement invalid (%u in a row), keeping the last good values\n", fFailCount);
++			}
++			return;
++		}
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
++	if (fFailCount != 0) {
++		IOLog("SWEET BATTERY: measurement valid again after %u invalid\n", fFailCount);
++	}
++	fHaveGood = true;
++	fFailCount = 0;
+ 	bool external = (usb & 0x10u) != 0;
+ 	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+ 	unsigned state = charger & 7u;
+ 	bool charging = capable && state >= 1 && state <= 4 &&
+ 	    !(error & 2u) && !(temperature & 0x0cu);
+-	/* Inhibit (0) does not by itself establish full capacity. */
+-	bool full = external && state == 5 && !(error & 2u);
++	/* Inhibit (0) does not by itself establish full capacity; TERMINATE is cross-checked below. */
++	const bool terminate = external && state == 5 && !(error & 2u);
+ 	int ma = 0;
+ 	uint8_t subtype;
+ 	uint16_t rawCurrent;
+@@ -242,17 +359,97 @@ SweetBattery::poll(void)
+ 		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+ 		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
++	fTempBand = (temperature & 0x08u) ? 4 : (temperature & 0x04u) ? 3 :
++	    (temperature & 0x20u) ? 2 : (temperature & 0x10u) ? 1 : 0;
++	const int dischargeMa = currentValid ? -ma : 0;     /* positive = discharging */
++	const bool rbatKnown = fRbatMohm != 0;
++	const unsigned rbatEff = rbatKnown ? fRbatMohm : SWEETBAT_DEFAULT_RBAT_MOHM;
++	const unsigned ocv = sweetbat_ocv_dmv(mv, dischargeMa, currentValid ? rbatEff : 0);
++	const int raw = (int)sweetbat_soc_from_ocv(ocv, charging);
++	const unsigned dtMs = fTicksSincePoll * SWEETBAT_TICK_MS;
++	fTicksSincePoll = 0;
++	if (!fTrack.init) {
++		int src = SWEETBAT_SEED_NONE;
++		const int seed = sweetbat_choose_seed(fSdamSeed, fPonSeed, &src);
++
++		if (fSdamSeed >= 0 && fPonSeed >= 0 && src == SWEETBAT_SEED_PON) {
++			IOLog("SWEET BATTERY: saved SDAM SOC %d.%02d%% disagrees with the power-on OCV %d.%02d%% by more than %d points; treating the saved state as stale\n",
++			    fSdamSeed / 100, fSdamSeed % 100, fPonSeed / 100, fPonSeed % 100, SWEETBAT_SEED_DISAGREE / 100);
++		}
++		if (seed >= 0) {
++			fTrack.soc = seed;
++			fTrack.init = 1;
++			fAnchored = true;
++			fSeedSource = src;
++			IOLog("SWEET BATTERY: SOC anchored to the %s value %d.%02d%% (loaded-voltage estimate was %d.%02d%%)\n",
++			    src == SWEETBAT_SEED_SDAM ? "saved SDAM" : "power-on OCV", seed / 100, seed % 100, raw / 100, raw % 100);
++		}
++	}
++	int soc;
++	if (fAnchored) {
++		soc = sweetbat_soc_step_anchored(&fTrack, ma, currentValid, dtMs);
++		const int cap = sweetbat_lowv_cap(mv, charging);
++		if (soc > cap) {
++			fTrack.soc = soc = cap;
++		}
++	} else {
++		soc = sweetbat_soc_step(&fTrack, raw, ma, currentValid, dtMs, rbatKnown);
++	}
++	const bool full = sweetbat_full_ok(terminate, soc);
++	if (terminate && !full) {
++		IOLog("SWEET BATTERY: charger says TERMINATE but the estimate is only %d.%02d %%; not treated as full\n", soc / 100, soc % 100);
++	}
++	if (full) {
++		fTrack.soc = soc = 10000;
++		fFullLatched = true;
++	} else if (fFullLatched && soc < 9600) {
++		fFullLatched = false;
++	}
++	/* Never claim 100 % without a plausible charger termination (or a latched earlier one). */
++	const int shown = (!fFullLatched && soc > 9949) ? 9949 : soc;
++	fSocFromProfile = true;
++	/* Diagnostics for tuning: one line per full measurement (30 s, or at once on a charger/USB change). */
++	IOLog("SWEET BATTERY: poll %umV %dmA(valid=%d) ocv=%u.%umV raw=%d.%02d%% track=%d.%02d%% shown=%d.%02d%% ext=%d cap=%d chg=%d term=%d full=%d state=%u band=%u rbat=%u(%s) dt=%ums\n",
++	    mv, ma, currentValid, ocv / 10, ocv % 10, raw / 100, raw % 100, soc / 100, soc % 100, shown / 100, shown % 100,
++	    external, capable, charging, terminate, full, state, fTempBand, rbatEff, rbatKnown ? "gauge" : "assumed", dtMs);
++	publish((unsigned)((shown + 50) / 100), mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+ }
+ 
++/* Cheap fingerprint of every input that decides external/capable/charging/full: five single-byte
++ * observer reads. A failed read returns false and is never treated as a change. */
++bool
++SweetBattery::readSignature(uint32_t *sig)
++{
++	uint8_t usb, path, charger, error, temperature;
++	if (!fReal || sweet_spmi_read(0, 0x1310, &usb) || sweet_spmi_read(0, 0x110b, &path) ||
++	    sweet_spmi_read(0, 0x1006, &charger) || sweet_spmi_read(0, 0x1007, &error) ||
++	    sweet_spmi_read(0, 0x100d, &temperature)) {
++		return false;
++	}
++	*sig = (uint32_t)(usb & 0x10u) | ((uint32_t)(path & 0x51u) << 8) |
++	    ((uint32_t)(charger & 7u) << 16) | ((uint32_t)(error & 2u) << 20) |
++	    ((uint32_t)(temperature & 0x3cu) << 24);
++	return true;
++}
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+-		self->poll();
+-		sender->setTimeoutMS(30000);
++		uint32_t sig = 0;
++		self->fTicksSincePoll++;
++		int changed = 0;
++		const bool sigOk = self->readSignature(&sig);
++		const uint32_t before = self->fSched.sig;
++		if (sweetbat_sched_tick(&self->fSched, sigOk, sig, &changed)) {
++			if (changed) {
++				IOLog("SWEET BATTERY: charger/USB state changed (%08x -> %08x), polling now\n", before, sig);
++			}
++			self->poll();
++		}
++		sender->setTimeoutMS(SWEETBAT_TICK_MS);
+ 	}
+ }
+ 
+@@ -265,15 +462,25 @@ SweetBattery::start(IOService *provider)
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++	if (fReal) {
++		readSdam();
++		readQgAnchors();
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
++	{
++		uint32_t sig0 = 0;
++		if (readSignature(&sig0)) {
++			sweetbat_sched_seed(&fSched, sig0);
++		}
++	}
+ 	if (fReal) {
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(SWEETBAT_TICK_MS);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+diff --git a/iokit/Kernel/arm/SweetBatteryProfile.h b/iokit/Kernel/arm/SweetBatteryProfile.h
+new file mode 100644
+index 0000000..c7f6d1c
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBatteryProfile.h
+@@ -0,0 +1,120 @@
++/*
++ * SweetBatteryProfile.h: joyeuse battery OCV(SOC) tables and pure SOC helpers.
++ * GENERATED by tools/gen-battery-profile.py from the live device tree
++ * (logs/joyeuse-fdt.bin), do not edit by hand. No kernel dependencies, so
++ * tools/test-battery-profile.cpp can exercise it on the host.
++ *
++ * Source: /soc/qcom,battery-data/qcom,{SUNWODA,atl}_5020mAh/qcom,pc-temp-v{1,2}-lut,
++ * 25 C column only, average of both cell profiles (they agree within 15 mV at 25 C
++ * except the 0 % row). Units: OCV in 0.1 mV, SOC in 0.01 %. Downstream QG uses
++ * v1 while charging and v2 otherwise (qg-battery-profile.c lookup_soc_ocv).
++ * Temperature is NOT interpolated: the cell temperature is not measurable read-only.
++ */
++#ifndef SWEET_BATTERY_PROFILE_H
++#define SWEET_BATTERY_PROFILE_H
++
++#define SWEETBAT_N 56
++#define SWEETBAT_DESIGN_MAH 5020u
++
++static const int sweetbat_soc[SWEETBAT_N] = {
++	10000, 9800, 9600, 9400, 9200, 9000, 8800, 8600,
++	8400, 8200, 8000, 7800, 7600, 7400, 7200, 7000,
++	6800, 6600, 6400, 6200, 6000, 5800, 5600, 5400,
++	5200, 5000, 4800, 4600, 4400, 4200, 4000, 3800,
++	3600, 3400, 3200, 3000, 2800, 2600, 2400, 2200,
++	2000, 1800, 1600, 1400, 1200, 1000, 900, 800,
++	700, 600, 500, 400, 300, 200, 100, 0,
++};
++static const unsigned sweetbat_ocv_v1[SWEETBAT_N] = {
++	44346, 44113, 43894, 43678, 43461, 43241, 43005, 42757,
++	42510, 42264, 42020, 41781, 41545, 41317, 41095, 40881,
++	40674, 40472, 40282, 40109, 39931, 39709, 39462, 39248,
++	39061, 38904, 38789, 38695, 38605, 38518, 38437, 38363,
++	38295, 38235, 38184, 38135, 38087, 38038, 37973, 37883,
++	37779, 37663, 37529, 37362, 37206, 37106, 37073, 37052,
++	37032, 36986, 36757, 36318, 35734, 34929, 33667, 30000,
++};
++static const unsigned sweetbat_ocv_v2[SWEETBAT_N] = {
++	44340, 44071, 43816, 43581, 43366, 43144, 42906, 42662,
++	42416, 42168, 41925, 41684, 41447, 41216, 40990, 40770,
++	40558, 40353, 40161, 39980, 39778, 39532, 39285, 39075,
++	38885, 38726, 38596, 38482, 38375, 38278, 38189, 38107,
++	38031, 37959, 37892, 37821, 37746, 37668, 37587, 37501,
++	37411, 37316, 37197, 37053, 36925, 36869, 36855, 36834,
++	36796, 36707, 36398, 35876, 35188, 34211, 32683, 27551,
++};
++
++/* SOC (0.01 %, 0..10000) from an open-circuit voltage in 0.1 mV; clamped to the table. */
++static inline unsigned
++sweetbat_soc_from_ocv(unsigned ocv_dmv, int charging)
++{
++	const unsigned *ocv = charging ? sweetbat_ocv_v1 : sweetbat_ocv_v2;
++
++	if (ocv_dmv >= ocv[0]) {
++		return (unsigned)sweetbat_soc[0];
++	}
++	for (unsigned i = 1; i < SWEETBAT_N; i++) {
++		if (ocv_dmv >= ocv[i]) {
++			const unsigned hi = ocv[i - 1], lo = ocv[i];
++			const unsigned shi = (unsigned)sweetbat_soc[i - 1], slo = (unsigned)sweetbat_soc[i];
++
++			if (hi == lo) {
++				return slo;
++			}
++			return slo + (unsigned)(((unsigned long long)(ocv_dmv - lo) * (shi - slo)) / (hi - lo));
++		}
++	}
++	return 0;
++}
++
++/*
++ * Open-circuit voltage estimate in 0.1 mV: vbat_mv + discharge_ma * rbat_mohm / 1000.
++ * discharge_ma is positive when discharging, negative when charging. rbat_mohm == 0
++ * means "unknown": no compensation. The correction is limited to +-500 mV.
++ */
++static inline unsigned
++sweetbat_ocv_dmv(unsigned vbat_mv, int discharge_ma, unsigned rbat_mohm)
++{
++	long long corr_mv = 0;
++	long long v;
++
++	if (rbat_mohm >= 20 && rbat_mohm <= 500) {
++		corr_mv = ((long long)discharge_ma * (long long)rbat_mohm) / 1000;
++		if (corr_mv > 500) {
++			corr_mv = 500;
++		} else if (corr_mv < -500) {
++			corr_mv = -500;
++		}
++	}
++	v = ((long long)vbat_mv + corr_mv) * 10;
++	return v < 0 ? 0u : (unsigned)v;
++}
++
++/*
++ * Rate-limit the published SOC (0.01 %): never rises while discharging, never falls
++ * while charging, and moves at most max_step per call. prev < 0: first sample.
++ */
++static inline int
++sweetbat_filter(int prev, int raw, int charging, int discharging, int max_step)
++{
++	int next = raw;
++
++	if (prev < 0) {
++		return raw;
++	}
++	if (discharging && next > prev) {
++		next = prev;
++	}
++	if (charging && next < prev) {
++		next = prev;
++	}
++	if (next > prev + max_step) {
++		next = prev + max_step;
++	}
++	if (next < prev - max_step) {
++		next = prev - max_step;
++	}
++	return next;
++}
++
++#endif /* SWEET_BATTERY_PROFILE_H */
+diff --git a/iokit/Kernel/arm/SweetBatterySched.h b/iokit/Kernel/arm/SweetBatterySched.h
+new file mode 100644
+index 0000000..813990a
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBatterySched.h
+@@ -0,0 +1,82 @@
++/*
++ * SweetBatterySched.h: poll scheduling for SweetBattery (pure logic, no kernel dependencies;
++ * tools/test-battery-sched.cpp exercises it on the host).
++ *
++ * Problem fixed: the charger state used to be read only every 30 s, so plugging or unplugging
++ * the cable showed up to 30 s late. Now a cheap "signature" of the charger/USB/temperature-limit
++ * state is checked every tick (SWEETBAT_TICK_MS). A change triggers a full measurement at once
++ * and two follow-ups (the charger state and the current settle over a few seconds); otherwise a
++ * full measurement still runs every SWEETBAT_FULL_TICKS ticks. At most one full poll per tick,
++ * so a flickering input cannot cause a poll storm.
++ */
++#ifndef SWEET_BATTERY_SCHED_H
++#define SWEET_BATTERY_SCHED_H
++
++#define SWEETBAT_TICK_MS        1000u
++#define SWEETBAT_FULL_TICKS     30u     /* periodic full poll */
++#define SWEETBAT_FOLLOW1_TICKS  3u      /* after a change */
++#define SWEETBAT_FOLLOW2_TICKS  10u
++
++struct sweetbat_sched {
++	uint32_t sig;           /* last charger/USB signature */
++	unsigned sigValid;
++	unsigned sinceFull;     /* ticks since the last full poll */
++	unsigned follow1;       /* countdown to the first follow-up poll, 0 = none */
++	unsigned follow2;
++};
++
++static inline void
++sweetbat_sched_init(struct sweetbat_sched *s)
++{
++	s->sig = 0;
++	s->sigValid = 0;
++	s->sinceFull = 0;
++	s->follow1 = 0;
++	s->follow2 = 0;
++}
++
++/* Remember the signature without treating it as a change (used for the first sample). */
++static inline void
++sweetbat_sched_seed(struct sweetbat_sched *s, uint32_t sig)
++{
++	s->sig = sig;
++	s->sigValid = 1;
++}
++
++/*
++ * One tick. sigOk = 0 when the signature could not be read (never counts as a change).
++ * Returns 1 when a full poll is due; *changed is set when the signature changed.
++ */
++static inline int
++sweetbat_sched_tick(struct sweetbat_sched *s, int sigOk, uint32_t sig, int *changed)
++{
++	int poll = 0;
++
++	*changed = 0;
++	s->sinceFull++;
++	if (s->follow1 != 0 && --s->follow1 == 0) {
++		poll = 1;
++	}
++	if (s->follow2 != 0 && --s->follow2 == 0) {
++		poll = 1;
++	}
++	if (sigOk) {
++		if (s->sigValid && sig != s->sig) {
++			*changed = 1;
++			poll = 1;
++			s->follow1 = SWEETBAT_FOLLOW1_TICKS;
++			s->follow2 = SWEETBAT_FOLLOW2_TICKS;
++		}
++		s->sig = sig;
++		s->sigValid = 1;
++	}
++	if (s->sinceFull >= SWEETBAT_FULL_TICKS) {
++		poll = 1;
++	}
++	if (poll) {
++		s->sinceFull = 0;
++	}
++	return poll;
++}
++
++#endif /* SWEET_BATTERY_SCHED_H */
+diff --git a/iokit/Kernel/arm/SweetBatterySoc.h b/iokit/Kernel/arm/SweetBatterySoc.h
+new file mode 100644
+index 0000000..dce238f
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBatterySoc.h
+@@ -0,0 +1,224 @@
++/*
++ * SweetBatterySoc.h: SOC tracking for SweetBattery (pure logic, no kernel dependencies;
++ * tools/test-battery-soc.cpp exercises it against a simulated cell on the host).
++ *
++ * Fixes two reported problems:
++ *  1. "Jumps to 100 % although not charging": a single failed register read used to publish a
++ *     fake 100 % / plugged-in / fully-charged state. sweetbat_hold() now keeps the last good
++ *     values instead; the old static state is used only if no good sample ever existed.
++ *     "Full" is also cross-checked: a charger TERMINATE state with a clearly low SOC is not
++ *     accepted as full (sweetbat_full_ok).
++ *  2. "Off by 5-8 %" (89 % real, 97 % shown): while charging the terminal voltage sits above
++ *     the open-circuit voltage by current * resistance, so the voltage alone reads too high.
++ *     The tracker integrates the measured current (coulomb counting) and only pulls toward the
++ *     OCV estimate with a gain that depends on how trustworthy the OCV is: strong at low
++ *     current (about rest), weak under load, and none under load when the resistance is only
++ *     assumed (found by simulation: even a weak pull lets the voltage bias accumulate).
++ *
++ * Units: SOC in 0.01 %, current in mA with the IOPMPowerSource sign (positive = charging).
++ * Not hardware-validated: the constants below are engineering choices to be tuned from logs.
++ */
++#ifndef SWEET_BATTERY_SOC_H
++#define SWEET_BATTERY_SOC_H
++
++#include "SweetBatteryProfile.h"
++
++#define SWEETBAT_REST_MA            300     /* |I| at or below this: OCV is trusted */
++#define SWEETBAT_GAIN_REST_DIV      8       /* pull 1/8 of the error per poll at rest */
++#define SWEETBAT_GAIN_LOAD_DIV      16      /* under load with a known resistance */
++#define SWEETBAT_GAIN_LOAD_UNK_DIV  0       /* under load, resistance only assumed: NO pull (0 = off), the bias would accumulate */
++#define SWEETBAT_MAX_PULL           100     /* at most 1 % correction per poll */
++#define SWEETBAT_MAX_COULOMB        300     /* at most 3 % per poll from integration */
++#define SWEETBAT_MAX_DT_MS          120000  /* longer gaps are not integrated */
++#define SWEETBAT_DEFAULT_RBAT_MOHM  80      /* ASSUMPTION: used only when the QG SDAM has no valid Rbat */
++#define SWEETBAT_FULL_MIN_SOC       8500    /* a TERMINATE state below 85 % is not "full" */
++#define SWEETBAT_HOLD_FOREVER       0xffffu
++
++struct sweetbat_soc {
++	int soc;        /* 0.01 % */
++	int init;
++	long long rem;  /* integration remainder (numerator units), so small currents are not truncated away */
++};
++
++static inline void
++sweetbat_soc_reset(struct sweetbat_soc *s)
++{
++	s->soc = 0;
++	s->init = 0;
++	s->rem = 0;
++}
++
++static inline int
++sweetbat_abs(int v)
++{
++	return v < 0 ? -v : v;
++}
++
++static inline int
++sweetbat_clamp(int v, int lo, int hi)
++{
++	return v < lo ? lo : (v > hi ? hi : v);
++}
++
++/*
++ * One measurement. raw: OCV-based estimate (0.01 %) already corrected for the assumed or known
++ * resistance. ma: positive = charging. dt_ms: time since the previous measurement.
++ * rbatKnown: resistance came from the gauge, not from the default. Returns the new SOC.
++ */
++static inline int
++sweetbat_soc_step(struct sweetbat_soc *s, int raw, int ma, int currentValid, unsigned dt_ms, int rbatKnown)
++{
++	int soc, absI, err, div, corr;
++	const int prev = s->soc;
++
++	if (!s->init) {
++		s->soc = sweetbat_clamp(raw, 0, 10000);
++		s->init = 1;
++		return s->soc;
++	}
++	soc = prev;
++	if (currentValid && dt_ms > 0 && dt_ms <= SWEETBAT_MAX_DT_MS) {
++		/* mA * ms -> mAh (/3.6e6) -> fraction of the design capacity -> 0.01 % */
++		const long long num = (long long)ma * (long long)dt_ms * 10000LL;
++		const int d = (int)(num / (3600000LL * 5020LL));
++
++		soc += sweetbat_clamp(d, -SWEETBAT_MAX_COULOMB, SWEETBAT_MAX_COULOMB);
++	}
++	absI = currentValid ? sweetbat_abs(ma) : 0;
++	err = raw - soc;
++	div = (absI <= SWEETBAT_REST_MA) ? SWEETBAT_GAIN_REST_DIV :
++	    (rbatKnown ? SWEETBAT_GAIN_LOAD_DIV : SWEETBAT_GAIN_LOAD_UNK_DIV);
++	corr = div == 0 ? 0 : sweetbat_clamp(err / div, -SWEETBAT_MAX_PULL, SWEETBAT_MAX_PULL);
++	soc += corr;
++	if (currentValid && absI > SWEETBAT_REST_MA) {
++		/* Under load the displayed value moves only in the direction of the current. */
++		if (ma > 0 && soc < prev) {
++			soc = prev;
++		} else if (ma < 0 && soc > prev) {
++			soc = prev;
++		}
++	}
++	s->soc = sweetbat_clamp(soc, 0, 10000);
++	return s->soc;
++}
++
++/* The charger's TERMINATE state counts as "full" only if the estimate is plausibly near full. */
++static inline int
++sweetbat_full_ok(int terminate, int soc)
++{
++	return terminate && soc >= SWEETBAT_FULL_MIN_SOC;
++}
++
++/*
++ * What to do when a measurement fails. 1 = keep publishing the last good values (do nothing),
++ * 0 = publish the static fallback. Once a good sample existed we never fall back to the fake
++ * 100 % / plugged-in state.
++ */
++static inline int
++sweetbat_hold(int haveGood)
++{
++	return haveGood;
++}
++
++/*
++ * QG voltage ADC scaling: V_RAW_TO_UV(raw) = raw * 194637 / 1000 uV (qg-defs.h, source
++ * bd0c53c5a3e98cd3d405b7675b86ac4319ee3c2f). Used only by the read-only boot diagnostics.
++ */
++static inline unsigned
++sweetbat_vraw_to_mv(unsigned raw)
++{
++	return (unsigned)(((unsigned long long)raw * 194637ULL) / 1000000ULL);
++}
++
++/* A QG OCV anchor is only logged as usable when it is inside the plausible cell range. */
++static inline int
++sweetbat_ocv_plausible_mv(unsigned mv)
++{
++	return mv >= 3000 && mv <= 4600;
++}
++
++/*
++ * Anchored mode, independent of any other OS. Measured on the real phone: the loaded-voltage estimate
++ * showed about 25 % while the real level was about 88 %, because this cell's terminal voltage sags far
++ * below its OCV under load (3.83 V at 84-85 % in the reference dump, stored OCV 4.23 V). The start value
++ * therefore comes from the gauge hardware's own power-on OCV (S7_PON_OCV, latched by the QG block at
++ * PMIC power-on before the load starts; qg_determine_pon_soc() uses it when no valid shutdown state
++ * exists) looked up in the DT battery profile. After that the value only moves by coulomb counting of the
++ * measured current. The loaded voltage never pulls it, except for a hard low-voltage ceiling near cutoff;
++ * a plausible charger termination re-anchors it to 100 %. Nothing here reads or needs state written by
++ * Android; if a valid SDAM state from another OS exists it is preferred (sweetbat_choose_seed).
++ * Limit: after a warm restart without a PMIC power cycle the power-on OCV may be old (hypothesis).
++ */
++static inline int
++sweetbat_pon_seed(unsigned ocv_mv)
++{
++	unsigned s;
++
++	if (!sweetbat_ocv_plausible_mv(ocv_mv)) {
++		return -1;
++	}
++	s = sweetbat_soc_from_ocv(ocv_mv * 10, 0);
++	return (int)(s < 100 ? 100 : (s > 10000 ? 10000 : s));
++}
++
++/* Another OS's saved SOC (QG SDAM) is used only if it looks like real saved state: magic OK, valid byte 1, 1..100 %. */
++static inline int
++sweetbat_anchor_seed(int sdamValid, unsigned sdamSoc)
++{
++	return (sdamValid == 1 && sdamSoc >= 1 && sdamSoc <= 100) ? (int)sdamSoc * 100 : -1;
++}
++
++#define SWEETBAT_SEED_NONE      0
++#define SWEETBAT_SEED_SDAM      1
++#define SWEETBAT_SEED_PON       2
++#define SWEETBAT_SEED_DISAGREE  2500    /* 25 points: saved state older than the power-on reading is assumed stale */
++
++/*
++ * Start value policy. A saved SDAM state (written by whatever OS ran before, e.g. the boot-image kernel)
++ * wins if it exists; otherwise the gauge's own power-on OCV; otherwise -1 (loaded-voltage estimate).
++ * If both exist and differ by more than SWEETBAT_SEED_DISAGREE the saved state is considered stale and the
++ * power-on reading is used. Seeds are 0.01 %, -1 = not available.
++ */
++static inline int
++sweetbat_choose_seed(int sdamSeed, int ponSeed, int *source)
++{
++	if (sdamSeed >= 0 && (ponSeed < 0 || sweetbat_abs(sdamSeed - ponSeed) <= SWEETBAT_SEED_DISAGREE)) {
++		*source = SWEETBAT_SEED_SDAM;
++		return sdamSeed;
++	}
++	if (ponSeed >= 0) {
++		*source = SWEETBAT_SEED_PON;
++		return ponSeed;
++	}
++	*source = SWEETBAT_SEED_NONE;
++	return -1;
++}
++
++/* Coulomb counting only. ma: positive = charging. */
++static inline int
++sweetbat_soc_step_anchored(struct sweetbat_soc *s, int ma, int currentValid, unsigned dt_ms)
++{
++	if (currentValid && dt_ms > 0 && dt_ms <= SWEETBAT_MAX_DT_MS) {
++		const long long den = 3600000LL * 5020LL;
++		long long acc = s->rem + (long long)ma * (long long)dt_ms * 10000LL;
++		const int d = (int)(acc / den);
++
++		acc -= (long long)d * den;
++		s->rem = acc;
++		s->soc += sweetbat_clamp(d, -SWEETBAT_MAX_COULOMB, SWEETBAT_MAX_COULOMB);
++	}
++	s->soc = sweetbat_clamp(s->soc, 0, 10000);
++	return s->soc;
++}
++
++/* Ceiling (0.01 %) from the battery voltage near cutoff (DT: vbatt-cutoff 3.4 V, vbatt-low 3.5 V). */
++static inline int
++sweetbat_lowv_cap(unsigned mv, int charging)
++{
++	if (charging) {
++		return 10000;
++	}
++	return mv < 3400 ? 100 : (mv < 3500 ? 500 : 10000);
++}
++
++#endif /* SWEET_BATTERY_SOC_H */

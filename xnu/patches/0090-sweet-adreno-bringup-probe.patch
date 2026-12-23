@@ -1,0 +1,922 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -44,6 +44,8 @@
+ #define RH_DB_ENTRY     24u
+ #define RH_DB_MAX       0x100000u /* policy bound, not a DT size */
+ #define RH_VRM          4u
++#define RH_ARC          3u       /* cmd-db slave id of RPMh ARC resources; CMD_DB_HW_ARC == CMD_DB_HW_MIN == 3 (include/soc/qcom/cmd_db.h),
++				 * confirmed on device: cx.lvl entry addr=0x30000 */
+ #define RH_TIMEOUT_US   100000u
+ 
+ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+@@ -227,7 +229,8 @@
+ }
+ 
+ static int
+-rh_send(uint32_t address, unsigned mv, const char *res)
++rh_exec(uint32_t address, const uint32_t *offsets, const uint32_t *values,
++    unsigned ncmds, const char *res)
+ {
+ 	int chosen = -1;
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+@@ -274,11 +277,8 @@
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+-	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
+-	const uint32_t offsets[3] = {0, 8, 4};
+-	const uint32_t values[3] = {mv, 7, 1};
+-	printf("SWEET RPMH: %s TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", res, t, mv, irq_en);
+-	for (unsigned c = 0; c < 3; ++c) {
++	printf("SWEET RPMH: %s TCS%u ACTIVE %u cmds irq-enable=%#x\n", res, t, ncmds, irq_en);
++	for (unsigned c = 0; c < ncmds; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+ 		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
+@@ -296,8 +296,8 @@
+ 	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
+ 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+ 		idle = rh_read(rh_tcs, b + RH_STATUS);
+-		bool complete = true;
+-		for (unsigned c = 0; c < 3; ++c) {
++		bool complete = ncmds != 0;
++		for (unsigned c = 0; c < ncmds; ++c) {
+ 			status[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
+ 			complete &= status[c] != 0xffffffffu &&
+ 			    (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
+@@ -311,8 +311,12 @@
+ 		}
+ 		delay(1);
+ 	}
+-	printf("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
+-	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
++	printf("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x",
++	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0]);
++	for (unsigned c = 1; c < ncmds; ++c) {
++		printf("/%#x", status[c]);
++	}
++	printf("\n");
+ 	if (!done) {
+ 		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
+ 		return ETIMEDOUT;
+@@ -332,6 +336,131 @@
+ 	return 0;
+ }
+ 
++/* 0090: 0062/0082 PMIC5-LDO entry point kept, now over the generic form. */
++static int
++rh_send(uint32_t address, unsigned mv, const char *res)
++{
++	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
++	static const uint32_t offsets[3] = {0, 8, 4};
++	const uint32_t values[3] = {mv, 7, 1};
++	return rh_exec(address, offsets, values, 3, res);
++}
++
++/*
++ * 0090: ARC level votes (drivers/regulator/rpmh-regulator.c, MiCode
++ * Xiaomi_Kernel_OpenSource curtana-q-oss). The ARC accelerator takes a
++ * single command on the resource address whose value is the selector index
++ * into the cmd-db aux level table (u16 array, vlvl[i] = auxword[i] +
++ * RPMH_REGULATOR_LEVEL_OFFSET, zero-padded tail entries ignored;
++ * RPMH_REGULATOR_LEVEL_OFF = 1 so vlvl starts at 2). The level table is
++ * printed on first lookup as bring-up evidence.
++ */
++#define RH_ARC_MAX_LVLS 16u
++#define RH_ARC_LEVEL_OFF 1u
++
++static int
++rh_lookup_arc(const char *res, uint32_t *address, unsigned vlvl, unsigned *selector)
++{
++	uint32_t key[2] = {0, 0};
++	for (unsigned i = 0; i < 8 && res[i]; ++i) {
++		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
++	}
++	unsigned matches = 0;
++	/* 0090 boot evidence: ARC resources did NOT appear in a slave==2 bucket
++	 * header; VRM (ldoa18) works in the same dict, so scan every sane bucket
++	 * and validate the matched entry's own addr slave instead. */
++	printf("SWEET RPMH: ARC dict scan rev-f (bucket:slave/entries/aux/count):");
++	for (unsigned i = 0; i < 8; ++i) {
++		uint32_t h = 8u + 16u * i;
++		unsigned slave = rh_db16(h);
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2);
++		uint32_t aux = RH_DB_HEADER + rh_db16(h + 4);
++		unsigned count = rh_db16(h + 6);
++		printf(" %u:%u/%#x/%#x/%u", i, slave,
++		    rh_db16(h + 2), rh_db16(h + 4), count);
++		if (!slave) {
++			break;
++		}
++		if ((entries & 3u) || !rh_range(entries, count * RH_DB_ENTRY) ||
++		    !rh_range(aux, 0)) {
++			continue;
++		}
++		for (unsigned j = 0; j < count; ++j) {
++			uint32_t e = entries + RH_DB_ENTRY * j;
++			if (rh_read(rh_db, e) != key[0] || rh_read(rh_db, e + 4) != key[1]) {
++				continue;
++			}
++			uint32_t addr = rh_read(rh_db, e + 16);
++			uint32_t off = aux + rh_db16(e + 22);
++			uint32_t len = rh_db16(e + 20);
++			if ((addr >> 16) != RH_ARC || (addr & 15u) || (len & 1u) ||
++			    len > RH_ARC_MAX_LVLS * 2u || !rh_range(off, len)) {
++				printf("\nSWEET RPMH: invalid ARC entry for %s (addr=%#x len=%u off=%#x)\n",
++				    res, addr, len, off);
++				return EINVAL;
++			}
++			printf("\nSWEET RPMH: %s addr=%#x selector-table:", res, addr);
++			unsigned sel = RH_ARC_MAX_LVLS;
++			for (unsigned w = 0; w < len / 2u; ++w) {
++				unsigned lvl = rh_db16(off + 2u * w) + RH_ARC_LEVEL_OFF;
++				printf(" hlvl%u=vlvl%u", w, lvl);
++				if (lvl >= vlvl && (sel == RH_ARC_MAX_LVLS || lvl < rh_db16(off + 2u * sel) + RH_ARC_LEVEL_OFF)) {
++					sel = w;
++				}
++			}
++			printf(" -> selector %u for vlvl>=%u\n", sel, vlvl);
++			*address = addr;
++			*selector = sel;
++			++matches;
++		}
++	}
++	if (matches != 1) {
++		printf("\nSWEET RPMH: %s lookup matches=%u; refusing\n", res, matches);
++		return ENODEV;
++	}
++	if (*selector >= RH_ARC_MAX_LVLS) {
++		printf("\nSWEET RPMH: %s has no ARC selector for vlvl=%u\n", res, vlvl);
++		return ENODEV;
++	}
++	return 0;
++}
++
++/* 0090: opt-in ARC level vote; currently used by the GPU bring-up probe. */
++int
++sweet_rpmh_arc_vote(const char *res, unsigned vlvl)
++{
++	if (!res || vlvl <= RH_ARC_LEVEL_OFF || vlvl > 65535u) {
++		printf("SWEET RPMH: expected an ARC resource and vlvl 2..65535\n");
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		printf("SWEET RPMH: ARC vote lock busy\n");
++		return EBUSY;
++	}
++	int error = EIO;
++	uint32_t address = 0;
++	unsigned selector = RH_ARC_MAX_LVLS;
++	if (rh_poisoned) {
++		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
++		goto out;
++	}
++	error = rh_map();
++	if (!error) {
++		error = rh_lookup_arc(res, &address, vlvl, &selector);
++	}
++	if (!error) {
++		const uint32_t offsets[1] = {0};
++		const uint32_t values[1] = {selector};
++		error = rh_exec(address, offsets, values, 1, "ARC");
++	}
++out:
++	if (error) {
++		printf("SWEET RPMH: arc vote failed errno=%d\n", error);
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+--- a/iokit/Kernel/arm/SweetAdrenoProbe.cpp
++++ b/iokit/Kernel/arm/SweetAdrenoProbe.cpp
+@@ -5,8 +5,19 @@
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSData.h>
+ #include <pexpert/pexpert.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
+ 
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/* BSD thread API without exported kern/thread.h declarations (sweet_ufs.c style). */
++extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern "C" void thread_deallocate(thread_t);
++extern "C" kern_return_t thread_terminate(thread_t);
++/* bsd/dev/sweet_rpmh.c */
++extern "C" int sweet_rpmh_arc_vote(const char *res, unsigned vlvl);
+ 
+ /*
+  * Read-only power-state probe (boot-arg sweetadreno=1, default off).
+@@ -16,15 +27,17 @@
+  * phone's own device tree (joyeuse_info.txt: qcom,gpucc@5090000, qcom,gdsc@
+  * 509100c "gpu_gx_gdsc", qcom,gdsc@509106c "gpu_cx_gdsc"); GPUCC AHB clock
+  * 0x1078 as in the downstream gpucc-sdmmagpie.c that matches qcom,atoll-gpucc.
+- * Only loads. GPUCC is read only when the GCC AHB clock is on, because an
++ * Read-only unless sweetadreno=2 opts into the bring-up thread below. GPUCC
++ * is read only when the GCC AHB clock is on, because an
+  * access to an ungated-off block can hang the bus. The GPU core registers
+- * (0x05000000) are NOT touched.
++ * (0x05000000) are only touched by the sweetadreno=2 bring-up thread,
++ * never by this read-only stage.
+  */
+ #define SWEET_GCC_PA            0x00100000ull
+ #define SWEET_GCC_SIZE          0x00090000ull
+ #define SWEET_GCC_GPU_CFG_AHB   0x71004u
+ #define SWEET_GPUCC_PA          0x05090000ull
+-#define SWEET_GPUCC_MAP         0x00004000ull
++#define SWEET_GPUCC_MAP         0x00009000ull  /* DT qcom,gpucc@5090000 size */
+ #define SWEET_GPUCC_GX_GDSCR    0x100cu
+ #define SWEET_GPUCC_CX_GDSCR    0x106cu
+ #define SWEET_GPUCC_AHB_CLK     0x1078u
+@@ -66,6 +79,675 @@
+ 	    cx, (cx >> 31) ? "power on" : "power off", ahb);
+ }
+ 
++/*
++ * Bring-up stage (boot-arg sweetadreno=2; sweetadreno=1 stays read-only).
++ * State-changing, opt-in; each step prints and any failure aborts the thread:
++ *
++ *   1. RPMh ARC rail votes through sweet_rpmh.c: cx.lvl, mx.lvl and gfx.lvl
++ *      to vlvl 65 = RPMH LOW_SVS in the DT's "+1" vlvl space (this matches
++ *      the LOW_SVS vote the downstream gdsc-regulator.c applies to every
++ *      GDSC parent; the joyeuse FDT boot default of 17 = RETENTION is not a
++ *      clock-capable level).
++ *   2. CX GDSC (gpu_cx_gdsc, GPUCC+0x106c) enable with the exact semantics
++ *      of drivers/clk/qcom/gdsc-regulator.c ("qcom,gdsc"): gdscr is written
++ *      with HW_CONTROL/SW_OVERRIDE cleared and the joyeuse
++ *      qcom,clk-dis-wait-val (=8) placed into bits 15:12, then SW_COLLAPSE
++ *      is cleared; PWR_ON (bit 31) is NOT polled from the GDSCR but from
++ *      the GDSC's hw-ctrl-addr syscon register (phandle 0xc2 =
++ *      /soc/syscon@5091540 = GPUCC+0x1540).
++ *   3. gpu_cc_ahb_clk (GPUCC+0x1078) branch enable; poll CLK_OFF (bit 31)
++ *      until clear. Enable the KGSL-declared DDRSS GPU AXI (GCC+0x4452c)
++ *      and GPU MEMNOC GFX (GCC+0x7100c) interface clocks before the core
++ *      clock, as in the downstream clock group. Do not write the speculative
++ *      CXO AON/CRC AHB branches: they are not KGSL dependencies and the
++ *      device test showed their enable writes do not stick. Then isolate the
++ *      RCG by testing its TCXO parent before any PLL or GX GDSC writes; the
++ *      root is disabled again afterward.
++ *   4. gpu_cc_pll0 (fabia, 19.2 MHz xo): static gpu_cc_pll0_config of
++ *      gpucc-sdmmagpie.c (the driver bound to qcom,atoll-gpucc):
++ *      L=0x12(+4), CAL_L=0x3f(+8; FABIA_CAL_L_VAL offset receives the
++ *      FABIA_PLL_CAL_L_VAL constant), CONFIG_CTL 0x14/0x18 =
++ *      0x20485699/0x2067, USER_CTL 0xc/0x10 = 0x1/0x4805, TEST_CTL_HI
++ *      +0x20 = 0x40000000, then the clk_fabia_pll_configure tail
++ *      (HW_UPDATE_LOGIC_BYPASS, RESET_N) and the exact clk_fabia_pll_enable
++ *      sequence: OUTCTRL off -> OPMODE standby -> RESET_N -> OPMODE run ->
++ *      LOCK_DET -> USER_CTL outputs 0x7 -> OUTCTRL. After lock the
++ *      gpu_cc_pll0_out_even postdiv (USER_CTL bits 11:8 = 1 => VCO 345.6
++ *      MHz / 2 = 172.8 MHz, per post_div_table_fabia_even {0x1, 2}) is
++ *      latched. clk_fabia_pll_configure never writes .alpha (a dead member
++ *      here): FABIA_FRAC_VAL(+0x38) keeps whatever the bootloader left
++ *      (<1% rate shift; fine for this probe; printed before/after).
++ *   5. gpu_cc_gx_gfx3d_clk_src (cmd_rcgr GPUCC+0x101c, clk-rcg2.c): CFG
++ *      (+4) set to pre_div field 1 (rate = parent x 2 / (1 + 1) = parent)
++ *      with src 1 (= P_CRC_DIV per gpu_cc_parent_map_2) and mode 0,
++ *      committed with the CMD UPDATE bit; then CMD ROOT_EN held until CMD
++ *      ROOT_OFF (bit 31) reads clear (FORCE_ENABLE_RCG semantics). The GX
++ *      GDSC is enabled; rev-f re-arms the RCG after power-up and
++ *      retries with TCXO if the PLL0 source still will not start.
++ *   6. gpu_cc_gx_gfx3d_clk branch (GPUCC+0x1054): enable bit set, no halt
++ *      poll (BRANCH_HALT_SKIP style). Minimum ctx-facing core clock needed
++ *      for RBBM register reads; cx_gfx3d (GPUCC+0x10a4) is printed for
++ *      reference only.
++ *   7. Read RBBM_HW_VERSION at GPU base 0x05000040. Expected value:
++ *      0x06010800 (A618 rev 1.8; same number the DT publishes as
++ *      qcom,chipid).
++ *
++ * GMU, HFI, SQE, secure zap firmware and the SMMU are deliberately untouched;
++ * they belong to later bring-up stages.
++ * The bootloader leaves every GPU clock collapsed at fastboot-boot time
++ * (0089 evidence: 37/90 GCC branches on, none GPU-related), so a
++ * sweetadreno=2 boot re-arms the sequence from cold each boot; no state is
++ * meant to persist.
++ */
++#define SWEET_ADRENO_GPU_PA      0x05000000ull
++#define SWEET_ADRENO_GPU_SIZE    0x00040000ull
++#define SWEET_ADRENO_CX_STATUS   0x1540u          /* syscon hw-ctrl-addr 0xc2 */
++#define SWEET_ADRENO_PLL         0x0000u
++#define SWEET_ADRENO_PLL_FRAC    0x0038u
++#define SWEET_ADRENO_PLL_OPMODE  0x002cu
++#define SWEET_ADRENO_RCG_CMD     0x101cu
++#define SWEET_ADRENO_RCG_CFG     0x1020u
++#define SWEET_GPUCC_RBBMTIMER_CLK 0x109cu /* GPU_CC_CXO_CLK, KGSL rbbmtimer_clk */
++#define SWEET_GCC_DDRSS_GPU_AXI_CLK 0x4452cu /* KGSL mem_clk */
++#define SWEET_GCC_GPU_MEMNOC_GFX_CLK 0x7100cu /* KGSL mem_iface_clk */
++#define SWEET_ADRENO_GFX3D_CBCR  0x1054u
++#define SWEET_ADRENO_CX_GFX3D    0x10a4u
++#define SWEET_ADRENO_RBBM_VERSION 0x40u
++#define SWEET_ADRENO_CFG_MASK \
++    (0x1fu | (0x7u << 8) | (0x7u << 12) | (1u << 20))
++#define SWEET_ADRENO_RCG_UPDATE   (1u << 0)
++#define SWEET_ADRENO_RCG_ROOT_EN  (1u << 1)
++#define SWEET_ADRENO_RCG_ROOT_OFF (1u << 31)
++#define SWEET_ADRENO_LOCK_DET     (1u << 31)
++#define SWEET_ADRENO_HWUPD_BYPASS (1u << 23)
++#define SWEET_ADRENO_RESET_N      (1u << 2)
++#define SWEET_ADRENO_SW_COLLAPSE  (1u << 0)
++#define SWEET_ADRENO_HW_CONTROL   (1u << 1)
++#define SWEET_ADRENO_SW_OVERRIDE  (1u << 2)
++#define SWEET_ADRENO_PWR_ON       (1u << 31)
++#define SWEET_ADRENO_LOW_SVS      65u   /* DT vlvl: RPMH LOW_SVS 64 + offset 1 */
++#define SWEET_GCC_DEBUG_DIV       0x62000u
++#define SWEET_GCC_DEBUG_CBCR      0x62004u
++#define SWEET_GCC_DEBUG_MUX       0x62008u
++#define SWEET_GCC_XO_DIV4_CBCR    0x43008u
++#define SWEET_GCC_MEASURE_CTL     0x62024u
++#define SWEET_GCC_MEASURE_STATUS  0x62028u
++#define SWEET_GPUCC_DEBUG_MUX     0x1568u
++#define SWEET_GPUCC_DEBUG_DIV     0x10fcu
++#define SWEET_GPUCC_DEBUG_CBCR    0x1100u
++#define SWEET_MEASURE_DONE        (1u << 25)
++#define SWEET_MEASURE_RUN         (1u << 20)
++#define SWEET_MEASURE_SHORT_TICKS 0x1000u
++#define SWEET_MEASURE_FULL_TICKS  0x10000u
++
++static inline void
++sweet_adreno_wr(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static bool
++sweet_adreno_poll(vm_offset_t base, uint32_t off, uint32_t bit,
++    bool until_set, unsigned budget, const char *what)
++{
++	while (budget-- != 0) {
++		bool set = (sweet_adreno_rd(base, off) & bit) != 0;
++		if (set == until_set) {
++			return true;
++		}
++		delay(1);
++	}
++	IOLog("SWEET ADRENO: bring-up timeout: %s (reg %#x=%#x)\n",
++	    what, off, sweet_adreno_rd(base, off));
++	return false;
++}
++
++static bool
++sweet_adreno_poll_cbcr_on(vm_offset_t base, uint32_t off, unsigned budget,
++    const char *what)
++{
++	while (budget-- != 0) {
++		uint32_t value = sweet_adreno_rd(base, off);
++		if ((value & 1u) != 0 && (value & SWEET_CBCR_CLK_OFF) == 0) {
++			return true;
++		}
++		delay(1);
++	}
++	uint32_t value = sweet_adreno_rd(base, off);
++	IOLog("SWEET ADRENO: %s failed: CBCR=%#x enable=%u clk_off=%u\n",
++	    what, value, value & 1u, (value & SWEET_CBCR_CLK_OFF) != 0);
++	return false;
++}
++
++static bool
++sweet_adreno_measure_once(vm_offset_t gcc, uint32_t ticks, uint32_t *count)
++{
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks);
++	bool ready = false;
++	for (unsigned i = 0; i < 100; ++i) {
++		if ((sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_STATUS) &
++		    SWEET_MEASURE_DONE) == 0) {
++			ready = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!ready) {
++		return false;
++	}
++
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks | SWEET_MEASURE_RUN);
++	ready = false;
++	for (unsigned i = 0; i < 100; ++i) {
++		if ((sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_STATUS) &
++		    SWEET_MEASURE_DONE) != 0) {
++			ready = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!ready) {
++		sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks);
++		return false;
++	}
++
++	*count = sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_STATUS) & 0x1ffffffu;
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, ticks);
++	return true;
++}
++
++/*
++ * Measure the GFX3D branch output using Joyeuse's downstream debugcc-atoll
++ * mux. This follows the hardware-counter check used by other Adreno ports,
++ * but uses Joyeuse's own selectors and bounded counter waits. It does not
++ * measure the RCG source directly or authorize GPU-core MMIO.
++ */
++static bool
++sweet_adreno_measure_gfx3d(vm_offset_t gcc, vm_offset_t cc)
++{
++	const uint32_t saved_branch = sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR);
++	const uint32_t saved_gpu_mux = sweet_adreno_rd(cc, SWEET_GPUCC_DEBUG_MUX);
++	const uint32_t saved_gpu_div = sweet_adreno_rd(cc, SWEET_GPUCC_DEBUG_DIV);
++	const uint32_t saved_gpu_debug_cbcr = sweet_adreno_rd(cc, SWEET_GPUCC_DEBUG_CBCR);
++	const uint32_t saved_gcc_mux = sweet_adreno_rd(gcc, SWEET_GCC_DEBUG_MUX);
++	const uint32_t saved_gcc_div = sweet_adreno_rd(gcc, SWEET_GCC_DEBUG_DIV);
++	const uint32_t saved_gcc_debug_cbcr = sweet_adreno_rd(gcc, SWEET_GCC_DEBUG_CBCR);
++	const uint32_t saved_xo_div4 = sweet_adreno_rd(gcc, SWEET_GCC_XO_DIV4_CBCR);
++	const uint32_t saved_measure_ctl = sweet_adreno_rd(gcc, SWEET_GCC_MEASURE_CTL);
++	uint32_t short_count = 0, full_count = 0;
++	bool measured = false;
++
++	if ((saved_measure_ctl & SWEET_MEASURE_RUN) != 0) {
++		IOLog("SWEET ADRENO: frequency counter already active; refusing measurement\n");
++		return false;
++	}
++
++	/* GPUCC debugcc-atoll: internal selector 0xc, divide by 2. */
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_MUX,
++	    (saved_gpu_mux & ~0xffu) | 0xcu);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_DIV,
++	    (saved_gpu_div & ~0x3u) | 1u);
++	/* GCC debugcc-atoll: GPUCC debug output selector 0x144, divide by 4. */
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_MUX,
++	    (saved_gcc_mux & ~0x3ffu) | 0x144u);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_DIV,
++	    (saved_gcc_div & ~0xfu) | 3u);
++
++	/* The GFX3D branch was already confirmed as disabled; gate it for metering. */
++	sweet_adreno_wr(cc, SWEET_ADRENO_GFX3D_CBCR, saved_branch | 1u);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_CBCR, saved_gpu_debug_cbcr | 1u);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_CBCR, saved_gcc_debug_cbcr | 1u);
++	sweet_adreno_wr(gcc, SWEET_GCC_XO_DIV4_CBCR, saved_xo_div4 | 1u);
++
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_ADRENO_GFX3D_CBCR, 1000,
++	    "GFX3D measurement branch")) {
++		IOLog("SWEET ADRENO: GFX3D branch did not turn on; counter skipped\n");
++	} else if (sweet_adreno_measure_once(gcc, SWEET_MEASURE_SHORT_TICKS,
++	    &short_count) &&
++	    sweet_adreno_measure_once(gcc, SWEET_MEASURE_FULL_TICKS, &full_count)) {
++		measured = true;
++	}
++
++	/* Stop any partial measurement and restore the exact prior clock state. */
++	sweet_adreno_wr(gcc, SWEET_GCC_MEASURE_CTL, saved_measure_ctl);
++	sweet_adreno_wr(gcc, SWEET_GCC_XO_DIV4_CBCR, saved_xo_div4);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_CBCR, saved_gcc_debug_cbcr);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_CBCR, saved_gpu_debug_cbcr);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_MUX, saved_gcc_mux);
++	sweet_adreno_wr(gcc, SWEET_GCC_DEBUG_DIV, saved_gcc_div);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_MUX, saved_gpu_mux);
++	sweet_adreno_wr(cc, SWEET_GPUCC_DEBUG_DIV, saved_gpu_div);
++	sweet_adreno_wr(cc, SWEET_ADRENO_GFX3D_CBCR, saved_branch);
++
++	IOLog("SWEET ADRENO: GFX3D frequency counts short=%#x full=%#x measured=%d counts_differ=%d; RCG cmd=%#x\n",
++	    short_count, full_count, measured,
++	    measured && short_count != full_count,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
++	return measured;
++}
++
++static void
++sweet_adreno_rcg_snapshot(vm_offset_t base, const char *stage)
++{
++	IOLog("SWEET ADRENO: RCG snapshot %s cmd=%#x cfg=%#x gx=%#x domain=%#x bcr=%#x gfx3d_cbcr=%#x cx_gfx3d=%#x pll_mode=%#x pll_user=%#x opmode=%#x\n",
++	    stage, sweet_adreno_rd(base, SWEET_ADRENO_RCG_CMD),
++	    sweet_adreno_rd(base, SWEET_ADRENO_RCG_CFG),
++	    sweet_adreno_rd(base, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(base, 0x1508u),
++	    sweet_adreno_rd(base, 0x1008u), sweet_adreno_rd(base, SWEET_ADRENO_GFX3D_CBCR),
++	    sweet_adreno_rd(base, SWEET_ADRENO_CX_GFX3D), sweet_adreno_rd(base, SWEET_ADRENO_PLL),
++	    sweet_adreno_rd(base, 0x0cu), sweet_adreno_rd(base, SWEET_ADRENO_PLL_OPMODE));
++}
++
++static void
++sweet_adreno_thread_exit(void)
++{
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++sweet_adreno_bringup_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	unsigned wait_s = 3;
++	(void)PE_parse_boot_argn("sweetadrenodelay", &wait_s, sizeof(wait_s));
++	if (wait_s > 180u) {
++		wait_s = 3u;
++	}
++	IOLog("SWEET ADRENO: bring-up runs in %u s (any step failure aborts)\n", wait_s);
++	delay((int)(wait_s * 1000u));
++
++	/* Step 1: rails. rh_lock/rh_poisoned serialize with the touch path. */
++	IOLog("SWEET ADRENO: voting ARC cx.lvl/mx.lvl/gfx.lvl to vlvl %u\n",
++	    SWEET_ADRENO_LOW_SVS);
++	if (sweet_rpmh_arc_vote("cx.lvl", SWEET_ADRENO_LOW_SVS) ||
++	    sweet_rpmh_arc_vote("mx.lvl", SWEET_ADRENO_LOW_SVS) ||
++	    sweet_rpmh_arc_vote("gfx.lvl", SWEET_ADRENO_LOW_SVS)) {
++		IOLog("SWEET ADRENO: rail vote failed; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++
++	vm_offset_t cc = ml_io_map((vm_offset_t)SWEET_GPUCC_PA, (vm_size_t)SWEET_GPUCC_MAP);
++	if (cc == 0) {
++		IOLog("SWEET ADRENO: GPUCC map failed; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++
++	vm_offset_t gcc = ml_io_map((vm_offset_t)SWEET_GCC_PA, (vm_size_t)SWEET_GCC_SIZE);
++	if (gcc == 0) {
++		IOLog("SWEET ADRENO: GCC map failed; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	uint32_t gpu_cfg_ahb = sweet_adreno_rd(gcc, SWEET_GCC_GPU_CFG_AHB);
++	IOLog("SWEET ADRENO: GCC GPU_CFG_AHB before GPU fabric clocks=%#x\n",
++	    gpu_cfg_ahb);
++	if ((gpu_cfg_ahb & 1u) == 0 ||
++	    (gpu_cfg_ahb & SWEET_CBCR_CLK_OFF) != 0) {
++		IOLog("SWEET ADRENO: GCC GPU_CFG_AHB is not on; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++
++	/* Step 2: CX GDSC (gdsc-regulator.c enable semantics). */
++	uint32_t gdscr = sweet_adreno_rd(cc, SWEET_GPUCC_CX_GDSCR);
++	IOLog("SWEET ADRENO: CX GDSCR=%#x hwctrl-status=%#x before enable\n",
++	    gdscr, sweet_adreno_rd(cc, SWEET_ADRENO_CX_STATUS));
++	if ((gdscr & SWEET_ADRENO_HW_CONTROL) != 0) {
++		IOLog("SWEET ADRENO: CX GDSC already HW-controlled; sequence aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	if ((gdscr & SWEET_ADRENO_PWR_ON) == 0) {
++		/* gdsc-init equivalent: clear HW/SW override, qcom,clk-dis-wait-val=8. */
++		uint32_t cfg = gdscr;
++		cfg &= ~(SWEET_ADRENO_HW_CONTROL | SWEET_ADRENO_SW_OVERRIDE |
++		    (0xfu << 12));
++		cfg |= 8u << 12;
++		sweet_adreno_wr(cc, SWEET_GPUCC_CX_GDSCR, cfg);
++		/* gdsc_enable: clear SW_COLLAPSE, settle, poll hw-ctrl-addr. */
++		sweet_adreno_wr(cc, SWEET_GPUCC_CX_GDSCR,
++		    cfg & ~SWEET_ADRENO_SW_COLLAPSE);
++		delay(1);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_CX_STATUS,
++		    SWEET_ADRENO_PWR_ON, true, 10000, "CX GDSC power-on")) {
++			IOLog("SWEET ADRENO: CX GDSC enable failed; GDSCR=%#x status=%#x; aborted\n",
++			    sweet_adreno_rd(cc, SWEET_GPUCC_CX_GDSCR),
++			    sweet_adreno_rd(cc, SWEET_ADRENO_CX_STATUS));
++			sweet_adreno_thread_exit();
++			return;
++		}
++		delay(2);
++		IOLog("SWEET ADRENO: CX GDSC on (status=%#x)\n",
++		    sweet_adreno_rd(cc, SWEET_ADRENO_CX_STATUS));
++	} else {
++		IOLog("SWEET ADRENO: CX GDSC already on\n");
++	}
++
++	/* Step 3: GPUCC AHB branch. */
++	uint32_t ahb = sweet_adreno_rd(cc, SWEET_GPUCC_AHB_CLK);
++	IOLog("SWEET ADRENO: GPUCC AHB before=%#x\n", ahb);
++	sweet_adreno_wr(cc, SWEET_GPUCC_AHB_CLK, ahb | 1u);
++	delay(10);
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_AHB_CLK,
++	    1000, "GPUCC AHB clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++
++	/*
++	 * KGSL enables GPU_CC_CXO_CLK (rbbmtimer_clk) before core_clk and
++	 * before the GX GDSC. Keep this CXO branch on through the test to match
++	 * that dependency ordering; it is not GPU-core MMIO.
++	 */
++	uint32_t rbbmtimer = sweet_adreno_rd(cc, SWEET_GPUCC_RBBMTIMER_CLK);
++	IOLog("SWEET ADRENO: RBBM timer CBCR before=%#x\n", rbbmtimer);
++	sweet_adreno_wr(cc, SWEET_GPUCC_RBBMTIMER_CLK, rbbmtimer | 1u);
++	delay(10);
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_GPUCC_RBBMTIMER_CLK,
++	    1000, "RBBM timer clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: RBBM timer CBCR on=%#x\n",
++	    sweet_adreno_rd(cc, SWEET_GPUCC_RBBMTIMER_CLK));
++
++	/*
++	 * KGSL's miatoll device tree names these GCC clocks mem_clk and
++	 * mem_iface_clk. They are off in the captured baseline, so enable them
++	 * before the GFX3D core path, matching the KGSL clock-group ordering.
++	 */
++	uint32_t ddr_gpu_axi = sweet_adreno_rd(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK);
++	IOLog("SWEET ADRENO: DDRSS GPU AXI CBCR before=%#x\n", ddr_gpu_axi);
++	sweet_adreno_wr(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK, ddr_gpu_axi | 1u);
++	if (!sweet_adreno_poll_cbcr_on(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK,
++	    1000, "DDRSS GPU AXI clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: DDRSS GPU AXI CBCR on=%#x\n",
++	    sweet_adreno_rd(gcc, SWEET_GCC_DDRSS_GPU_AXI_CLK));
++
++	uint32_t gpu_memnoc = sweet_adreno_rd(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK);
++	IOLog("SWEET ADRENO: GPU MEMNOC GFX CBCR before=%#x\n", gpu_memnoc);
++	sweet_adreno_wr(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK, gpu_memnoc | 1u);
++	if (!sweet_adreno_poll_cbcr_on(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK,
++	    1000, "GPU MEMNOC GFX clock-on")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: GPU MEMNOC GFX CBCR on=%#x\n",
++	    sweet_adreno_rd(gcc, SWEET_GCC_GPU_MEMNOC_GFX_CLK));
++
++	/*
++	 * Isolate the RCG and always-on TCXO path before PLL/GX changes. This
++	 * distinguishes a general root/RCG problem from PLL or GX sequencing.
++	 */
++	uint32_t test_rcfg = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG);
++	test_rcfg &= ~SWEET_ADRENO_CFG_MASK;
++	test_rcfg |= 1u; /* pre_div=1, src=0 (TCXO) */
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG, test_rcfg);
++	uint32_t test_cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    test_cmd | SWEET_ADRENO_RCG_UPDATE);
++	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_UPDATE, false, 1000, "TCXO isolation update")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) |
++	    SWEET_ADRENO_RCG_ROOT_EN);
++	bool tcxo_pre_pll_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_ROOT_OFF, false, 200,
++	    "TCXO root-on before PLL/GX");
++	sweet_adreno_rcg_snapshot(cc, "TCXO isolation before PLL/GX");
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) &
++	    ~SWEET_ADRENO_RCG_ROOT_EN);
++	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_ROOT_OFF, true, 1000,
++	    "TCXO root-off after isolation")) {
++		IOLog("SWEET ADRENO: cannot safely stop TCXO isolation clock; aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: TCXO isolation before PLL/GX result=%d\n",
++	    tcxo_pre_pll_ok);
++
++	/* Step 4: gpu_cc_pll0 (fabia). */
++	uint32_t pl = SWEET_ADRENO_PLL;
++	IOLog("SWEET ADRENO: PLL0 before: mode=%#x L=%#x cal=%#x frac=%#x user=%#x/%#x cfgc=%#x/%#x test=%#x/%#x\n",
++	    sweet_adreno_rd(cc, pl), sweet_adreno_rd(cc, pl + 0x04u),
++	    sweet_adreno_rd(cc, pl + 0x08u), sweet_adreno_rd(cc, pl + SWEET_ADRENO_PLL_FRAC),
++	    sweet_adreno_rd(cc, pl + 0x0cu), sweet_adreno_rd(cc, pl + 0x10u),
++	    sweet_adreno_rd(cc, pl + 0x14u), sweet_adreno_rd(cc, pl + 0x18u),
++	    sweet_adreno_rd(cc, pl + 0x1cu), sweet_adreno_rd(cc, pl + 0x20u));
++	sweet_adreno_wr(cc, pl + 0x04u, 0x12);
++	sweet_adreno_wr(cc, pl + 0x08u, 0x3f);
++	sweet_adreno_wr(cc, pl + 0x14u, 0x20485699u);
++	sweet_adreno_wr(cc, pl + 0x18u, 0x00002067u);
++	sweet_adreno_wr(cc, pl + 0x0cu, 0x00000001u);
++	sweet_adreno_wr(cc, pl + 0x10u, 0x00004805u);
++	sweet_adreno_wr(cc, pl + 0x20u, 0x40000000u);
++	/* clk_fabia_pll_configure tail: bypass hw update logic, release reset. */
++	uint32_t mode = sweet_adreno_rd(cc, pl);
++	mode |= SWEET_ADRENO_HWUPD_BYPASS;
++	sweet_adreno_wr(cc, pl, mode);
++	mode |= SWEET_ADRENO_RESET_N;
++	sweet_adreno_wr(cc, pl, mode);
++	/* clk_fabia_pll_enable: out off, standby, run, lock, outputs on. */
++	mode = sweet_adreno_rd(cc, pl) & ~1u;
++	sweet_adreno_wr(cc, pl, mode);
++	sweet_adreno_wr(cc, pl + SWEET_ADRENO_PLL_OPMODE, 0u);
++	delay(1);
++	mode |= SWEET_ADRENO_RESET_N;
++	sweet_adreno_wr(cc, pl, mode);
++	sweet_adreno_wr(cc, pl + SWEET_ADRENO_PLL_OPMODE, 1u);
++	if (!sweet_adreno_poll(cc, pl, SWEET_ADRENO_LOCK_DET, true, 2000,
++	    "PLL0 lock-det")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	uint32_t user = sweet_adreno_rd(cc, pl + 0x0cu);
++	user |= 0x7u;                            /* FABIA_PLL_OUT_MASK */
++	user = (user & ~(0xfu << 8)) | (0x1u << 8); /* out_even postdiv /2 */
++	sweet_adreno_wr(cc, pl + 0x0cu, user);
++	mode = sweet_adreno_rd(cc, pl) | 1u;     /* OUTCTRL */
++	sweet_adreno_wr(cc, pl, mode);
++	IOLog("SWEET ADRENO: PLL0 on: mode=%#x user=%#x/%#x opmode=%#x\n",
++	    sweet_adreno_rd(cc, pl), sweet_adreno_rd(cc, pl + 0x0cu),
++	    sweet_adreno_rd(cc, pl + 0x10u), sweet_adreno_rd(cc, pl + SWEET_ADRENO_PLL_OPMODE));
++
++	/* Step 5: gx_gfx3d RCG (clk_rcg2, FORCE_ENABLE_RCG semantics). */
++	IOLog("SWEET ADRENO: gx RCG before: cmd=%#x cfg=%#x\n",
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG));
++	uint32_t rcfg = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG);
++	rcfg &= ~SWEET_ADRENO_CFG_MASK;
++	rcfg |= (1u << 0) | (1u << 8);          /* pre_div=1, src=1 (P_CRC_DIV) */
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG, rcfg);
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_UPDATE);
++	if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_UPDATE,
++	    false, 1000, "RCG update ack")) {
++		sweet_adreno_thread_exit();
++		return;
++	}
++	sweet_adreno_rcg_snapshot(cc, "PLL0 select committed");
++	/* Force-enable (CLK_RCG2 set_force_enable) and poll root status. */
++	sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
++	/*
++	 * rev-e showed ROOT_OFF both before and after GX power-up. Downstream marks
++	 * the GX GDSC qcom,force-enable-root-clk + qcom,reset-aon-logic (atoll.dtsi),
++	 * i.e. force the root before GDSC enable (gdsc-regulator.c: GX_BCR pulse
++	 * 0x1008, GMEM_RESET bit4 pulse + CLAMP_IO clear at 0x1508, then clear
++	 * SW_COLLAPSE and poll PWR_ON in GX_GDSCR). rev-f re-arms the RCG after
++	 * power-up, retries PLL0 first, then TCXO, and never reads GPU MMIO unless
++	 * the root starts.
++	 */
++	bool root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++	    SWEET_ADRENO_RCG_ROOT_OFF, false, 200, "RCG root-on (pre-GX, expected to fail)");
++	sweet_adreno_rcg_snapshot(cc, "PLL0 root attempt before GX");
++	uint32_t rcg_source = 1u;
++	uint32_t gxr = sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR);
++	IOLog("SWEET ADRENO: GX GDSCR=%#x bcr=%#x domain=%#x root-on=%d; enabling GX GDSC\n",
++	    gxr, sweet_adreno_rd(cc, 0x1008u), sweet_adreno_rd(cc, 0x1508u), root_ok);
++	if ((gxr & SWEET_ADRENO_HW_CONTROL) != 0) {
++		IOLog("SWEET ADRENO: GX GDSC is under HW control; aborted\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	sweet_adreno_wr(cc, 0x1008u, sweet_adreno_rd(cc, 0x1008u) | 1u);
++	delay(2);
++	sweet_adreno_wr(cc, 0x1008u, sweet_adreno_rd(cc, 0x1008u) & ~1u);
++	delay(2);
++	sweet_adreno_wr(cc, 0x1508u, sweet_adreno_rd(cc, 0x1508u) | (1u << 4));
++	delay(2);
++	sweet_adreno_wr(cc, 0x1508u, sweet_adreno_rd(cc, 0x1508u) & ~(1u << 4));
++	delay(2);
++	sweet_adreno_wr(cc, 0x1508u, sweet_adreno_rd(cc, 0x1508u) & ~1u);
++	delay(2);
++	sweet_adreno_wr(cc, SWEET_GPUCC_GX_GDSCR, gxr & ~SWEET_ADRENO_SW_COLLAPSE);
++	delay(2);
++	if (!sweet_adreno_poll(cc, SWEET_GPUCC_GX_GDSCR, SWEET_ADRENO_PWR_ON, true,
++	    10000, "GX GDSC power-on")) {
++		IOLog("SWEET ADRENO: GX GDSC enable failed; GDSCR=%#x domain=%#x rcg=%#x; aborted\n",
++		    sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(cc, 0x1508u),
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
++		sweet_adreno_thread_exit();
++		return;
++	}
++	delay(2);
++	IOLog("SWEET ADRENO: GX GDSC on: GDSCR=%#x domain=%#x rcg cmd=%#x cfg=%#x\n",
++	    sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR), sweet_adreno_rd(cc, 0x1508u),
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD), sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG));
++	sweet_adreno_rcg_snapshot(cc, "GX power-up complete");
++	root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
++	    false, 200, "RCG root-on after GX");
++	sweet_adreno_rcg_snapshot(cc, "PLL0 root attempt after GX");
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: re-arming PLL0 RCG after GX power-up\n");
++		uint32_t cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD, cmd & ~SWEET_ADRENO_RCG_ROOT_EN);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
++		    true, 1000, "RCG root-off before PLL0 re-arm")) {
++			IOLog("SWEET ADRENO: could not stop RCG before re-arm; aborted\n");
++			sweet_adreno_thread_exit();
++			return;
++		}
++		cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD, cmd | SWEET_ADRENO_RCG_UPDATE);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_UPDATE,
++		    false, 1000, "RCG update ack after PLL0 re-arm")) {
++			sweet_adreno_thread_exit();
++			return;
++		}
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
++		root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (PLL0 re-arm after GX)");
++		sweet_adreno_rcg_snapshot(cc, "PLL0 re-arm result");
++	}
++
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: PLL0 RCG still off; retrying with TCXO after GX\n");
++		uint32_t cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD, cmd & ~SWEET_ADRENO_RCG_ROOT_EN);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_ROOT_OFF,
++		    true, 1000, "RCG root-off before TCXO retry")) {
++			IOLog("SWEET ADRENO: could not stop RCG before TCXO retry; aborted\n");
++			sweet_adreno_thread_exit();
++			return;
++		}
++		rcfg = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG);
++		rcfg &= ~SWEET_ADRENO_CFG_MASK;
++		rcfg |= 1u; /* pre_div=1, src=0 (TCXO) */
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CFG, rcfg);
++		cmd = sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD);
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    (cmd & ~SWEET_ADRENO_RCG_ROOT_EN) | SWEET_ADRENO_RCG_UPDATE);
++		if (!sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD, SWEET_ADRENO_RCG_UPDATE,
++		    false, 1000, "RCG update ack after TCXO select")) {
++			sweet_adreno_thread_exit();
++			return;
++		}
++		sweet_adreno_wr(cc, SWEET_ADRENO_RCG_CMD,
++		    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) | SWEET_ADRENO_RCG_ROOT_EN);
++		root_ok = sweet_adreno_poll(cc, SWEET_ADRENO_RCG_CMD,
++		    SWEET_ADRENO_RCG_ROOT_OFF, false, 1000, "RCG root-on (TCXO after GX)");
++		sweet_adreno_rcg_snapshot(cc, "TCXO retry result");
++		if (root_ok) {
++			rcg_source = 0u;
++		}
++	}
++
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: RCG root still off; measuring GFX3D branch output before abort\n");
++		(void)sweet_adreno_measure_gfx3d(gcc, cc);
++		root_ok = (sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD) &
++		    SWEET_ADRENO_RCG_ROOT_OFF) == 0;
++	}
++	if (!root_ok) {
++		IOLog("SWEET ADRENO: RCG root still off after counter check; aborted before GPU access\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: RCG root-on source=%s cfg=%#x cmd=%#x\n",
++	    rcg_source == 0 ? "TCXO" : "PLL0",
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CFG),
++	    sweet_adreno_rd(cc, SWEET_ADRENO_RCG_CMD));
++
++	/* Step 6: gx_gfx3d branch with a bounded halt poll. */
++	IOLog("SWEET ADRENO: gx_gfx3d cbc before=%#x (cx_gfx3d=%#x)\n",
++	    sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR), sweet_adreno_rd(cc, SWEET_ADRENO_CX_GFX3D));
++	sweet_adreno_wr(cc, SWEET_ADRENO_GFX3D_CBCR,
++	    sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR) | 1u);
++	delay(10);
++	if (!sweet_adreno_poll_cbcr_on(cc, SWEET_ADRENO_GFX3D_CBCR, 1000,
++	    "GFX3D core branch")) {
++		IOLog("SWEET ADRENO: GFX3D branch stayed off; aborted before GPU MMIO\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	IOLog("SWEET ADRENO: gx_gfx3d cbc after=%#x\n",
++	    sweet_adreno_rd(cc, SWEET_ADRENO_GFX3D_CBCR));
++
++	/* Step 7: identity read-back. GPU MMIO only now that CX and clocks are live. */
++	vm_offset_t gpu = ml_io_map((vm_offset_t)SWEET_ADRENO_GPU_PA,
++	    (vm_size_t)SWEET_ADRENO_GPU_SIZE);
++	if (gpu == 0) {
++		IOLog("SWEET ADRENO: GPU map failed; sequence aborted after clock setup\n");
++		sweet_adreno_thread_exit();
++		return;
++	}
++	uint32_t ver = sweet_adreno_rd(gpu, SWEET_ADRENO_RBBM_VERSION);
++	IOLog("SWEET ADRENO: RBBM_HW_VERSION(0x05000040)=%#x (expected 0x06010800 = A618 rev 1.8)\n", ver);
++	IOLog("SWEET ADRENO: bring-up complete; clocks left on for the next stage patch\n");
++	sweet_adreno_thread_exit();
++}
++
++static void
++sweet_adreno_bringup_init(void)
++{
++	static bool bringup_started;
++	if (__atomic_exchange_n(&bringup_started, true, __ATOMIC_RELAXED)) {
++		return;
++	}
++	thread_t thread;
++	kern_return_t error = kernel_thread_start(sweet_adreno_bringup_thread, NULL, &thread);
++	if (error == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		IOLog("SWEET ADRENO: bring-up thread start failed %d\n", error);
++	}
++}
++
+ class SweetAdrenoProbe : public IOService {
+ 	OSDeclareDefaultStructors(SweetAdrenoProbe);
+ 
+@@ -100,6 +565,9 @@
+ 	uint32_t probe = 0;
+ 	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
+ 		sweet_adreno_power_probe();
++		if (probe >= 2) {
++			sweet_adreno_bringup_init();
++		}
+ 	}
+ 	registerService();
+ 	return true;

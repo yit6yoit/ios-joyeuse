@@ -1,0 +1,697 @@
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Subject: [PATCH] sweet: add opt-in Joyeuse FT8756 GENI-SPI touch path
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,5 +110,6 @@
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/joyeuse_touch.c			standard
+ bsd/dev/mem.c				standard
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -21,3 +21,4 @@
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void joyeuse_touch_init(void);
+ void sweet_touch_init(void);
+@@ -639,5 +640,11 @@
+ sweet_touch_init(void)
+ {
++	int joyeuse = 0;
++	(void)PE_parse_boot_argn("joyeusetouch", &joyeuse, sizeof(joyeuse));
++	if (joyeuse == 1) {
++		joyeuse_touch_init();
++		return;
++	}
+ 	int enabled = 1;
+ 	thread_t thread;
+ 	if (st.started) {
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -100,6 +100,7 @@
+ static int
+ rh_map(void)
+ {
++	printf("SWEET RPMH: mapping RSC/TCS/cmd-db locator\n");
+ 	if (!rh_rsc) {
+ 		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
+ 	}
+@@ -113,8 +114,15 @@
+ 		printf("SWEET RPMH: RSC/locator mapping failed\n");
+ 		return ENOMEM;
+ 	}
++	printf("SWEET RPMH: mapped RSC PA=%#x TCS PA=%#x locator PA=%#x\n",
++	    RH_RSC_PA, RH_TCS_PA, RH_DICT_PA);
++	printf("SWEET RPMH: reading RSC ID\n");
+ 	uint32_t id = rh_read(rh_rsc, 0);
++	printf("SWEET RPMH: RSC ID=%#x\n", id);
++	printf("SWEET RPMH: reading RSC solver\n");
+ 	uint32_t solver = rh_read(rh_rsc, 4);
++	printf("SWEET RPMH: RSC solver=%#x\n", solver);
++	printf("SWEET RPMH: reading RSC config\n");
+ 	uint32_t config = rh_read(rh_rsc, 0x0c);
+ 	unsigned major = (id >> 16) & 0xffu;
+ 	unsigned count = (config >> (6u * RH_DRV)) & 0x3fu;
+@@ -219,7 +227,7 @@
+ }
+ 
+ static int
+-rh_send(uint32_t address, unsigned mv)
++rh_send(uint32_t address, unsigned mv, const char *res)
+ {
+ 	int chosen = -1;
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+@@ -234,7 +242,7 @@
+ 		for (unsigned c = 0; c < rh_ncpt; ++c) {
+ 			if ((enabled & (1u << c)) &&
+ 			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
+-				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
++				printf("SWEET RPMH: conflicting inherited %s request in TCS%u\n", res, t);
+ 				return EBUSY;
+ 			}
+ 		}
+@@ -269,7 +277,7 @@
+ 	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
+ 	const uint32_t offsets[3] = {0, 8, 4};
+ 	const uint32_t values[3] = {mv, 7, 1};
+-	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", t, mv, irq_en);
++	printf("SWEET RPMH: %s TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", res, t, mv, irq_en);
+ 	for (unsigned c = 0; c < 3; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+@@ -320,21 +328,28 @@
+ 		return EIO;
+ 	}
+ 	rh_poisoned = false;
+-	printf("SWEET RPMH: L11C ACTIVE vote complete (rail voltage requires hardware verification)\n");
++	printf("SWEET RPMH: %s ACTIVE vote complete (rail voltage requires hardware verification)\n", res);
+ 	return 0;
+ }
+ 
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
++	printf("SWEET RPMH: vreg_enable enter res=%s mv=%u\n",
++	    res ? res : "(null)", mv);
+ 	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
+-	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
+-		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
++	bool sweet_ldo = res && !strcmp(res, "ldoc11") && mv >= 2950 && mv <= 3400;
++	bool joyeuse_vddio = res && !strcmp(res, "ldoa18") && mv >= 1700 && mv <= 1900;
++	if (!sweet_ldo && !joyeuse_vddio) {
++		printf("SWEET RPMH: unsupported regulator/voltage request\n");
+ 		return EINVAL;
+ 	}
++	printf("SWEET RPMH: request accepted; acquiring lock\n");
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		printf("SWEET RPMH: lock busy\n");
+ 		return EBUSY;
+ 	}
++	printf("SWEET RPMH: lock acquired\n");
+ 	int error = EIO;
+ 	uint32_t address = 0;
+ 	if (rh_poisoned) {
+@@ -346,7 +361,7 @@
+ 		error = rh_lookup(res, &address);
+ 	}
+ 	if (!error) {
+-		error = rh_send(address, mv);
++		error = rh_send(address, mv, res);
+ 	}
+ out:
+ 	if (error) {
+--- /dev/null
++++ b/bsd/dev/joyeuse_touch.c
+@@ -0,0 +1,569 @@
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++
++#define JT_GCC_PA             0x00100000u
++#define JT_TLMM_PA            0x03500000u /* TLMM 0x3400000+WEST; NORTH=+0x400000 */
++#define JT_SE_PA              0x00a94000u
++#define JT_GCC_EN             0x52008u
++#define JT_GCC_RCG            0x18608u
++#define JT_GCC_RCG_CFG         0x1860cu
++#define JT_GCC_RCG_M           0x18610u
++#define JT_GCC_RCG_N           0x18614u
++#define JT_GCC_RCG_D           0x18618u
++#define JT_CLK_CORE_2X         (1u << 18)
++#define JT_CLK_CORE            (1u << 19)
++#define JT_CLK_M_AHB           (1u << 20)
++#define JT_CLK_S_AHB           (1u << 21)
++#define JT_CLK_SE11            (1u << 27)
++#define JT_CLK_HWC_GATING      (1u << 1)
++#define JT_GPIO_CFG(n)         ((uint32_t)(n) * 0x1000u + ((n) < 53u ? 0x400000u : 0u))
++#define JT_GPIO_IO(n)          (JT_GPIO_CFG(n) + 4u)
++#define JT_MAX_CONTACTS        10u
++#define JT_REPORT_DATA         62u
++#define JT_SPI_HEADER           7u
++#define JT_SPI_CRC              2u
++#define JT_SPI_MAX              (JT_SPI_HEADER + JT_REPORT_DATA + JT_SPI_CRC)
++
++#define JT_SE_STATUS           0x040u
++#define JT_GENI_M_CLK_CFG      0x048u
++#define JT_GENI_CLK_SEL        0x07cu
++#define JT_GENI_DMA_MODE        0x258u
++#define JT_GENI_M_CMD          0x600u
++#define JT_GENI_M_CMD_CTRL     0x604u
++#define JT_GENI_M_IRQ_STATUS   0x610u
++#define JT_GENI_M_IRQ_EN       0x614u
++#define JT_GENI_M_IRQ_CLEAR    0x618u
++#define JT_GENI_TX_FIFO        0x700u
++#define JT_GENI_RX_FIFO        0x780u
++#define JT_GENI_TX_FIFO_STATUS 0x800u
++#define JT_GENI_RX_FIFO_STATUS 0x804u
++#define JT_GENI_TX_WM          0x80cu
++#define JT_GENI_RX_WM          0x810u
++#define JT_GENI_RX_RFR_WM      0x814u
++#define JT_GENI_GSI_EVENT_EN   0xe18u
++#define JT_SE_IRQ_EN           0xe1cu
++#define JT_HW_PARAM_0          0xe24u
++#define JT_HW_PARAM_1          0xe28u
++#define JT_DMA_GENERAL_CFG     0xe30u
++#define JT_GENI_CFG            0x200u
++#define JT_GENI_OUTPUT_CTRL    0x024u
++#define JT_GENI_CGC_CTRL       0x028u
++#define JT_GENI_FORCE_DEFAULT  0x020u
++#define JT_GENI_FW_REV         0x068u
++#define JT_GENI_FIFO_DISABLED  0x064u
++#define JT_GENI_TX_PACK0       0x260u
++#define JT_GENI_TX_PACK1       0x264u
++#define JT_GENI_RX_PACK0       0x284u
++#define JT_GENI_RX_PACK1       0x288u
++#define JT_SPI_CPHA            0x224u
++#define JT_SPI_LOOPBACK        0x22cu
++#define JT_SPI_CPOL            0x230u
++#define JT_SPI_DEMUX_INV       0x24cu
++#define JT_SPI_DEMUX_SEL       0x250u
++#define JT_SPI_TRANS_CFG       0x25cu
++#define JT_SPI_WORD_LEN        0x268u
++#define JT_SPI_TX_LEN          0x26cu
++#define JT_SPI_RX_LEN          0x270u
++
++#define JT_M_CMD_DONE          (1u << 0)
++#define JT_M_CMD_OVERRUN       (1u << 1)
++#define JT_M_ILLEGAL_CMD       (1u << 2)
++#define JT_M_CMD_FAILURE       (1u << 3)
++#define JT_M_CMD_CANCEL        (1u << 4)
++#define JT_M_CMD_ABORT         (1u << 5)
++#define JT_M_RX_FIFO_RD_ERR    (1u << 24)
++#define JT_M_RX_FIFO_WR_ERR    (1u << 25)
++#define JT_M_RX_FIFO_WM        (1u << 26)
++#define JT_M_RX_FIFO_LAST      (1u << 27)
++#define JT_M_TX_FIFO_RD_ERR    (1u << 28)
++#define JT_M_TX_FIFO_WR_ERR    (1u << 29)
++#define JT_M_TX_FIFO_WM        (1u << 30)
++#define JT_M_ERRORS            (JT_M_CMD_OVERRUN | JT_M_ILLEGAL_CMD | \
++                                JT_M_CMD_FAILURE | JT_M_CMD_CANCEL | \
++                                JT_M_CMD_ABORT | JT_M_RX_FIFO_RD_ERR | \
++                                JT_M_RX_FIFO_WR_ERR | JT_M_TX_FIFO_RD_ERR | \
++                                JT_M_TX_FIFO_WR_ERR)
++#define JT_M_EVENTS            (JT_M_CMD_DONE | JT_M_TX_FIFO_WM | \
++                                JT_M_RX_FIFO_WM | JT_M_RX_FIFO_LAST | JT_M_ERRORS)
++
++static struct {
++	vm_offset_t gcc, tlmm, se;
++	unsigned started;
++	bool dead;
++	unsigned tx_depth, rx_depth;
++	uint32_t active;
++	int x[JT_MAX_CONTACTS], y[JT_MAX_CONTACTS];
++} jt;
++
++static uint32_t
++jt_read(vm_offset_t base, uint32_t off)
++{
++	uint32_t value = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return value;
++}
++
++static void
++jt_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++jt_delay(unsigned usec)
++{
++	while (usec) {
++		unsigned chunk = usec > 1000u ? 1000u : usec;
++		delay((int)chunk);
++		usec -= chunk;
++	}
++}
++
++static bool
++jt_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(jt_read(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	printf("JOYEUSE TOUCH: timeout waiting for clear off=%#x mask=%#x value=%#x\n",
++	    off, mask, jt_read(base, off));
++	return false;
++}
++
++static void
++jt_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool output, bool high)
++{
++	uint32_t cfg = jt_read(jt.tlmm, JT_GPIO_CFG(pin));
++	if (output) {
++		uint32_t io = jt_read(jt.tlmm, JT_GPIO_IO(pin));
++		jt_write(jt.tlmm, JT_GPIO_IO(pin), (io & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (output ? 0x200u : 0u);
++	jt_write(jt.tlmm, JT_GPIO_CFG(pin), cfg);
++}
++
++static bool
++jt_clocks_init(void)
++{
++	uint32_t old_cfg = jt_read(jt.gcc, JT_GCC_RCG_CFG);
++	uint32_t old_en = jt_read(jt.gcc, JT_GCC_EN);
++	printf("JOYEUSE TOUCH: GCC S11 RCG cfg=%#x enable=%#x\n", old_cfg, old_en);
++
++	/* SE11 is dedicated to this SPI device; TCXO gives 19.2 MHz source. */
++	jt_write(jt.gcc, JT_GCC_RCG_CFG, 0);
++	jt_write(jt.gcc, JT_GCC_RCG_M, 0);
++	jt_write(jt.gcc, JT_GCC_RCG_N, 0);
++	jt_write(jt.gcc, JT_GCC_RCG_D, 0);
++	jt_write(jt.gcc, JT_GCC_RCG, 1u);
++	if (!jt_wait_clear(jt.gcc, JT_GCC_RCG, 1u)) {
++		return false;
++	}
++
++	uint32_t en = jt_read(jt.gcc, JT_GCC_EN);
++	uint32_t clocks = JT_CLK_CORE_2X | JT_CLK_CORE | JT_CLK_M_AHB |
++	    JT_CLK_S_AHB | JT_CLK_SE11;
++	jt_write(jt.gcc, JT_GCC_EN, en | clocks);
++	if ((jt_read(jt.gcc, JT_GCC_EN) &
++	    clocks) != clocks) {
++		printf("JOYEUSE TOUCH: GCC clock enable readback failed\n");
++		return false;
++	}
++	printf("JOYEUSE TOUCH: GCC post-vote en=%#x RCG=%#x cfg=%#x "
++	    "core2x=%#x core=%#x m-ahb=%#x s-ahb=%#x S5=%#x\n",
++	    jt_read(jt.gcc, JT_GCC_EN), jt_read(jt.gcc, JT_GCC_RCG),
++	    jt_read(jt.gcc, JT_GCC_RCG_CFG), jt_read(jt.gcc, 0x18004u),
++	    jt_read(jt.gcc, 0x18008u), jt_read(jt.gcc, 0x1800cu),
++	    jt_read(jt.gcc, 0x18010u), jt_read(jt.gcc, 0x18604u));
++	uint32_t s_ahb_status = jt_read(jt.gcc, 0x18010u);
++	if (s_ahb_status & JT_CLK_HWC_GATING) {
++		printf("JOYEUSE TOUCH: S-AHB is HW-gated; idle halt state accepted\n");
++	}
++	if (!jt_wait_clear(jt.gcc, 0x18004u, 0x80000000u) ||
++	    !jt_wait_clear(jt.gcc, 0x18008u, 0x80000000u) ||
++	    !jt_wait_clear(jt.gcc, 0x1800cu, 0x80000000u) ||
++	    (!(s_ahb_status & JT_CLK_HWC_GATING) &&
++	    !jt_wait_clear(jt.gcc, 0x18010u, 0x80000000u)) ||
++	    !jt_wait_clear(jt.gcc, 0x18604u, 0x80000000u)) {
++		printf("JOYEUSE TOUCH: QUP wrapper clocks did not start\n");
++		return false;
++	}
++	jt_delay(10);
++	return true;
++}
++
++static bool
++jt_se_init(void)
++{
++	uint32_t fw = jt_read(jt.se, JT_GENI_FW_REV);
++	uint32_t tx = jt_read(jt.se, JT_HW_PARAM_0);
++	uint32_t rx = jt_read(jt.se, JT_HW_PARAM_1);
++	uint32_t status = jt_read(jt.se, JT_SE_STATUS);
++	jt.tx_depth = (tx >> 16) & 0x3fu;
++	jt.rx_depth = (rx >> 16) & 0x3fu;
++	printf("JOYEUSE TOUCH: SE11 fw=%#x proto=%u status=%#x tx=%#x rx=%#x cfg=%#x\n",
++	    fw, (fw >> 8) & 0xffu, status, tx, rx, jt_read(jt.se, JT_GENI_CFG));
++	if (((fw >> 8) & 0xffu) != 1u || (jt_read(jt.se, JT_GENI_FIFO_DISABLED) & 1u) ||
++	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
++	    jt.tx_depth < 2u || jt.rx_depth < 2u || (status & 1u)) {
++		printf("JOYEUSE TOUCH: need idle FIFO-mode GENI SPI with 32-bit FIFOs\n");
++		return false;
++	}
++
++	jt_write(jt.se, JT_GENI_GSI_EVENT_EN, 0);
++	jt_write(jt.se, JT_SE_IRQ_EN, 0);
++	jt_write(jt.se, JT_GENI_M_CMD_CTRL, 0);
++	jt_write(jt.se, JT_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	jt_write(jt.se, JT_GENI_DMA_MODE,
++	    jt_read(jt.se, JT_GENI_DMA_MODE) & ~1u);
++	jt_write(jt.se, JT_GENI_CGC_CTRL,
++	    jt_read(jt.se, JT_GENI_CGC_CTRL) | 0x7fu);
++	jt_write(jt.se, JT_DMA_GENERAL_CFG,
++	    jt_read(jt.se, JT_DMA_GENERAL_CFG) | 0x0fu);
++	jt_write(jt.se, JT_GENI_OUTPUT_CTRL, 0x7fu);
++	jt_write(jt.se, JT_GENI_FORCE_DEFAULT, 1u);
++	jt_write(jt.se, JT_GENI_CLK_SEL, 0u);
++	jt_write(jt.se, JT_GENI_M_CLK_CFG, (3u << 4) | 1u);
++	jt_write(jt.se, JT_SPI_CPHA, 0u);
++	jt_write(jt.se, JT_SPI_CPOL, 0u);
++	jt_write(jt.se, JT_SPI_LOOPBACK, 0u);
++	jt_write(jt.se, JT_SPI_DEMUX_SEL, 0u);
++	jt_write(jt.se, JT_SPI_DEMUX_INV, 0u);
++	jt_write(jt.se, JT_SPI_TRANS_CFG, 0u);
++	jt_write(jt.se, JT_SPI_WORD_LEN,
++	    (jt_read(jt.se, JT_SPI_WORD_LEN) & ~0x3ffu) | 4u);
++	jt_write(jt.se, 0x254u, 0u);
++	jt_write(jt.se, JT_GENI_TX_PACK0, 0x0007f8feu);
++	jt_write(jt.se, JT_GENI_TX_PACK1, 0x000ffefeu);
++	jt_write(jt.se, JT_GENI_RX_PACK0, 0x0007f8feu);
++	jt_write(jt.se, JT_GENI_RX_PACK1, 0x000ffefeu);
++	jt_write(jt.se, JT_GENI_TX_WM, 1u);
++	jt_write(jt.se, JT_GENI_RX_WM, 1u);
++	jt_write(jt.se, JT_GENI_RX_RFR_WM, jt.rx_depth - 2u);
++	jt_write(jt.se, JT_GENI_M_IRQ_EN, JT_M_EVENTS);
++	if ((jt_read(jt.se, JT_GENI_TX_FIFO_STATUS) & 0x0fffffffu) ||
++	    (jt_read(jt.se, JT_GENI_RX_FIFO_STATUS) & 0x01ffffffu)) {
++		printf("JOYEUSE TOUCH: inherited FIFO data; refusing SE11\n");
++		return false;
++	}
++	return true;
++}
++
++static void
++jt_abort(void)
++{
++	jt_write(jt.se, JT_GENI_M_CMD_CTRL, 1u << 1);
++	for (unsigned i = 0; i < 5000; ++i) {
++		uint32_t irq = jt_read(jt.se, JT_GENI_M_IRQ_STATUS);
++		if (irq & (JT_M_CMD_ABORT | JT_M_CMD_CANCEL | JT_M_CMD_DONE)) {
++			jt_write(jt.se, JT_GENI_M_IRQ_CLEAR, irq);
++			return;
++		}
++		delay(1);
++	}
++	printf("JOYEUSE TOUCH: SE11 abort timed out; stopping the driver\n");
++	jt.dead = true;
++}
++
++static int
++jt_transfer(const uint8_t *txbuf, uint8_t *rxbuf, unsigned len)
++{
++	if (jt.dead || !len || len > JT_SPI_MAX ||
++	    (jt_read(jt.se, JT_SE_STATUS) & 1u)) {
++		return EBUSY;
++	}
++	if ((jt_read(jt.se, JT_GENI_TX_FIFO_STATUS) & 0x0fffffffu) ||
++	    (jt_read(jt.se, JT_GENI_RX_FIFO_STATUS) & 0x01ffffffu)) {
++		return EIO;
++	}
++
++	jt_write(jt.se, JT_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	jt_write(jt.se, JT_GENI_TX_WM, 1u);
++	jt_write(jt.se, JT_GENI_RX_WM, 1u);
++	jt_write(jt.se, JT_SPI_TX_LEN, len);
++	jt_write(jt.se, JT_SPI_RX_LEN, len);
++	jt_write(jt.se, JT_GENI_M_CMD, (3u << 27));
++
++	unsigned sent = 0, received = 0;
++	for (unsigned us = 0; us < 20000u; ++us) {
++		uint32_t irq = jt_read(jt.se, JT_GENI_M_IRQ_STATUS);
++		if (irq & JT_M_ERRORS) {
++			jt_write(jt.se, JT_GENI_M_IRQ_CLEAR, irq);
++			jt_abort();
++			return EIO;
++		}
++		if (irq & (JT_M_RX_FIFO_WM | JT_M_RX_FIFO_LAST)) {
++			uint32_t fifo = jt_read(jt.se, JT_GENI_RX_FIFO_STATUS);
++			unsigned words = fifo & 0x01ffffffu;
++			unsigned bytes = words * 4u;
++			if (fifo & (1u << 31)) {
++				unsigned last = (fifo >> 28) & 7u;
++				if (last && last < 4u) {
++					if (!words) {
++						jt_abort();
++						return EIO;
++					}
++					bytes -= 4u - last;
++				}
++			}
++			unsigned remaining = len - received;
++			if (bytes > remaining) {
++				bytes = remaining;
++			}
++			unsigned copied = 0;
++			while (copied < bytes) {
++				uint32_t word = jt_read(jt.se, JT_GENI_RX_FIFO);
++				unsigned n = bytes - copied;
++				if (n > 4u) {
++					n = 4u;
++				}
++				for (unsigned b = 0; b < n; ++b) {
++					rxbuf[received + copied + b] = (uint8_t)(word >> (8u * b));
++				}
++				copied += n;
++			}
++			received += bytes;
++		}
++		if ((irq & JT_M_TX_FIFO_WM) && sent < len) {
++			unsigned queued = jt_read(jt.se, JT_GENI_TX_FIFO_STATUS) & 0x0fffffffu;
++			if (queued > jt.tx_depth) {
++				jt_abort();
++				return EIO;
++			}
++			unsigned slots = jt.tx_depth - queued;
++			for (unsigned w = 0; w < slots && sent < len; ++w) {
++				uint32_t word = 0;
++				for (unsigned b = 0; b < 4u && sent < len; ++b) {
++					word |= (uint32_t)txbuf[sent++] << (8u * b);
++				}
++				jt_write(jt.se, JT_GENI_TX_FIFO, word);
++			}
++			if (sent == len) {
++				jt_write(jt.se, JT_GENI_TX_WM, 0u);
++			}
++		}
++		if (irq & JT_M_CMD_DONE) {
++			jt_write(jt.se, JT_GENI_M_IRQ_CLEAR, irq);
++			if (sent == len && received == len) {
++				return 0;
++			}
++			jt_abort();
++			return EIO;
++		}
++		jt_write(jt.se, JT_GENI_M_IRQ_CLEAR,
++		    irq & (JT_M_RX_FIFO_WM | JT_M_RX_FIFO_LAST | JT_M_TX_FIFO_WM));
++		delay(1);
++	}
++	jt_abort();
++	return ETIMEDOUT;
++}
++
++static uint16_t
++jt_crc16(const uint8_t *data, unsigned len)
++{
++	uint16_t crc = 0xffffu;
++	for (unsigned i = 0; i < len; ++i) {
++		crc ^= data[i];
++		for (unsigned bit = 0; bit < 8; ++bit) {
++			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0x8408u) :
++			    (uint16_t)(crc >> 1);
++		}
++	}
++	return crc;
++}
++
++static int
++jt_read_frame(uint8_t *data)
++{
++	uint8_t tx[JT_SPI_MAX] = {0}, rx[JT_SPI_MAX] = {0};
++	tx[0] = 0x01u;
++	tx[1] = 0xa0u;
++	tx[2] = 0u;
++	tx[3] = JT_REPORT_DATA;
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		int error = jt_transfer(tx, rx, sizeof(tx));
++		if (error) {
++			if (error == ETIMEDOUT || jt.dead) {
++				return error;
++			}
++			continue;
++		}
++		if (rx[3] & 0xa0u) {
++			continue;
++		}
++		uint8_t *payload = rx + JT_SPI_HEADER;
++		uint16_t expected = (uint16_t)payload[JT_REPORT_DATA] |
++		    ((uint16_t)payload[JT_REPORT_DATA + 1u] << 8);
++		if (jt_crc16(payload, JT_REPORT_DATA) != expected) {
++			continue;
++		}
++		memcpy(data, payload, JT_REPORT_DATA);
++		return 0;
++	}
++	return EIO;
++}
++
++static void
++jt_report(uint32_t mask, const int *x, const int *y)
++{
++	for (unsigned id = 0; id < JT_MAX_CONTACTS; ++id) {
++		uint32_t bit = 1u << id;
++		if (mask & bit) {
++			if (!(jt.active & bit) || x[id] != jt.x[id] || y[id] != jt.y[id]) {
++				sweet_hid_touch((int)id, 1, x[id], y[id]);
++			}
++			jt.x[id] = x[id];
++			jt.y[id] = y[id];
++		} else if (jt.active & bit) {
++			sweet_hid_touch((int)id, 0, jt.x[id], jt.y[id]);
++		}
++	}
++	jt.active = mask;
++}
++
++static int
++jt_parse_report(const uint8_t *data, uint32_t *mask, int *x, int *y)
++{
++	unsigned count = data[1] & 0x0fu;
++	unsigned active = 0;
++	uint32_t seen = 0, current = 0;
++	memset(x, 0, sizeof(jt.x));
++	memset(y, 0, sizeof(jt.y));
++	if ((data[0] & 0xf0u) != 0x90u || count > JT_MAX_CONTACTS) {
++		return EIO;
++	}
++	for (unsigned slot = 0; slot < JT_MAX_CONTACTS; ++slot) {
++		const uint8_t *point = data + 2u + slot * 6u;
++		unsigned id = point[2] >> 4;
++		if (id >= JT_MAX_CONTACTS) {
++			break;
++		}
++		uint32_t bit = 1u << id;
++		if (seen & bit) {
++			return EIO;
++		}
++		seen |= bit;
++		unsigned event = point[0] >> 6;
++		if (event > 2u) {
++			return EIO;
++		}
++		if (event == 1u) {
++			continue;
++		}
++		int px = ((point[0] & 0x0fu) << 8) | point[1];
++		int py = ((point[2] & 0x0fu) << 8) | point[3];
++		if (px >= 1080 || py >= 2400) {
++			return EIO;
++		}
++		x[id] = px;
++		y[id] = py;
++		current |= bit;
++		++active;
++	}
++	if (active > count) {
++		return EIO;
++	}
++	*mask = current;
++	return 0;
++}
++
++static void
++joyeuse_touch_thread(void *arg, wait_result_t result)
++{
++	unsigned startup = 45;
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("joyeusetouchdelay", &startup, sizeof(startup));
++	if (startup > 180u) {
++		startup = 45u;
++	}
++	printf("JOYEUSE TOUCH: starting in %u s (FTS SPI, 1080x2400)\n", startup);
++	jt_delay(startup * 1000u);
++	jt.gcc = ml_io_map(JT_GCC_PA, 0x60000u);
++	jt.tlmm = ml_io_map(JT_TLMM_PA, 0x450000u);
++	jt.se = ml_io_map(JT_SE_PA, 0x4000u);
++	if (!jt.gcc || !jt.tlmm || !jt.se) {
++		printf("JOYEUSE TOUCH: MMIO mapping failed\n");
++		goto out;
++	}
++	if (!jt_clocks_init() || !jt_se_init()) {
++		goto out;
++	}
++
++	/* Atoll SE11 SPI uses GPIO53-56, TLMM function qup15 (mux 2). */
++	jt_gpio(53, 2, 0, 6, false, false);
++	jt_gpio(54, 2, 0, 6, false, false);
++	jt_gpio(55, 2, 0, 6, false, false);
++	jt_gpio(56, 2, 0, 6, false, false);
++	printf("JOYEUSE TOUCH: GPIO8 reset=%#x GPIO9 irq=%#x; enabling L18A at 1.7 V\n",
++	    jt_read(jt.tlmm, JT_GPIO_IO(8)), jt_read(jt.tlmm, JT_GPIO_IO(9)));
++	jt_gpio(9, 0, 3, 3, false, false);
++	jt_gpio(8, 0, 3, 3, true, false);
++	int power_error = sweet_rpmh_vreg_enable("ldoa18", 1700u);
++	if (power_error) {
++		printf("JOYEUSE TOUCH: L18A RPMh enable failed %d; panel reset skipped\n",
++		    power_error);
++		goto out;
++	}
++	jt_delay(10u * 1000u);
++	jt_gpio(8, 0, 3, 3, true, false);
++	jt_delay(2u * 1000u);
++	jt_gpio(8, 0, 3, 3, true, true);
++	jt_delay(300u * 1000u);
++	printf("JOYEUSE TOUCH: FocalTech SPI report polling active at 10 ms\n");
++
++	unsigned errors = 0;
++	while (!jt.dead) {
++		uint8_t report[JT_REPORT_DATA] = {0};
++		uint32_t mask = 0;
++		int x[JT_MAX_CONTACTS] = {0}, y[JT_MAX_CONTACTS] = {0};
++		int error = jt_read_frame(report);
++		if (!error) {
++			error = jt_parse_report(report, &mask, x, y);
++		}
++		if (!error) {
++			jt_report(mask, x, y);
++		} else if ((errors++ % 100u) == 0) {
++			printf("JOYEUSE TOUCH: frame error=%d (count=%u status=%#x)\n",
++			    error, report[1] & 0x0fu, report[0]);
++		}
++		jt_delay(10000u);
++	}
++	jt_report(0, jt.x, jt.y);
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++joyeuse_touch_init(void)
++{
++	thread_t thread;
++	if (jt.started) {
++		return;
++	}
++	jt.started = 1;
++	kern_return_t error = kernel_thread_start(joyeuse_touch_thread, NULL, &thread);
++	if (error == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("JOYEUSE TOUCH: kernel_thread_start failed %d\n", error);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

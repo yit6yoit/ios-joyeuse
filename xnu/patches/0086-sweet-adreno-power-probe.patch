@@ -1,0 +1,82 @@
+diff --git a/iokit/Kernel/arm/SweetAdrenoProbe.cpp b/iokit/Kernel/arm/SweetAdrenoProbe.cpp
+--- a/iokit/Kernel/arm/SweetAdrenoProbe.cpp
++++ b/iokit/Kernel/arm/SweetAdrenoProbe.cpp
+@@ -4,6 +4,67 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSData.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++/*
++ * Read-only power-state probe (boot-arg sweetadreno=1, default off).
++ * Offsets: GCC_GPU_CFG_AHB_CLK from the atoll gcc driver (MiCode
++ * Xiaomi_Kernel_OpenSource, curtana-q-oss, gcc-atoll.c: halt/enable 0x71004);
++ * GPUCC base and the GX/CX GDSCR addresses (0x0509100c, 0x0509106c) from this
++ * phone's own device tree (joyeuse_info.txt: qcom,gpucc@5090000, qcom,gdsc@
++ * 509100c "gpu_gx_gdsc", qcom,gdsc@509106c "gpu_cx_gdsc"); GPUCC AHB clock
++ * 0x1078 as in the downstream gpucc-sdmmagpie.c that matches qcom,atoll-gpucc.
++ * Only loads. GPUCC is read only when the GCC AHB clock is on, because an
++ * access to an ungated-off block can hang the bus. The GPU core registers
++ * (0x05000000) are NOT touched.
++ */
++#define SWEET_GCC_PA            0x00100000ull
++#define SWEET_GCC_SIZE          0x00090000ull
++#define SWEET_GCC_GPU_CFG_AHB   0x71004u
++#define SWEET_GPUCC_PA          0x05090000ull
++#define SWEET_GPUCC_MAP         0x00004000ull
++#define SWEET_GPUCC_GX_GDSCR    0x100cu
++#define SWEET_GPUCC_CX_GDSCR    0x106cu
++#define SWEET_GPUCC_AHB_CLK     0x1078u
++#define SWEET_CBCR_CLK_OFF      (1u << 31)
++
++static inline uint32_t
++sweet_adreno_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++sweet_adreno_power_probe(void)
++{
++	vm_offset_t gcc = ml_io_map((vm_offset_t)SWEET_GCC_PA, (vm_size_t)SWEET_GCC_SIZE);
++	if (gcc == 0) {
++		IOLog("SWEET ADRENO: power probe: GCC map failed\n");
++		return;
++	}
++	const uint32_t cfg = sweet_adreno_rd(gcc, SWEET_GCC_GPU_CFG_AHB);
++	const bool on = (cfg & 1u) != 0 && (cfg & SWEET_CBCR_CLK_OFF) == 0;
++	IOLog("SWEET ADRENO: GCC_GPU_CFG_AHB_CLK=%08x (%s)\n", cfg, on ? "on" : "off");
++	if (!on) {
++		IOLog("SWEET ADRENO: GPUCC not read (AHB clock off); GPU power state unknown\n");
++		return;
++	}
++	vm_offset_t cc = ml_io_map((vm_offset_t)SWEET_GPUCC_PA, (vm_size_t)SWEET_GPUCC_MAP);
++	if (cc == 0) {
++		IOLog("SWEET ADRENO: power probe: GPUCC map failed\n");
++		return;
++	}
++	const uint32_t gx = sweet_adreno_rd(cc, SWEET_GPUCC_GX_GDSCR);
++	const uint32_t cx = sweet_adreno_rd(cc, SWEET_GPUCC_CX_GDSCR);
++	const uint32_t ahb = sweet_adreno_rd(cc, SWEET_GPUCC_AHB_CLK);
++	IOLog("SWEET ADRENO: GPUCC gx_gdscr=%08x (%s) cx_gdscr=%08x (%s) cc_ahb_clk=%08x\n",
++	    gx, (gx >> 31) ? "power on" : "power off",
++	    cx, (cx >> 31) ? "power on" : "power off", ahb);
++}
+ 
+ class SweetAdrenoProbe : public IOService {
+ 	OSDeclareDefaultStructors(SweetAdrenoProbe);
+@@ -36,6 +97,10 @@
+ 	IOLog("SWEET ADRENO: DT probe chipid=%08x reg=%llx+%llx; "
+ 	    "diagnostic only, no MMIO, power, clocks, or firmware touched\n",
+ 	    id, (unsigned long long)range[0], (unsigned long long)range[1]);
++	uint32_t probe = 0;
++	if (PE_parse_boot_argn("sweetadreno", &probe, sizeof(probe)) && probe != 0) {
++		sweet_adreno_power_probe();
++	}
+ 	registerService();
+ 	return true;
+ }

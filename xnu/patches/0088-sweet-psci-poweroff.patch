@@ -1,0 +1,111 @@
+diff --git a/iokit/Kernel/arm/SweetPower.cpp b/iokit/Kernel/arm/SweetPower.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetPower.cpp
+@@ -0,0 +1,95 @@
++/*
++ * SweetPower: platform power-off / restart for the Snapdragon 720G port.
++ *
++ * Why this exists. IOPlatformExpert::haltRestart() (and IODTPlatformExpert's)
++ * ends by calling the function pointer PE_halt_restart, and returns -1 when it
++ * is NULL. Nothing in this kernel ever set it (every load of that pointer is in
++ * those two functions), so after iOS finished its shutdown work nothing powered
++ * the phone off and the 30 s halt/restart watchdog (IOShutdownNotificationsTimedOut,
++ * property /defaults halt-restart-timeout or boot-arg halt_restart_timeout)
++ * panicked: "Halt/Restart Timed Out @IOPlatformExpert.cpp:884".
++ *
++ * What it does. It installs a handler that asks the PSCI firmware (SMC
++ * conduit, same as SweetCPU's CPU_ON and the shim's SYSTEM_RESET) to
++ *   type 0 (kPEHaltCPU)    -> SYSTEM_OFF   (0x84000008)
++ *   type 1 (kPERestartCPU) -> SYSTEM_RESET (0x84000009)
++ * Every other type is left alone: the notification types (paging off, panic
++ * begin/end, ...) return 0, and kPEPanicRestartCPU (4) returns -1 exactly as
++ * before, so a panic still stops on screen instead of rebooting.
++ *
++ * Before SYSTEM_OFF it asks PSCI_FEATURES whether SYSTEM_OFF is implemented
++ * and logs the answer (that call has no side effects). If SYSTEM_OFF returns,
++ * it logs the error and returns -1: the behaviour is then the same as before
++ * this file existed (watchdog panic).
++ *
++ * A restart resets into whatever the bootloader boots next (on this phone ABL
++ * boots the installed Android, see the shim notes), not back into iOS.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int (*PE_halt_restart)(unsigned int type);
++
++#define SWEET_PSCI_SYSTEM_OFF   0x84000008ull
++#define SWEET_PSCI_SYSTEM_RESET 0x84000009ull
++#define SWEET_PSCI_FEATURES     0x8400000aull
++
++#define SWEET_HALT_CPU          0u      /* kPEHaltCPU */
++#define SWEET_RESTART_CPU       1u      /* kPERestartCPU */
++#define SWEET_PANIC_RESTART_CPU 4u      /* kPEPanicRestartCPU: keep hanging so the panic stays visible */
++
++static inline uint64_t
++sweet_smc(uint64_t fn, uint64_t a1)
++{
++	register uint64_t x0 __asm__ ("x0") = fn;
++	register uint64_t x1 __asm__ ("x1") = a1;
++	register uint64_t x2 __asm__ ("x2") = 0;
++	register uint64_t x3 __asm__ ("x3") = 0;
++
++	__asm__ volatile ("smc #0"
++                          : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++                          :
++                          : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++                            "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++static int
++sweet_halt_restart(unsigned int type)
++{
++	if (type == SWEET_HALT_CPU) {
++		const int64_t feat = (int64_t)sweet_smc(SWEET_PSCI_FEATURES, SWEET_PSCI_SYSTEM_OFF);
++
++		IOLog("SWEET PM: halt: PSCI_FEATURES(SYSTEM_OFF)=%lld (0 = implemented), calling SYSTEM_OFF\n",
++		    (long long)feat);
++		const int64_t rc = (int64_t)sweet_smc(SWEET_PSCI_SYSTEM_OFF, 0);
++
++		IOLog("SWEET PM: SYSTEM_OFF returned %lld, system is still running\n", (long long)rc);
++		return -1;
++	}
++	if (type == SWEET_RESTART_CPU) {
++		IOLog("SWEET PM: restart: calling PSCI SYSTEM_RESET\n");
++		const int64_t rc = (int64_t)sweet_smc(SWEET_PSCI_SYSTEM_RESET, 0);
++
++		IOLog("SWEET PM: SYSTEM_RESET returned %lld, system is still running\n", (long long)rc);
++		return -1;
++	}
++	if (type == SWEET_PANIC_RESTART_CPU) {
++		return -1;      /* unchanged: do not reboot after a panic */
++	}
++	return 0;               /* notification-only types */
++}
++
++/* Runs as a C++ static initialiser, before IOKit starts the platform expert. */
++static struct SweetPowerInstall {
++	SweetPowerInstall()
++	{
++		PE_halt_restart = sweet_halt_restart;
++	}
++} sweet_power_install;
++
++#endif /* SWEET */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,7 @@
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetAdrenoProbe.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetTSENS.cpp                                  optional iokitcpp
++iokit/Kernel/arm/SweetPower.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

@@ -1,0 +1,172 @@
+diff --git a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
+index e1d6f05..2cdd1a4 100644
+--- a/phone/wifi/pdmapper.c
++++ b/phone/wifi/pdmapper.c
+@@ -15,6 +15,8 @@
+ 
+ static const struct { const char *service, *domain; uint32_t instance; } db[] = {
+ 	{ "tms/servreg", "msm/modem/root_pd", 180 },
++	/* joyeuse's modemr.jsn has it: without it the modem takes PD restart for disabled and never starts wlan_pd */
++	{ "tms/pdr_enabled", "msm/modem/root_pd", 180 },
+ 	{ "gps/gps_service", "msm/modem/root_pd", 180 },
+ 	{ "kernel/elf_loader", "msm/modem/wlan_pd", 180 },
+ 	{ "tms/servreg", "msm/modem/wlan_pd", 180 },
+diff --git a/phone/wifi/rmtfs.c b/phone/wifi/rmtfs.c
+index c976743..8ea1fab 100644
+--- a/phone/wifi/rmtfs.c
++++ b/phone/wifi/rmtfs.c
+@@ -50,18 +50,26 @@ int rmtfs_init(void)
+ 	 * One buffer per phone boot, kept across modem restarts: a fresh 2 MB hyp_assign after
+ 	 * every restart (the old ones never handed back) ends with an SMC that never returns.
+ 	 */
+-	struct timeval bt;
+-	size_t btl = sizeof(bt);
+-	sysctlbyname("kern.boottime", &bt, &btl, NULL, 0);
++	/*
++	 * joyeuse: the clock starts at the same fake time every boot, so boottime repeats. A buffer taken for "this
++	 * boot's" was never assigned to the modem, which died (ERR-FATAL) on its first file system read.
++	 */
++	char now[64] = "", fb[64] = "";
++	size_t nl = sizeof(now) - 1;
++	if (sysctlbyname("kern.bootsessionuuid", now, &nl, NULL, 0) || !now[0]) {
++		struct timeval bt = { 0 };
++		nl = sizeof(bt);
++		sysctlbyname("kern.boottime", &bt, &nl, NULL, 0);
++		snprintf(now, sizeof(now), "t%ld.%06d", (long)bt.tv_sec, (int)bt.tv_usec);
++	}
+ 	FILE *f = fopen(RMTFS_DIR "/.buffer", "r");
+-	long long fb = 0;
+ 	unsigned long long fpa = 0;
+ 	if (f) {
+-		if (fscanf(f, "%lld %llx", &fb, &fpa) != 2)
++		if (fscanf(f, "%63s %llx", fb, &fpa) != 2)
+ 			fpa = 0;
+ 		fclose(f);
+ 	}
+-	if (fpa && fb == (long long)bt.tv_sec) {
++	if (fpa && !strcmp(fb, now)) {
+ 		buf_pa = fpa;
+ 		printf("rmtfs: buffer %llx from this boot's first run\n", (unsigned long long)buf_pa);
+ 	} else {
+@@ -77,7 +85,7 @@ int rmtfs_init(void)
+ 		if (hyp_assign(buf_pa, BUF_SIZE, src, 1, dst, 2))
+ 			return -1;
+ 		if ((f = fopen(RMTFS_DIR "/.buffer", "w"))) {
+-			fprintf(f, "%lld %llx\n", (long long)bt.tv_sec, (unsigned long long)buf_pa);
++			fprintf(f, "%s %llx\n", now, (unsigned long long)buf_pa);
+ 			fclose(f);
+ 		}
+ 	}
+diff --git a/phone/wifi/smem.h b/phone/wifi/smem.h
+index e711f43..1288516 100644
+--- a/phone/wifi/smem.h
++++ b/phone/wifi/smem.h
+@@ -3,7 +3,7 @@
+ #define SMEM_H
+ #include <stdint.h>
+ 
+-#define SMEM_BASE	0x86000000ull	/* smem_mem, sm8150 */
++#define SMEM_BASE	0x80900000ull	/* joyeuse DT smem@80900000 (0x86000000 is the modem image here) */
+ #define SMEM_SIZE	0x200000ull
+ #define SMEM_HOST_APPS	0
+ #define SMEM_HOST_MODEM	1
+diff --git a/phone/wifi/tftp.c b/phone/wifi/tftp.c
+index 16ef3e9..bafd337 100644
+--- a/phone/wifi/tftp.c
++++ b/phone/wifi/tftp.c
+@@ -15,7 +15,6 @@
+ #include "link.h"
+ #include "tftp.h"
+ 
+-#define RO_PREFIX	"/readonly/firmware/image/"
+ #define RW_PREFIX	"/readwrite/"
+ #define FW_DIR		"/var/local/fw/modem"
+ #define RW_DIR		"/var/local/fw/rw"
+@@ -98,8 +97,8 @@ static void send_window(int i, uint32_t acked)
+ static int open_path(const char *path, int write)
+ {
+ 	char p[256];
+-	if (!strncmp(path, RO_PREFIX, strlen(RO_PREFIX))) {
+-		const char *rest = path + strlen(RO_PREFIX);
++	if (!strncmp(path, "/readonly/", 10)) {		/* firmware/image/, vendor/firmware/, vendor/firmware_mnt/image/ */
++		const char *rest = path + 10;
+ 		const char *base = strrchr(rest, '/');
+ 		snprintf(p, sizeof(p), FW_DIR "/%s", base ? base + 1 : rest);
+ 		for (char *c = p + strlen(FW_DIR) + 1; *c; c++)
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index 686f245..952f855 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -136,12 +136,13 @@ static int wlan_power(void)
+ 	/*
+ 	 * Sweet (Redmi Note 10 Pro) live FDT icnss@18800000: vdd-cx-mx L9A (cx-mx-config 640 mV),
+ 	 * vdd-1.8-xo L1C, vdd-1.3-rfa L2C, vdd-3.3-ch0 L10C (3.2-3.312 V). There is no ch1 rail;
+-	 * L11C is the touchscreen supply here and must not be revoted.
++	 * L11C is the touchscreen supply there.
++	 * joyeuse (Redmi Note 9 Pro): the same, and vdd-3.3-ch1 is L11C (icnss is its only user).
+ 	 */
+ 	static struct { char res[16]; uint32_t mv; } ldo[8] = {
+-		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3312 },
++		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3312 }, { "ldoc11", 3312 },
+ 	};
+-	unsigned nldo = 4;
++	unsigned nldo = 5;
+ 	FILE *rf = fopen("/var/local/wlan-rails.conf", "r");
+ 	if (rf) {
+ 		char res[16];
+@@ -427,8 +428,8 @@ static int qmp_send(const char *msg)
+ /* ---- modem boot: TrustZone PAS (Linux qcom_q6v5_pas + qcom_mdt_loader) ---- */
+ 
+ #define PAS_MODEM	4
+-#define MPSS_PA		0x8b000000ull	/* sweet modem_region@8b000000 (sunfish same base) */
+-#define MPSS_SIZE	0x08400000ull	/* sweet live FDT: 138412032 bytes (sunfish 0x09800000) */
++#define MPSS_PA		0x86000000ull	/* joyeuse modem_region@86000000 (sweet: 0x8b000000) */
++#define MPSS_SIZE	0x08400000ull	/* joyeuse live FDT, as sweet */
+ #define FW_DIR		"/var/local/fw/modem"
+ #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
+ 
+@@ -466,7 +467,7 @@ struct phdr { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+  * the region base plus their offset from the lowest one.
+  */
+ #define PAS_IPA		15
+-#define IPA_FW_PA	0x97f00000ull
++#define IPA_FW_PA	0x93b00000ull	/* joyeuse ipa_fw_region */
+ #define IPA_FW_SIZE	0x00010000ull
+ #define IPA_FW_DIR	"/var/local/fw/ipa"
+ 
+diff --git a/phone/wifi/wlfw.c b/phone/wifi/wlfw.c
+index a220f85..5456633 100644
+--- a/phone/wifi/wlfw.c
++++ b/phone/wifi/wlfw.c
+@@ -31,8 +31,8 @@
+ #define FW_INIT_DONE_IND 0x38
+ 
+ #define CLIENT_ID	0x4b4e454c	/* ath10k's */
+-#define MSA_PA		0x97d00000ull	/* sweet wlan_msa_region@97d00000 (1.5 MB carve-out) */
+-#define MSA_SIZE	0x100000u	/* sweet icnss qcom,wlan-msa-memory: 1 MB */
++#define MSA_PA		0x93900000ull	/* joyeuse wlan_fw_region@93900000 (icnss qcom,wlan-msa-fixed-region) */
++#define MSA_SIZE	0x200000u	/* all of it: 2 MB */
+ /* Sweet ships bdwlan.<board id> (cnss naming): .bXX below 0xff, .XXX above. */
+ #define BDF_DIR		"/var/local/fw/modem/"
+ 
+@@ -313,12 +313,19 @@ int wlfw_start(void)
+ 			link_poll(1);
+ 		/* which request shape this firmware takes is not known yet: try them in turn */
+ 		static char bdf_path[96];
+-		if (wlfw.board_id < 0xff)
++		/*
++		 * joyeuse: an unprogrammed board id (0xff) means the stock cnss-daemon picks by ro.boot.hwversion; this
++		 * phone's file is installed under these names (chip 0x4320: the UMC foundry's variant).
++		 */
++		if (wlfw.board_id == 0xff)
++			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan-joyeuse%s.bin", wlfw.chip_id == 0x4320 ? "-umc" : "");
++		else if (wlfw.board_id < 0xff)
+ 			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan.b%02x", wlfw.board_id);
+ 		else
+ 			snprintf(bdf_path, sizeof(bdf_path), BDF_DIR "bdwlan.%03x", wlfw.board_id & 0xfff);
+ 		const struct { const char *path; int file_id, type; unsigned seg; } v[] = {
+ 			{ bdf_path, 0, -1, 6144 },
++			{ BDF_DIR "bdwlan.bin", 0, -1, 6144 },	/* no file for this board id */
+ 		};
+ 		int ok = 0;
+ 		for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]) && !ok; i++) {

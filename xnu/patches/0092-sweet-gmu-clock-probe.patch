@@ -1,0 +1,698 @@
+diff --git a/iokit/Kernel/arm/SweetGMUProbe.cpp b/iokit/Kernel/arm/SweetGMUProbe.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGMUProbe.cpp
+@@ -0,0 +1,175 @@
++/*
++ * SweetGMUProbe: Adreno 618 GMU clock-tree bring-up probe (stage 2/3 of the
++ * plan in NOTES.md). Matches the same /arm-io kgsl-3d0 node as SweetGPUPower
++ * and SweetAdrenoProbe, in its own match category.
++ *
++ * Boot-arg sweetgmu=1 enables it. Default (absent or 0): dormant, nothing is
++ * mapped or written. It refuses to run if sweetgpu or sweetadreno is also set,
++ * because those probes drive overlapping clocks and power domains.
++ *
++ * The sequence itself lives in SweetGMUSeq.h (hardware independent, tested
++ * against a register model on the host). This file only provides the XNU glue:
++ * MMIO mapping with ml_io_map, barriers, delays and logging.
++ *
++ * It does not load firmware, release the GMU from reset, write any GMU
++ * register, configure PDC/RSC, HFI or SMMU, or touch the GX domain or any
++ * GPU-core register. Everything it changes is reverted at the end.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <pexpert/pexpert.h>
++#include <stdarg.h>
++
++#include "SweetGMUSeq.h"
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define SWGMU_PAGE  0x00004000ull   /* arm64 page */
++
++struct swgmu_maps {
++	vm_offset_t base[3];
++};
++
++static uint32_t
++swgmu_hw_rd(void *ctx, int blk, uint32_t off)
++{
++	const swgmu_maps *m = (const swgmu_maps *)ctx;
++	uint32_t v = *(volatile uint32_t *)(m->base[blk] + off);
++
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++swgmu_hw_wr(void *ctx, int blk, uint32_t off, uint32_t val)
++{
++	const swgmu_maps *m = (const swgmu_maps *)ctx;
++
++	*(volatile uint32_t *)(m->base[blk] + off) = val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++swgmu_hw_udelay(void *ctx __unused, unsigned us)
++{
++	IODelay(us);
++}
++
++/* Log what is about to be written, then wait so the live and persistent logs are flushed. */
++static void
++swgmu_hw_note(void *ctx __unused, const char *what)
++{
++	IOLog("SWEET GMU: %s\n", what);
++	IOSleep(1200);
++}
++
++static void
++swgmu_hw_log(void *ctx __unused, const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++class SweetGMUProbe : public IOService
++{
++	OSDeclareDefaultStructors(SweetGMUProbe);
++
++	IOWorkLoop *fWorkLoop;
++	IOTimerEventSource *fTimer;
++
++	static vm_offset_t mapWin(uint64_t pa, uint64_t size);
++	void run(void);
++	static void fired(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGMUProbe, IOService);
++
++vm_offset_t
++SweetGMUProbe::mapWin(uint64_t pa, uint64_t size)
++{
++	uint64_t base = pa & ~(SWGMU_PAGE - 1);
++	uint64_t off = pa - base;
++	uint64_t len = (off + size + SWGMU_PAGE - 1) & ~(SWGMU_PAGE - 1);
++	vm_offset_t va = ml_io_map((vm_offset_t)base, (vm_size_t)len);
++
++	return va ? va + (vm_offset_t)off : 0;
++}
++
++bool
++SweetGMUProbe::start(IOService *provider)
++{
++	uint32_t on = 0;
++	uint32_t other = 0;
++
++	if (!PE_parse_boot_argn("sweetgmu", &on, sizeof(on)) || on == 0) {
++		return false;   /* dormant */
++	}
++	if ((PE_parse_boot_argn("sweetgpu", &other, sizeof(other)) && other != 0) ||
++	    (PE_parse_boot_argn("sweetadreno", &other, sizeof(other)) && other != 0)) {
++		IOLog("SWEET GMU: sweetgpu/sweetadreno is also set; refusing to run (overlapping clocks/domains)\n");
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fWorkLoop = IOWorkLoop::workLoop();
++	fTimer = fWorkLoop ? IOTimerEventSource::timerEventSource(this, &SweetGMUProbe::fired) : NULL;
++	if (fTimer == NULL || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		IOLog("SWEET GMU: no timer\n");
++		return false;
++	}
++	IOLog("SWEET GMU: clock/snapshot probe armed (reversible, GMU stays in reset), runs in 8 s\n");
++	fTimer->setTimeoutMS(8000);
++	registerService();
++	return true;
++}
++
++void
++SweetGMUProbe::run(void)
++{
++	swgmu_maps maps;
++	swgmu_hw hw;
++	swgmu_result res;
++
++	maps.base[SWGMU_BLK_GCC] = mapWin(SWGMU_GCC_PA, SWGMU_GCC_SIZE);
++	maps.base[SWGMU_BLK_CC] = mapWin(SWGMU_CC_PA, SWGMU_CC_SIZE);
++	maps.base[SWGMU_BLK_GMU] = mapWin(SWGMU_GMU_WIN_PA, SWGMU_GMU_SIZE);
++	if (!maps.base[SWGMU_BLK_GCC] || !maps.base[SWGMU_BLK_CC] || !maps.base[SWGMU_BLK_GMU]) {
++		IOLog("SWEET GMU: map failed (gcc=%d cc=%d gmu=%d), nothing touched\n",
++		    maps.base[SWGMU_BLK_GCC] != 0, maps.base[SWGMU_BLK_CC] != 0, maps.base[SWGMU_BLK_GMU] != 0);
++		return;
++	}
++
++	hw.ctx = &maps;
++	hw.rd = swgmu_hw_rd;
++	hw.wr = swgmu_hw_wr;
++	hw.udelay = swgmu_hw_udelay;
++	hw.note = swgmu_hw_note;
++	hw.log = swgmu_hw_log;
++	swgmu_run(&hw, &res);
++
++	IOLog("SWEET GMU: result pre=%d cx=%d vote=%d rcg200=%d clocks=%d snapshot=%d gmu_in_reset=%d revert_ok=%d violation=%d aborted=%d\n",
++	    res.preconditionsOk, res.cxOn, res.gpllVoteSet, res.rcgConfigured, res.allClocksRunning,
++	    res.snapshotTaken, res.gmuInReset, res.revertOk, res.violation, res.aborted);
++	IOLog("SWEET GMU: this is a clock/register-read test only; no GMU boot, no GPU access, no rendering\n");
++}
++
++void
++SweetGMUProbe::fired(OSObject *owner, IOTimerEventSource *sender __unused)
++{
++	((SweetGMUProbe *)owner)->run();
++}
++
++#endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetGMUSeq.h b/iokit/Kernel/arm/SweetGMUSeq.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGMUSeq.h
+@@ -0,0 +1,486 @@
++/*
++ * SweetGMUSeq.h: hardware-independent sequencing of the Adreno 618 GMU
++ * "stage 2/3" bring-up probe (clock tree + read-only register snapshot).
++ *
++ * This header has NO kernel dependencies. It is included by
++ * SweetGMUProbe.cpp (XNU) after the IOKit headers, and by the host model test
++ * tools/test-gmu-seq.cpp after <cstdint>/<cstdio>/<cstdarg>. All hardware
++ * access goes through struct swgmu_hw, so the whole sequence, including every
++ * failure and revert path, can be exercised against a register model.
++ *
++ * What it does (mirrors downstream KGSL gmu_start()/gmu_enable_clks(),
++ * AOSP-joyeuse/kernel_xiaomi_sm6250 commit bd0c53c5a3e98cd3d405b7675b86ac4319ee3c2f):
++ *   1 read baseline, 2 read-only preconditions, 3 CX GDSC on,
++ *   4 vote GCC GPLL0 div branch, 5 GMU RCG -> 200 MHz (GPLL0_OUT_MAIN_DIV /1.5),
++ *   6 CX GMU (+wake/sleep fields), CXO, DDRSS GPU AXI, GPU MEMNOC clocks,
++ *   7 read-only GMU register snapshot, 8 revert everything in reverse order.
++ *
++ * What it deliberately does NOT do: it never writes the GMU register window,
++ * never releases CM3_SYSRESET, never loads firmware, never touches PDC/RSC,
++ * HFI, the GX domain, the GFX3D RCG/branch or any GPU-core register. The
++ * ROOT_OFF/CLK_OFF guards of SweetAdrenoProbe are therefore not needed here and
++ * are untouched; this sequence cannot reach a GPU-core register.
++ *
++ * Every register constant below was checked against the pinned downstream
++ * source (see xnu/GMU_PATCH_VALIDATION.md for the file/line table).
++ */
++#ifndef SWEET_GMU_SEQ_H
++#define SWEET_GMU_SEQ_H
++
++/* MMIO blocks (physical bases are owned by the caller) */
++#define SWGMU_BLK_GCC   0
++#define SWGMU_BLK_CC    1
++#define SWGMU_BLK_GMU   2   /* read-only window */
++
++/* Mapped sizes: every access is bounds-checked against these. */
++#define SWGMU_GCC_SIZE  0x00090000u
++#define SWGMU_CC_SIZE   0x00004000u
++#define SWGMU_GMU_SIZE  0x00004000u
++
++/* Physical addresses (DT: qcom,gpucc 0x5090000; GCC 0x100000; GMU regs 0x506a000) */
++#define SWGMU_GCC_PA        0x00100000ull
++#define SWGMU_CC_PA         0x05090000ull
++#define SWGMU_GMU_WIN_PA    0x0507c000ull   /* 16 KiB window, GMU regs 0x1F000..0x1FFFF */
++#define SWGMU_GPU_BASE_PA   0x05000000ull   /* downstream GMU register N is at base + N*4 */
++
++/* GCC (gcc-sdmmagpie.c) */
++#define SWGMU_GCC_GPLL0_MODE        0x00000u    /* gpll0 .offset = 0x0 */
++#define SWGMU_GCC_GPLL0_USER_CTL    0x0000cu    /* FABIA_USER_CTL_LO, log only */
++#define SWGMU_GCC_APCS_PLL_VOTE     0x52000u    /* gpll0 enable_reg, BIT(0) */
++#define SWGMU_GCC_APCS_BRANCH_VOTE  0x52004u    /* gcc_gpu_gpll0_div_clk_src, BIT(16) */
++#define SWGMU_GCC_GPU_CFG_AHB       0x71004u
++#define SWGMU_GCC_DDRSS_GPU_AXI     0x4452cu
++#define SWGMU_GCC_GPU_MEMNOC_GFX    0x7100cu
++#define SWGMU_GPLL0_VOTE_BIT        (1u << 0)
++#define SWGMU_GPLL0_DIV_VOTE_BIT    (1u << 16)
++#define SWGMU_PLL_LOCK_DET          (1u << 31)  /* clk-alpha-pll.c PLL_LOCK_DET */
++
++/* GPUCC (gpucc-sdmmagpie.c) */
++#define SWGMU_CC_GX_GDSCR       0x100cu
++#define SWGMU_CC_CX_GDSCR       0x106cu
++#define SWGMU_CC_AHB_CLK        0x1078u
++#define SWGMU_CC_CX_GMU_CLK     0x1098u
++#define SWGMU_CC_CXO_CLK        0x109cu
++#define SWGMU_CC_GMU_RCG_CMD    0x1120u     /* gpu_cc_gmu_clk_src .cmd_rcgr */
++#define SWGMU_CC_GMU_RCG_CFG    0x1124u     /* cmd_rcgr + CFG_REG(4) */
++
++/* GDSCR bits (gdsc-regulator.c) */
++#define SWGMU_PWR_ON            (1u << 31)
++#define SWGMU_HW_CONTROL        (1u << 1)
++#define SWGMU_SW_COLLAPSE       (1u << 0)
++#define SWGMU_CLK_DIS_WAIT      (0xfu << 12)
++#define SWGMU_CLK_DIS_WAIT_VAL  (8u << 12)  /* same value the proven SweetGPUPower used */
++
++/* CBCR bits */
++#define SWGMU_CLK_OFF           (1u << 31)
++#define SWGMU_CLK_EN            (1u << 0)
++/* gpucc probe: recommended CX GMU WAKEUP/SLEEP = 0xF each (shift 8 / 4) */
++#define SWGMU_CX_GMU_WAKE_SLEEP (0xfu << 8 | 0xfu << 4)
++
++/* RCG (clk-rcg2.c): CMD bit0 UPDATE, CFG src [10:8], hid_div [4:0] */
++#define SWGMU_RCG_UPDATE        (1u << 0)
++#define SWGMU_RCG_CFG_MASK      (0x1fu | (0x7u << 8) | (0x3u << 12) | (1u << 20))
++/* F(200000000, P_GPLL0_OUT_MAIN_DIV, 1.5): src map value 6, pre_div = 2*1.5-1 = 2 */
++#define SWGMU_RCG_CFG_200MHZ    ((2u << 0) | (6u << 8))
++
++/* GMU registers: downstream word number N lives at SWGMU_GPU_BASE_PA + N*4 */
++#define SWGMU_GMU_WORD_MIN      0x1f000u    /* window start (0x507c000) */
++#define SWGMU_GMU_WORD_MAX      0x1ffffu
++#define SWGMU_GMU_SYSRESET      0x1f800u
++
++struct swgmu_hw {
++	void *ctx;
++	uint32_t (*rd)(void *ctx, int blk, uint32_t off);
++	void (*wr)(void *ctx, int blk, uint32_t off, uint32_t val);
++	void (*udelay)(void *ctx, unsigned us);
++	/* Log what is about to be written, then give the logs time to flush. */
++	void (*note)(void *ctx, const char *what);
++	void (*log)(void *ctx, const char *fmt, ...);
++};
++
++struct swgmu_result {
++	bool preconditionsOk;
++	bool cxOn;
++	bool gpllVoteSet;       /* we set the div vote bit (it was clear) */
++	bool rcgConfigured;     /* 200 MHz configuration committed (UPDATE cleared) */
++	bool allClocksRunning;  /* every clock in the table reads EN=1, CLK_OFF=0 */
++	bool snapshotTaken;
++	bool gmuInReset;        /* CM3_SYSRESET bit0 == 1 in the snapshot */
++	bool revertOk;          /* every register we changed read back at its baseline */
++	bool violation;         /* an out-of-range or forbidden access was refused */
++	bool aborted;
++};
++
++/* Read-only snapshot: names and downstream word numbers (a6xx_reg.h, verified). */
++struct swgmu_gmu_reg {
++	const char *name;
++	uint32_t word;
++};
++
++static const struct swgmu_gmu_reg swgmu_gmu_regs[] = {
++	{ "CM3_SYSRESET", 0x1F800 },
++	{ "CM3_BOOT_CONFIG", 0x1F801 },
++	{ "CM3_FW_BUSY", 0x1F81A },
++	{ "CM3_FW_INIT_RESULT", 0x1F81C },
++	{ "CM3_CFG", 0x1F82D },
++	{ "ICACHE_CONFIG", 0x1F400 },
++	{ "RPMH_CTRL", 0x1F8E8 },
++	{ "RPMH_POWER_STATE", 0x1F8EC },
++	{ "HFI_CTRL_STATUS", 0x1F980 },
++	{ "GENERAL_0", 0x1F9C5 },
++	{ "GENERAL_7", 0x1F9CC },
++	{ "GMU2HOST_INTR_INFO", 0x1F992 },
++	{ "GMU2HOST_INTR_MASK", 0x1F993 },
++	{ "HOST2GMU_INTR_RAW_INFO", 0x1F996 },
++	{ "SPTPRAC_PWR_CLK_STATUS", 0x1F8D0 },
++	{ "POWER_COUNTER_ENABLE", 0x1F840 },
++};
++#define SWGMU_NGMU_REGS ((unsigned)(sizeof(swgmu_gmu_regs) / sizeof(swgmu_gmu_regs[0])))
++
++/* Clock table, downstream gmu_enable_clks() order (DT: gmu_clk, cxo, axi, memnoc). */
++struct swgmu_clk {
++	const char *name;
++	int blk;
++	uint32_t off;
++	uint32_t fields;    /* extra non-status bits written together with EN, 0 if none */
++};
++
++static const struct swgmu_clk swgmu_clks[] = {
++	{ "gpu_cc_cx_gmu_clk", SWGMU_BLK_CC, SWGMU_CC_CX_GMU_CLK, SWGMU_CX_GMU_WAKE_SLEEP },
++	{ "gpu_cc_cxo_clk", SWGMU_BLK_CC, SWGMU_CC_CXO_CLK, 0 },
++	{ "gcc_ddrss_gpu_axi_clk", SWGMU_BLK_GCC, SWGMU_GCC_DDRSS_GPU_AXI, 0 },
++	{ "gcc_gpu_memnoc_gfx_clk", SWGMU_BLK_GCC, SWGMU_GCC_GPU_MEMNOC_GFX, 0 },
++};
++#define SWGMU_NCLK ((unsigned)(sizeof(swgmu_clks) / sizeof(swgmu_clks[0])))
++
++/* ---- checked hardware access ------------------------------------------------ */
++
++static inline uint32_t
++swgmu_blk_size(int blk)
++{
++	return blk == SWGMU_BLK_GCC ? SWGMU_GCC_SIZE :
++	       blk == SWGMU_BLK_CC ? SWGMU_CC_SIZE :
++	       blk == SWGMU_BLK_GMU ? SWGMU_GMU_SIZE : 0u;
++}
++
++static inline uint32_t
++swgmu_rd(const struct swgmu_hw *hw, struct swgmu_result *res, int blk, uint32_t off)
++{
++	if ((off & 3u) != 0 || off > swgmu_blk_size(blk) - 4u) {
++		hw->log(hw->ctx, "SWEET GMU: refused read blk=%d off=%#x\n", blk, off);
++		res->violation = true;
++		return 0;
++	}
++	return hw->rd(hw->ctx, blk, off);
++}
++
++static inline void
++swgmu_wr(const struct swgmu_hw *hw, struct swgmu_result *res, int blk, uint32_t off, uint32_t val)
++{
++	/* The GMU window is read-only by construction. */
++	if (blk == SWGMU_BLK_GMU || (off & 3u) != 0 || off > swgmu_blk_size(blk) - 4u) {
++		hw->log(hw->ctx, "SWEET GMU: refused write blk=%d off=%#x\n", blk, off);
++		res->violation = true;
++		return;
++	}
++	hw->wr(hw->ctx, blk, off, val);
++}
++
++/* Poll register bits for up to usTimeout microseconds (1 us per iteration). */
++static inline bool
++swgmu_poll(const struct swgmu_hw *hw, struct swgmu_result *res, int blk, uint32_t off,
++    uint32_t mask, bool wantSet, unsigned usTimeout)
++{
++	for (unsigned i = 0; i < usTimeout; i++) {
++		const bool isSet = (swgmu_rd(hw, res, blk, off) & mask) != 0;
++
++		if (isSet == wantSet) {
++			return true;
++		}
++		hw->udelay(hw->ctx, 1);
++	}
++	return false;
++}
++
++static inline bool
++swgmu_clk_running(uint32_t v)
++{
++	return (v & SWGMU_CLK_EN) != 0 && (v & SWGMU_CLK_OFF) == 0;
++}
++
++/* GMU word number -> byte offset in the 16 KiB window, or 0xffffffff if outside it. */
++static inline uint32_t
++swgmu_gmu_off(uint32_t word)
++{
++	if (word < SWGMU_GMU_WORD_MIN || word > SWGMU_GMU_WORD_MAX) {
++		return 0xffffffffu;
++	}
++	return word * 4u - (uint32_t)(SWGMU_GMU_WIN_PA - SWGMU_GPU_BASE_PA);
++}
++
++/* ---- the sequence ------------------------------------------------------------ */
++
++static inline void
++swgmu_run(const struct swgmu_hw *hw, struct swgmu_result *res)
++{
++	uint32_t clkOrig[SWGMU_NCLK];
++	bool clkTouched[SWGMU_NCLK];
++	uint32_t v, cxOrig = 0, rcgCfgOrig = 0, voteOrig = 0;
++	bool cxRequested = false, rcgChanged = false, rcgFailed = false, clocksOk = true;
++	bool cxWasOn = false;
++	unsigned i;
++
++	res->preconditionsOk = res->cxOn = res->gpllVoteSet = res->rcgConfigured = false;
++	res->allClocksRunning = res->snapshotTaken = res->gmuInReset = false;
++	res->revertOk = res->violation = res->aborted = false;
++	for (i = 0; i < SWGMU_NCLK; i++) {
++		clkOrig[i] = 0;
++		clkTouched[i] = false;
++	}
++
++	/* 1 baseline: reads only */
++	hw->log(hw->ctx, "SWEET GMU: baseline gcc cfg_ahb=%08x gpll0 mode=%08x user=%08x pll_vote=%08x branch_vote=%08x\n",
++	    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_GPU_CFG_AHB),
++	    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_GPLL0_MODE),
++	    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_GPLL0_USER_CTL),
++	    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_PLL_VOTE),
++	    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE));
++	hw->log(hw->ctx, "SWEET GMU: baseline cc cx_gdscr=%08x gx_gdscr=%08x ahb=%08x gmu_rcg cmd=%08x cfg=%08x\n",
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GX_GDSCR),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_AHB_CLK),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG));
++	for (i = 0; i < SWGMU_NCLK; i++) {
++		clkOrig[i] = swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off);
++		hw->log(hw->ctx, "SWEET GMU: baseline %s=%08x\n", swgmu_clks[i].name, clkOrig[i]);
++	}
++
++	/* 2 preconditions: read-only, abort with nothing written */
++	cxOrig = swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR);
++	rcgCfgOrig = swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG);
++	voteOrig = swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE);
++	v = swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_GPU_CFG_AHB);
++	if (!swgmu_clk_running(v)) {
++		hw->log(hw->ctx, "SWEET GMU: GCC GPU_CFG_AHB not running (%08x), aborting, nothing written\n", v);
++		res->aborted = true;
++		return;
++	}
++	if (cxOrig & SWGMU_HW_CONTROL) {
++		hw->log(hw->ctx, "SWEET GMU: CX GDSC is under HW control (%08x), aborting, nothing written\n", cxOrig);
++		res->aborted = true;
++		return;
++	}
++	if (swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GX_GDSCR) & SWGMU_PWR_ON) {
++		hw->log(hw->ctx, "SWEET GMU: GX domain is already on, aborting, nothing written\n");
++		res->aborted = true;
++		return;
++	}
++	if ((swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_PLL_VOTE) & SWGMU_GPLL0_VOTE_BIT) == 0 ||
++	    (swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_GPLL0_MODE) & SWGMU_PLL_LOCK_DET) == 0) {
++		hw->log(hw->ctx, "SWEET GMU: GPLL0 is not voted on and locked, aborting (GPLL0 is never touched), nothing written\n");
++		res->aborted = true;
++		return;
++	}
++	if (swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD) & SWGMU_RCG_UPDATE) {
++		hw->log(hw->ctx, "SWEET GMU: GMU RCG has an update pending, aborting, nothing written\n");
++		res->aborted = true;
++		return;
++	}
++	if (swgmu_clk_running(clkOrig[0])) {
++		hw->log(hw->ctx, "SWEET GMU: CX GMU clock already running (%08x), someone else owns it, aborting, nothing written\n", clkOrig[0]);
++		res->aborted = true;
++		return;
++	}
++	if (res->violation) {
++		res->aborted = true;
++		return;
++	}
++	res->preconditionsOk = true;
++	cxWasOn = (cxOrig & SWGMU_PWR_ON) != 0;
++
++	/* 3 CX GDSC (same procedure the device already ran successfully in SweetGPUPower) */
++	if (cxWasOn) {
++		hw->log(hw->ctx, "SWEET GMU: CX GDSC already on (%08x), will not be switched off\n", cxOrig);
++		res->cxOn = true;
++	} else {
++		hw->note(hw->ctx, "enabling CX GDSC (CLK_DIS_WAIT=8, clear SW_COLLAPSE)");
++		v = (cxOrig & ~SWGMU_CLK_DIS_WAIT) | SWGMU_CLK_DIS_WAIT_VAL;
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR, v);
++		v &= ~SWGMU_SW_COLLAPSE;
++		cxRequested = true;
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR, v);
++		hw->udelay(hw->ctx, 1);
++		if (swgmu_poll(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR, SWGMU_PWR_ON, true, 5000)) {
++			res->cxOn = true;
++			hw->udelay(hw->ctx, 2);
++			hw->log(hw->ctx, "SWEET GMU: CX GDSC on, cx_gdscr=%08x gpucc_ahb=%08x\n",
++			    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR),
++			    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_AHB_CLK));
++		} else {
++			hw->log(hw->ctx, "SWEET GMU: CX GDSC did not power on in 5 ms, cx_gdscr=%08x; skipping everything else\n",
++			    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR));
++		}
++	}
++
++	if (res->cxOn) {
++		/* 4 GCC GPLL0 div vote: a vote bit, there is no status bit (BRANCH_HALT_DELAY) */
++		if (voteOrig & SWGMU_GPLL0_DIV_VOTE_BIT) {
++			hw->log(hw->ctx, "SWEET GMU: GPLL0 div vote already set (%08x), left alone\n", voteOrig);
++		} else {
++			hw->note(hw->ctx, "voting GCC gpu_gpll0_div branch (APCS_BRANCH_VOTE bit16)");
++			swgmu_wr(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE, voteOrig | SWGMU_GPLL0_DIV_VOTE_BIT);
++			res->gpllVoteSet = true;
++			hw->udelay(hw->ctx, 10);
++			hw->log(hw->ctx, "SWEET GMU: branch vote now %08x\n",
++			    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE));
++		}
++
++		/* 5 GMU RCG -> GPLL0_OUT_MAIN_DIV / 1.5 = 200 MHz, configured while its branch is off (as clk_set_rate does) */
++		hw->note(hw->ctx, "programming GMU RCG: src=6 (GPLL0 div) pre_div=2 (/1.5), UPDATE");
++		v = (rcgCfgOrig & ~SWGMU_RCG_CFG_MASK) | SWGMU_RCG_CFG_200MHZ;
++		rcgChanged = true;
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG, v);
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD,
++		    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD) | SWGMU_RCG_UPDATE);
++		if (swgmu_poll(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD, SWGMU_RCG_UPDATE, false, 500)) {
++			res->rcgConfigured = true;
++			hw->log(hw->ctx, "SWEET GMU: GMU RCG updated, cmd=%08x cfg=%08x\n",
++			    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD),
++			    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG));
++		} else {
++			rcgFailed = true;
++			clocksOk = false;
++			hw->log(hw->ctx, "SWEET GMU: GMU RCG UPDATE did not clear in 500 us (cmd=%08x); reverting, no clocks enabled\n",
++			    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD));
++		}
++
++		/* 6 clocks in downstream order; stop at the first one that does not start */
++		for (i = 0; clocksOk && i < SWGMU_NCLK; i++) {
++			/* Capture the original here, after CX is on: before that, CLK_OFF reads set only because CX is off. */
++			v = clkOrig[i] = swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off);
++			if (swgmu_clk_running(v)) {
++				hw->log(hw->ctx, "SWEET GMU: %s already running (%08x), left alone\n", swgmu_clks[i].name, v);
++				continue;
++			}
++			hw->note(hw->ctx, swgmu_clks[i].name);
++			clkTouched[i] = true;
++			if (swgmu_clks[i].fields != 0) {
++				/* fields first, while the branch is still off, like the gpucc probe */
++				v = (v & ~swgmu_clks[i].fields) | swgmu_clks[i].fields;
++				swgmu_wr(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off, v);
++			}
++			swgmu_wr(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off, v | SWGMU_CLK_EN);
++			if (swgmu_poll(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off, SWGMU_CLK_OFF, false, 5000)) {
++				hw->log(hw->ctx, "SWEET GMU: %s running, %08x\n", swgmu_clks[i].name,
++				    swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off));
++			} else {
++				hw->log(hw->ctx, "SWEET GMU: %s did not start in 5 ms (%08x), stopping the sequence here\n",
++				    swgmu_clks[i].name, swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off));
++				clocksOk = false;
++			}
++		}
++		if (clocksOk) {
++			res->allClocksRunning = true;
++			for (i = 0; i < SWGMU_NCLK; i++) {
++				if (!swgmu_clk_running(swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off))) {
++					res->allClocksRunning = false;
++				}
++			}
++		}
++
++		/* 7 read-only snapshot, only with every clock confirmed running and the RCG committed */
++		if (!res->allClocksRunning || !res->rcgConfigured || res->violation) {
++			hw->log(hw->ctx, "SWEET GMU: skipping GMU register reads: a clock is not confirmed running%s\n",
++			    rcgFailed ? " (RCG update failed)" : "");
++		} else {
++			uint32_t sysreset = 0;
++
++			hw->log(hw->ctx, "SWEET GMU: GMU clock running from GPLL0 div (nominal 200 MHz, frequency NOT measured)\n");
++			for (i = 0; i < SWGMU_NGMU_REGS; i++) {
++				const uint32_t off = swgmu_gmu_off(swgmu_gmu_regs[i].word);
++				uint32_t val;
++
++				if (off == 0xffffffffu) {
++					hw->log(hw->ctx, "SWEET GMU: skipped %s: word %05x outside the mapped window\n",
++					    swgmu_gmu_regs[i].name, swgmu_gmu_regs[i].word);
++					continue;
++				}
++				val = swgmu_rd(hw, res, SWGMU_BLK_GMU, off);
++				hw->log(hw->ctx, "SWEET GMU: %s (reg %05x at 0x%x) = %08x\n", swgmu_gmu_regs[i].name,
++				    swgmu_gmu_regs[i].word, (unsigned)(SWGMU_GPU_BASE_PA + swgmu_gmu_regs[i].word * 4u), val);
++				if (swgmu_gmu_regs[i].word == SWGMU_GMU_SYSRESET) {
++					sysreset = val;
++				}
++			}
++			res->snapshotTaken = true;
++			res->gmuInReset = (sysreset & 1u) != 0;
++			if (!res->gmuInReset) {
++				hw->log(hw->ctx, "SWEET GMU: CM3_SYSRESET bit0 is clear: the GMU is NOT in reset (unexpected); no action taken\n");
++			}
++		}
++	}
++
++	/* 8 revert in reverse order; verify against the baseline */
++	hw->note(hw->ctx, "reverting: clocks, RCG, GPLL0 vote, then CX GDSC collapse");
++	for (i = SWGMU_NCLK; i-- > 0;) {
++		if (clkTouched[i]) {
++			const uint32_t keep = SWGMU_CLK_EN | swgmu_clks[i].fields;
++			const uint32_t cur = swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off);
++
++			swgmu_wr(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off, (cur & ~keep) | (clkOrig[i] & keep));
++		}
++	}
++	if (rcgChanged) {
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG, rcgCfgOrig);
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD,
++		    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD) | SWGMU_RCG_UPDATE);
++		if (!swgmu_poll(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CMD, SWGMU_RCG_UPDATE, false, 500)) {
++			hw->log(hw->ctx, "SWEET GMU: revert: GMU RCG UPDATE did not clear in 500 us\n");
++		}
++	}
++	if (res->gpllVoteSet) {
++		swgmu_wr(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE,
++		    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE) & ~SWGMU_GPLL0_DIV_VOTE_BIT);
++	}
++	if (cxRequested) {
++		uint32_t restore = swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR);
++
++		restore = (restore & ~SWGMU_CLK_DIS_WAIT) | (cxOrig & SWGMU_CLK_DIS_WAIT) | SWGMU_SW_COLLAPSE;
++		swgmu_wr(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR, restore);
++		hw->udelay(hw->ctx, 10);
++	}
++
++	/* verification of the revert against the baseline */
++	res->revertOk = true;
++	for (i = 0; i < SWGMU_NCLK; i++) {
++		if (clkTouched[i]) {
++			const uint32_t keep = SWGMU_CLK_EN | swgmu_clks[i].fields;
++
++			if ((swgmu_rd(hw, res, swgmu_clks[i].blk, swgmu_clks[i].off) & keep) != (clkOrig[i] & keep)) {
++				res->revertOk = false;
++			}
++		}
++	}
++	if (rcgChanged &&
++	    (swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG) & SWGMU_RCG_CFG_MASK) != (rcgCfgOrig & SWGMU_RCG_CFG_MASK)) {
++		res->revertOk = false;
++	}
++	if (res->gpllVoteSet &&
++	    (swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE) & SWGMU_GPLL0_DIV_VOTE_BIT) != 0) {
++		res->revertOk = false;
++	}
++	if (cxRequested &&
++	    (swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR) & SWGMU_SW_COLLAPSE) == 0) {
++		res->revertOk = false;
++	}
++	hw->log(hw->ctx, "SWEET GMU: done. cx_gdscr=%08x gx_gdscr=%08x rcg cfg=%08x cx_gmu_clk=%08x branch_vote=%08x revert=%s\n",
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GDSCR),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GX_GDSCR),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_GMU_RCG_CFG),
++	    swgmu_rd(hw, res, SWGMU_BLK_CC, SWGMU_CC_CX_GMU_CLK),
++	    swgmu_rd(hw, res, SWGMU_BLK_GCC, SWGMU_GCC_APCS_BRANCH_VOTE),
++	    res->revertOk ? "OK" : "INCOMPLETE");
++}
++
++#endif /* SWEET_GMU_SEQ_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -103,6 +103,12 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'qcom,kgsl-3d0';"
+     "     'IOMatchCategory' = SweetGPUPower;"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetGMUProbe;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kgsl-3d0';"
++    "     'IOMatchCategory' = SweetGMUProbe;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -21,6 +21,7 @@ iokit/Kernel/arm/SweetTSENS.cpp                                  optional iokitc
+ iokit/Kernel/arm/SweetPower.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetInventory.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetGPUPower.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetGMUProbe.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

@@ -1,0 +1,189 @@
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -268,6 +268,7 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c */
++extern void sweet_usb_panic_pump(void);                 /* bsd/dev/sweet_usb.c */
+ /*
+  * Set by AppleCLCD (boot-arg sweetfb_noconsole=1) once the GUI presents:
+  * console text still goes to the persistent log, but is not drawn over
+@@ -283,6 +284,9 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_log_append(c, size);
++	if (panic_active()) {
++		sweet_usb_panic_pump();        /* live log: flush to the host without threads */
++	}
+ 	if (sweet_console_muted && !panic_active()) {
+ 		return;
+ 	}
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -236,6 +236,10 @@
+ 	unsigned    txq_head, txq_count;
+ 	bool        tx_busy;
+ 	uint64_t    rx_frames, tx_frames;
++	/* panic-time flush (sweet_usb_panic_pump); no locks, no allocation */
++	volatile uint64_t log_sent;     /* console bytes the log thread has sent */
++	uint64_t    pump_pos;       /* next console byte the panic flush sends */
++	bool        pump_active, pump_stalled, in_pump;
+ } ud;
+ 
+ static inline void
+@@ -817,8 +821,12 @@
+ 	socket_t so = NULL;
+ 	struct sockaddr_in to;
+ 	uint64_t pos = sweet_log_position();
++	uint32_t panic_after = 0, up_ticks = 0;
+ 
++	/* sweetusbpanictest=N: panic N seconds after the host configured us (test of the panic flush) */
++	PE_parse_boot_argn("sweetusbpanictest", &panic_after, sizeof(panic_after));
+ 	pos = pos > 65536 ? pos - 65536 : 0;
++	ud.log_sent = pos;
+ 	bzero(&to, sizeof(to));
+ 	to.sin_len = sizeof(to);
+ 	to.sin_family = AF_INET;
+@@ -829,6 +837,9 @@
+ 		if (!ud.configured) {
+ 			continue;
+ 		}
++		if (panic_after != 0 && ++up_ticks >= panic_after * 10) {
++			panic("SWEET USB panic test (sweetusbpanictest=%u)", panic_after);
++		}
+ 		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+ 			so = NULL;
+ 			continue;
+@@ -844,8 +855,130 @@
+ 			if (sock_send(so, &msg, 0, &sent) != 0) {
+ 				break;          /* no route/ARP yet: retry later */
+ 			}
++			ud.log_sent = pos;
++		}
++	}
++}
++
++/*
++ * Panic-time flush. After a panic no thread runs, so the log thread above
++ * cannot send the last console bytes (including the panic message itself).
++ * _cnputs (osfmk/console/serial_console.c) calls sweet_usb_panic_pump() for
++ * every console write while panic_active(): it polls the controller itself,
++ * builds the Ethernet/IPv4/UDP frame by hand (same 192.168.7.2:5140 ->
++ * 192.168.7.1:5140 stream as the log thread) and sends it on the bulk IN
++ * endpoint. It takes no lock, allocates nothing and does not use the network
++ * stack. Control transfers (ep0) are not serviced after a panic. If the host
++ * does not read within ~3 ms the flush stops waiting (so a panic is never
++ * held up for long) but still sends whenever the host reads again.
++ * Reentrancy: anything printed from here goes to the ring only.
++ */
++static uint16_t
++ud_ip_csum(const uint8_t *p, unsigned n)
++{
++	uint32_t sum = 0;
++
++	for (unsigned i = 0; i + 1 < n; i += 2) {
++		sum += (uint32_t)(p[i] << 8 | p[i + 1]);
++	}
++	while (sum >> 16) {
++		sum = (sum & 0xffff) + (sum >> 16);
++	}
++	return (uint16_t)~sum;
++}
++
++/* Fill UD_TX with the next frame of console bytes; returns its length (0 = nothing to send). */
++static uint32_t
++ud_panic_frame(uint64_t *pos)
++{
++	static const uint8_t host_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x01 };
++	uint8_t *f = (uint8_t *)(ud.dma + UD_TX);
++	uint32_t n = sweet_log_copy(pos, (char *)f + 42, 1400);
++
++	if (n == 0) {
++		return 0;
++	}
++	uint32_t udp_len = 8 + n, ip_len = 20 + udp_len;
++	uint8_t *ip = f + 14, *u = ip + 20;
++
++	memcpy(f, host_mac, ETHER_ADDR_LEN);
++	memcpy(f + 6, ud_phone_mac, ETHER_ADDR_LEN);
++	f[12] = 0x08; f[13] = 0x00;
++	ip[0] = 0x45; ip[1] = 0; ip[2] = (uint8_t)(ip_len >> 8); ip[3] = (uint8_t)ip_len;
++	ip[4] = 0; ip[5] = 0; ip[6] = 0x40; ip[7] = 0; ip[8] = 64; ip[9] = 17; ip[10] = 0; ip[11] = 0;
++	ip[12] = 192; ip[13] = 168; ip[14] = 7; ip[15] = 2;     /* phone */
++	ip[16] = 192; ip[17] = 168; ip[18] = 7; ip[19] = 1;     /* host */
++	uint16_t csum = ud_ip_csum(ip, 20);
++	ip[10] = (uint8_t)(csum >> 8); ip[11] = (uint8_t)csum;
++	u[0] = 0x14; u[1] = 0x14; u[2] = 0x14; u[3] = 0x14;     /* port 5140 -> 5140 */
++	u[4] = (uint8_t)(udp_len >> 8); u[5] = (uint8_t)udp_len;
++	u[6] = 0; u[7] = 0;                                     /* no UDP checksum (IPv4) */
++	uint32_t len = 14 + ip_len;
++	if ((len % 512) == 0) {
++		f[len++] = 0;           /* see ud_tx_kick_locked */
++	}
++	return len;
++}
++
++/* Consume pending controller events; only a finished bulk IN transfer matters here. */
++static void
++ud_panic_events(void)
++{
++	uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
++
++	if (count == 0) {
++		return;
++	}
++	ud_sync(UD_EVT, UD_EVT_SIZE);
++	for (uint32_t done = 0; done < count; done += 4) {
++		uint32_t ev = *(volatile uint32_t *)(ud.dma + UD_EVT + ud.evt_pos);
++		ud.evt_pos = (ud.evt_pos + 4) % UD_EVT_SIZE;
++		if (!(ev & 1) && ((ev >> 1) & 0x1f) == EP_TX && ((ev >> 6) & 0xf) == 1) {
++			ud.tx_busy = false;
++		}
++	}
++	dwc_wr(GEVNTCOUNT, count);
++}
++
++void sweet_usb_panic_pump(void);
++
++void
++sweet_usb_panic_pump(void)
++{
++	if (ud.dwc == 0 || ud.dma == 0 || !ud.configured || ud.in_pump) {
++		return;
++	}
++	ud.in_pump = true;
++	if (!ud.pump_active) {
++		uint64_t total = sweet_log_position();
++		uint64_t pos = ud.log_sent;
++
++		if (pos > total || total - pos > 65536) {
++			pos = total > 65536 ? total - 65536 : 0;
++		}
++		ud.pump_pos = pos;
++		ud.pump_active = true;
++	}
++	ud_panic_events();
++	if (!ud.tx_busy) {
++		uint32_t len = ud_panic_frame(&ud.pump_pos);
++
++		if (len != 0) {
++			ud.tx_busy = true;
++			ud.tx_frames++;
++			ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, len, TRBCTL_NORMAL);
++		}
++	}
++	if (ud.tx_busy && !ud.pump_stalled) {
++		for (unsigned i = 0; i < 3000 && ud.tx_busy; i++) {
++			delay(1);
++			ud_panic_events();
++		}
++		if (ud.tx_busy) {
++			ud.pump_stalled = true;
+ 		}
+ 	}
++	ud.in_pump = false;
+ }
+ 
+ static void

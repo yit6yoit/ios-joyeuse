@@ -1,0 +1,529 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_touch_spi.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
++bsd/dev/sweet_backlight.c		standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/joyeuse_touch.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/sweet_backlight.c b/bsd/dev/sweet_backlight.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_backlight.c
+@@ -0,0 +1,91 @@
++/*
++ * Opt-in WLED backlight standby/wake for the joyeuse LCD panels.
++ *
++ * Boot-arg sweetbl=1 enables it; absent or 0 the function below does nothing and
++ * touches no hardware. The probe is read-only and runs on the first call (the
++ * framebuffer calls it once at start, so readiness is logged at boot). The sequence
++ * itself is in sweet_blseq.h (host-tested against a register model); the only PMIC
++ * writes are the five WLED5 registers whitelisted in sweet_spmi.c.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <stdarg.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOLocks.h>
++#include "sweet_spmi.h"
++#include "sweet_blseq.h"
++
++extern void IOLogv(const char *format, va_list ap);
++
++static int
++sb_rd(void *ctx __unused, unsigned addr, uint8_t *out)
++{
++	return sweet_spmi_read(SWBL_SID, addr, out);
++}
++
++static int
++sb_wr(void *ctx __unused, unsigned addr, uint8_t value)
++{
++	return sweet_spmi_write(SWBL_SID, addr, value);
++}
++
++static void
++sb_log(void *ctx __unused, const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++static struct swbl_state sb_state;
++static IOLock *sb_lock;
++static int sb_mode;     /* 0 not probed, 1 ready, 2 dormant/disabled */
++
++/* on = 1: restore the saved level; on = 0: backlight to 0. Returns 0 on success, -1 otherwise. */
++int
++sweet_backlight_set(int on)
++{
++	struct swbl_hw hw;
++	int rc = -1;
++	uint32_t arg = 0;
++
++	if (sb_mode == 2) {
++		return -1;
++	}
++	if (sb_lock == NULL) {
++		sb_lock = IOLockAlloc();     /* first call is single-threaded (framebuffer start) */
++		if (sb_lock == NULL) {
++			sb_mode = 2;
++			return -1;
++		}
++	}
++	hw.ctx = NULL;
++	hw.rd = sb_rd;
++	hw.wr = sb_wr;
++	hw.log = sb_log;
++	IOLockLock(sb_lock);
++	if (sb_mode == 0) {
++		if (!PE_parse_boot_argn("sweetbl", &arg, sizeof(arg)) || arg == 0) {
++			sb_mode = 2;
++		} else if (sweet_spmi_init() != 0) {
++			printf("SWEET BL: SPMI unavailable; backlight left alone\n");
++			sb_mode = 2;
++		} else if (swbl_probe(&hw, &sb_state) != 0) {
++			sb_mode = 2;
++		} else {
++			sb_mode = 1;
++		}
++	}
++	if (sb_mode == 1) {
++		rc = swbl_set(&hw, &sb_state, on);
++		if (!sb_state.ready) {
++			sb_mode = 2;
++		}
++	}
++	IOLockUnlock(sb_lock);
++	return rc;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_blseq.h b/bsd/dev/sweet_blseq.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_blseq.h
+@@ -0,0 +1,176 @@
++/*
++ * sweet_blseq.h: pure WLED5 backlight standby/wake sequence for the joyeuse panels.
++ *
++ * Hardware (live device tree /soc/qcom,spmi@c440000/qcom,pm6150l@5/qcom,wled@d800,
++ * compatible qcom,pm6150l-spmi-wled; both active panels ft8756 and nt36675 use
++ * qcom,mdss-dsi-bl-pmic-control-type = bl_ctrl_wled): SPMI SID 5, control block 0xd800,
++ * sink block 0xd900. Register semantics from drivers/video/backlight/qcom-spmi-wled.c
++ * at AOSP-joyeuse/kernel_xiaomi_sm6250 commit bd0c53c5a3e98cd3d405b7675b86ac4319ee3c2f
++ * (wled5_set_brightness, wled5_setup, wled_module_enable).
++ *
++ * The sequence only changes the 12/15-bit brightness of the modulator that the
++ * bootloader already enabled (to 0 for standby, back to the saved value for wake) and
++ * pulses the sync bit. It NEVER touches the module enable, boost, OVP, current-sink or
++ * flash registers, and it refuses to act unless the backlight is demonstrably lit and
++ * owned by exactly one enabled modulator. Any bus error disables it for the boot after
++ * a best-effort restore.
++ *
++ * No kernel dependencies: bsd/dev/sweet_backlight.c supplies the SPMI access.
++ */
++#ifndef SWEET_BLSEQ_H
++#define SWEET_BLSEQ_H
++
++#include <stdint.h>
++
++#define SWBL_SID            5u
++#define SWBL_CTRL           0xd800u
++#define SWBL_SINK           0xd900u
++#define SWBL_CTRL_TYPE      (SWBL_CTRL + 0x04u)     /* PERPH_TYPE, logged only */
++#define SWBL_CTRL_SUBTYPE   (SWBL_CTRL + 0x05u)     /* PERPH_SUBTYPE, logged only */
++#define SWBL_MOD_ENABLE     (SWBL_CTRL + 0x46u)     /* WLED_CTRL_MOD_ENABLE, BIT(7), read only here */
++#define SWBL_MOD_EN_BIT     0x80u
++#define SWBL_MOD_A_EN       (SWBL_SINK + 0x50u)     /* WLED5_SINK_MOD_A_EN_REG, BIT(7) */
++#define SWBL_MOD_B_EN       (SWBL_SINK + 0x60u)     /* WLED5_SINK_MOD_B_EN_REG, BIT(7) */
++#define SWBL_MOD_EN         0x80u                   /* WLED5_SINK_MOD_EN */
++#define SWBL_MOD_A_SRC      (SWBL_SINK + 0x51u)     /* logged only */
++#define SWBL_MOD_B_SRC      (SWBL_SINK + 0x61u)
++#define SWBL_MOD_A_WID      (SWBL_SINK + 0x52u)     /* 0 = 12 bit, 1 = 15 bit; logged only */
++#define SWBL_MOD_B_WID      (SWBL_SINK + 0x62u)
++#define SWBL_BRT_A_LSB      (SWBL_SINK + 0x53u)
++#define SWBL_BRT_A_MSB      (SWBL_SINK + 0x54u)
++#define SWBL_BRT_B_LSB      (SWBL_SINK + 0x63u)
++#define SWBL_BRT_B_MSB      (SWBL_SINK + 0x64u)
++#define SWBL_SYNC           (SWBL_SINK + 0x65u)     /* WLED5_SINK_MOD_SYNC_BIT_REG */
++#define SWBL_SYNC_A         0x01u                   /* WLED5_SINK_SYNC_MODA_BIT */
++#define SWBL_SYNC_B         0x02u                   /* WLED5_SINK_SYNC_MODB_BIT */
++#define SWBL_SYNC_PAIR_MASK 0x03u                   /* WLED5_SINK_SYNC_MASK */
++#define SWBL_SYNC_ALL_MASK  0x0fu                   /* WLED_SINK_SYNC_MASK */
++
++struct swbl_hw {
++	void *ctx;
++	int (*rd)(void *ctx, unsigned addr, uint8_t *out);   /* 0 on success */
++	int (*wr)(void *ctx, unsigned addr, uint8_t val);    /* 0 on success */
++	void (*log)(void *ctx, const char *fmt, ...);
++};
++
++struct swbl_state {
++	int ready;          /* probe succeeded and no bus error since */
++	int off;            /* backlight is currently at 0 by us */
++	int mod;            /* 0 = modulator A, 1 = B */
++	uint8_t saved_lsb;
++	uint8_t saved_msb;
++};
++
++static inline unsigned swbl_lsb_reg(int mod) { return mod ? SWBL_BRT_B_LSB : SWBL_BRT_A_LSB; }
++static inline unsigned swbl_msb_reg(int mod) { return mod ? SWBL_BRT_B_MSB : SWBL_BRT_A_MSB; }
++
++static inline int
++swbl_read_pair(const struct swbl_hw *hw, int mod, uint8_t *lsb, uint8_t *msb)
++{
++	return hw->rd(hw->ctx, swbl_lsb_reg(mod), lsb) || hw->rd(hw->ctx, swbl_msb_reg(mod), msb);
++}
++
++/* Same register order as wled5_set_brightness: LSB, MSB, then sync toggle (set, clear). */
++static inline int
++swbl_write_brightness(const struct swbl_hw *hw, int mod, uint8_t lsb, uint8_t msb)
++{
++	uint8_t old = 0;
++	const uint8_t bit = mod ? SWBL_SYNC_B : SWBL_SYNC_A;
++
++	if (hw->wr(hw->ctx, swbl_lsb_reg(mod), lsb) || hw->wr(hw->ctx, swbl_msb_reg(mod), msb)) {
++		return -1;
++	}
++	if (hw->rd(hw->ctx, SWBL_SYNC, &old)) {
++		return -1;
++	}
++	if (hw->wr(hw->ctx, SWBL_SYNC, (uint8_t)((old & ~SWBL_SYNC_PAIR_MASK) | bit))) {
++		return -1;
++	}
++	return hw->wr(hw->ctx, SWBL_SYNC, (uint8_t)(old & ~SWBL_SYNC_ALL_MASK)) ? -1 : 0;
++}
++
++/* Read-only probe. Returns 0 when the backlight may be driven, -1 when it must be left alone. */
++static inline int
++swbl_probe(const struct swbl_hw *hw, struct swbl_state *st)
++{
++	uint8_t type = 0, subtype = 0, modEn = 0, a = 0, b = 0, srcA = 0, srcB = 0, widA = 0, widB = 0;
++	uint8_t l1 = 0, m1 = 0, l2 = 0, m2 = 0;
++	int mod;
++
++	st->ready = 0;
++	st->off = 0;
++	st->mod = 0;
++	st->saved_lsb = st->saved_msb = 0;
++	if (hw->rd(hw->ctx, SWBL_CTRL_TYPE, &type) || hw->rd(hw->ctx, SWBL_CTRL_SUBTYPE, &subtype) ||
++	    hw->rd(hw->ctx, SWBL_MOD_ENABLE, &modEn) || hw->rd(hw->ctx, SWBL_MOD_A_EN, &a) ||
++	    hw->rd(hw->ctx, SWBL_MOD_B_EN, &b) || hw->rd(hw->ctx, SWBL_MOD_A_SRC, &srcA) ||
++	    hw->rd(hw->ctx, SWBL_MOD_B_SRC, &srcB) || hw->rd(hw->ctx, SWBL_MOD_A_WID, &widA) ||
++	    hw->rd(hw->ctx, SWBL_MOD_B_WID, &widB)) {
++		hw->log(hw->ctx, "SWEET BL: WLED registers not readable; leaving the backlight alone\n");
++		return -1;
++	}
++	hw->log(hw->ctx, "SWEET BL: wled type=%02x subtype=%02x mod_en=%02x modA=%02x modB=%02x srcA=%02x srcB=%02x widA=%02x widB=%02x\n",
++	    type, subtype, modEn, a, b, srcA, srcB, widA, widB);
++	if (!(modEn & SWBL_MOD_EN_BIT)) {
++		hw->log(hw->ctx, "SWEET BL: WLED module is not enabled; not the active backlight, leaving it alone\n");
++		return -1;
++	}
++	if (((a & SWBL_MOD_EN) != 0) == ((b & SWBL_MOD_EN) != 0)) {
++		hw->log(hw->ctx, "SWEET BL: expected exactly one enabled modulator; leaving the backlight alone\n");
++		return -1;
++	}
++	mod = (a & SWBL_MOD_EN) ? 0 : 1;
++	/* Two identical reads reject a torn sample. */
++	if (swbl_read_pair(hw, mod, &l1, &m1) || swbl_read_pair(hw, mod, &l2, &m2) || l1 != l2 || m1 != m2) {
++		hw->log(hw->ctx, "SWEET BL: brightness not stable/readable; leaving the backlight alone\n");
++		return -1;
++	}
++	if (l1 == 0 && m1 == 0) {
++		hw->log(hw->ctx, "SWEET BL: backlight is at 0 (not lit); no level to restore, leaving it alone\n");
++		return -1;
++	}
++	st->mod = mod;
++	st->saved_lsb = l1;
++	st->saved_msb = m1;
++	st->ready = 1;
++	hw->log(hw->ctx, "SWEET BL: ready, modulator %c lit at raw %02x%02x (will be restored on wake)\n",
++	    mod ? 'B' : 'A', m1, l1);
++	return 0;
++}
++
++/*
++ * on=0: store 0; on=1: restore the saved value. Verified by read-back. Returns 0 on
++ * success. On any failure the saved level is restored if possible and the sequence is
++ * disabled (st->ready = 0) so a faulty bus can never leave the screen dark repeatedly.
++ */
++static inline int
++swbl_set(const struct swbl_hw *hw, struct swbl_state *st, int on)
++{
++	const uint8_t wl = on ? st->saved_lsb : 0;
++	const uint8_t wm = on ? st->saved_msb : 0;
++	uint8_t rl = 0xff, rm = 0xff;
++	int attempt;
++
++	if (!st->ready) {
++		return -1;
++	}
++	if ((on != 0) == (st->off == 0)) {
++		return 0;   /* already in the requested state */
++	}
++	for (attempt = 0; attempt < 2; attempt++) {
++		if (swbl_write_brightness(hw, st->mod, wl, wm) == 0 &&
++		    swbl_read_pair(hw, st->mod, &rl, &rm) == 0 && rl == wl && rm == wm) {
++			st->off = on ? 0 : 1;
++			hw->log(hw->ctx, "SWEET BL: backlight %s (raw %02x%02x)\n", on ? "on" : "off", rm, rl);
++			return 0;
++		}
++	}
++	hw->log(hw->ctx, "SWEET BL: backlight %s FAILED (read back %02x%02x, wanted %02x%02x); restoring and disabling\n",
++	    on ? "on" : "off", rm, rl, wm, wl);
++	(void)swbl_write_brightness(hw, st->mod, st->saved_lsb, st->saved_msb);
++	st->off = 0;
++	st->ready = 0;
++	return -1;
++}
++
++#endif /* SWEET_BLSEQ_H */
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -1,8 +1,13 @@
+ /*
+  * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
+- * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
+- * No interrupt clear, peripheral enable, charger config, or PMIC writes.
+- * Init is serialized by the single built-in SweetBattery personality.
++ * Reads go through the EE0 observer window and are restricted to the battery blocks
++ * (SMB5 0x10-0x13, QG 0x48, QG SDAM 0xb6, all SID 0) and the PM6150L WLED blocks
++ * (SID 5, 0xd8/0xd9).
++ * The ONLY PMIC writes are sweet_spmi_write(): single-byte EXT_WRITEL through the
++ * owner channel, limited to five WLED5 backlight registers on SID 5 (see sweet_blseq.h),
++ * and only if the PMIC arbiter's ownership table gives that APID to EE 0. No interrupt
++ * clear, peripheral enable, charger config, or any other write exists.
++ * Init is thread-safe (first caller initializes, others wait).
+  * Battery APIDs are disjoint from the existing keys' 008/4c1 APIDs.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+@@ -17,12 +22,16 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define SP_CORE_PA 0x0c440000u
+ #define SP_OBS_PA  0x0e600000u
+ #define SP_CFG_PA  0x0c40a000u
++#define SP_CHNLS_PA 0x0c600000u /* DT "chnls": 512 APIDs * 0x10000 */
+ #define SP_NO_APID 0xffffu
+ 
+ static vm_offset_t sp_core, sp_obs, sp_cfg;
+ static IOLock *sp_lock;
+ static unsigned sp_count;
++static volatile int sp_claim;      /* 0 free, 1 init claimed */
++static volatile bool sp_done;       /* init finished (successfully or not) */
+ static bool sp_attempted, sp_ready;
++static vm_offset_t sp_chnl[512];    /* lazily mapped owner channels, write path only */
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+ static bool sp_poisoned[512];
+ 
+@@ -51,8 +60,8 @@ sp_find_apid(unsigned ppid)
+ 	return found;
+ }
+ 
+-int
+-sweet_spmi_init(void)
++static int
++sp_init_once(void)
+ {
+ 	if (sp_attempted) {
+ 		return sp_ready ? 0 : -1;
+@@ -78,19 +87,57 @@ sweet_spmi_init(void)
+ 		return -1;
+ 	}
+ 	sp_ready = true;
+-	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
++	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads; owner-channel writes only for WLED backlight\n",
+ 	    arb_version, sp_count);
+ 	return 0;
+ }
+ 
++int
++sweet_spmi_init(void)
++{
++	int rc;
++
++	if (!__sync_bool_compare_and_swap(&sp_claim, 0, 1)) {
++		for (unsigned i = 0; i < 2000 && !sp_done; ++i) {
++			delay(1000);
++		}
++		return (sp_done && sp_ready) ? 0 : -1;
++	}
++	rc = sp_init_once();
++	__asm__ volatile("dmb ish" ::: "memory");
++	sp_done = true;
++	return rc;
++}
++
++static bool
++sp_read_allowed(unsigned sid, unsigned addr)
++{
++	const unsigned peripheral = addr >> 8;
++
++	if (addr > 0xffffu) {
++		return false;
++	}
++	if (sid == 0) {
++		return peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
++		       peripheral == 0x13 || peripheral == 0x48 || peripheral == 0xb6;
++	}
++	return sid == 5 && (peripheral == 0xd8 || peripheral == 0xd9);
++}
++
++/* WLED5 brightness LSB/MSB for modulators A and B and the sync register, nothing else. */
++static bool
++sp_write_allowed(unsigned sid, unsigned addr)
++{
++	return sid == 5 && (addr == 0xd953u || addr == 0xd954u || addr == 0xd963u ||
++	       addr == 0xd964u || addr == 0xd965u);
++}
++
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Restrict access to the battery blocks (SMB5 0x10-0x13, QG 0x48, QG SDAM 0xb6); keys retain their own lanes. */
++	/* Restricted to the battery and WLED blocks; keys retain their own lanes. */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48 && peripheral != 0xb6)) {
++	if (!sp_ready || !out || !sp_read_allowed(sid, addr)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+@@ -123,4 +170,48 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+ }
++
++/*
++ * One-byte EXT_WRITEL through the owner channel (spmi-pmic-arb.c v5: channel base
++ * 0x10000 * APID, CMD +0x0, STATUS +0x8, WDATA0 +0x10; opcode EXT_WRITEL = 0, same command
++ * layout as the proven observer read). Refused unless the APID is owned by EE 0 and not
++ * poisoned. 0 on success (STATUS.DONE without DENIED/FAILURE/DROPPED), -1 otherwise.
++ */
++int
++sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
++{
++	if (!sp_ready || !sp_write_allowed(sid, addr)) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
++	if (apid == SP_NO_APID || sp_poisoned[apid] || (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u) != 0) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	if (!sp_chnl[apid]) {
++		sp_chnl[apid] = ml_io_map(SP_CHNLS_PA + 0x10000u * apid, 0x10000);
++		if (!sp_chnl[apid]) {
++			IOLockUnlock(sp_lock);
++			return -1;
++		}
++	}
++	vm_offset_t ch = sp_chnl[apid];
++	*(volatile uint32_t *)(ch + 0x10u) = value;                 /* WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(ch + 0x00u) = (0u << 27) | ((addr & 0xffu) << 4); /* EXT_WRITEL, BC=0 */
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(ch, 0x08u);
++		if (status & 1u) {
++			IOLockUnlock(sp_lock);
++			return (status & 0x0eu) ? -1 : 0;
++		}
++		delay(1);
++	}
++	sp_poisoned[apid] = true;
++	printf("SWEET BL: SPMI write timeout sid=%u addr=%#x APID=%u disabled\n", sid, addr, apid);
++	IOLockUnlock(sp_lock);
++	return -1;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -1,4 +1,4 @@
+-/* Shared C/C++ interface. Init once, on the SweetBattery start thread. */
++/* Shared C/C++ interface. Init is thread-safe: first caller initializes, others wait. */
+ #ifndef SWEET_BATTERY_SPMI_H
+ #define SWEET_BATTERY_SPMI_H
+ #include <stdint.h>
+@@ -8,6 +8,9 @@ extern "C" {
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* Thread context only. Only the five WLED5 brightness/sync registers on SID 5 are accepted
++ * and only if EE 0 owns the APID; everything else returns -1 without touching hardware. */
++int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -69,6 +69,11 @@ enum {
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
++/* On wake the backlight returns this many vsync ticks after one full flush interval, so the
++ * redrawn frame is on the panel first (no flash of the old image). */
++#define SWEET_FB_WAKE_BL_EXTRA_TICKS    2
++/* bsd/dev/sweet_backlight.c: no-op unless boot-arg sweetbl=1. 0 ok, -1 failure/disabled. */
++extern "C" int sweet_backlight_set(int on);
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ /*
+  * The iOS userland only has status bar / layout data for real iPhone
+@@ -116,6 +121,7 @@ public:
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	uint32_t      fWakeTicks;     /* vsync ticks since wake while the backlight is still pending, 0 = none */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -195,6 +201,8 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	fWakeTicks = 0;
++	(void)sweet_backlight_set(1);   /* sweetbl=1 only: read-only probe, logs readiness; no-op otherwise */
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -238,6 +246,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
++			if (step == 6) {
++				/* The black frame is in the buffer: now the backlight can go dark (LCD, not AMOLED). */
++				(void)sweet_backlight_set(0);
++			}
+ 		}
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+@@ -256,6 +268,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
++	if (fb->fWakeTicks != 0 && ++fb->fWakeTicks > fb->fFlushTicks + SWEET_FB_WAKE_BL_EXTRA_TICKS) {
++		fb->fWakeTicks = 0;
++		(void)sweet_backlight_set(1);
++	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
+@@ -548,6 +564,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
++				fFB->fWakeTicks = off ? 0 : 1;  /* on: backlight follows the redrawn frame */
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
