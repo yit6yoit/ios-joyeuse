@@ -402,7 +402,7 @@ new file mode 100644
 diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
 --- a/bsd/dev/joyeuse_rig.c
 +++ b/bsd/dev/joyeuse_rig.c
-@@ -16,6 +16,7 @@
+@@ -17,6 +17,7 @@
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
  #include <sys/systm.h>
@@ -410,7 +410,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  #include <sys/proc_internal.h>
  #include <sys/sysproto.h>
  #include <kern/clock.h>
-@@ -35,6 +36,8 @@
+@@ -37,6 +38,8 @@
  extern void sweet_hid_touch(int finger, int down, int x, int y);
  extern int (*PE_halt_restart)(unsigned int type);
  void joyeuse_rig_init(void);
@@ -419,7 +419,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  
  #define RIG_FB_PA       0x9c000000UL
  #define RIG_FB_BYTES    (1080u * 2400u * 4u)
-@@ -69,6 +72,7 @@
+@@ -70,6 +73,7 @@
  static uint64_t rig_page[RIG_BLOCK / 8];
  static const struct rig_step *rig_script;
  static unsigned rig_steps;
@@ -427,7 +427,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  
  static uint32_t
  rig_ms(void)
-@@ -210,6 +214,9 @@
+@@ -212,6 +216,9 @@
  		if (now >= rig_secs * 1000) {
  			rig_finish("time is up");
  		}
@@ -437,7 +437,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  		if (rig_shots && now >= next_shot) {
  			rig_shot();
  			next_shot = now + rig_shots * 1000;
-@@ -220,6 +227,88 @@
+@@ -222,6 +229,88 @@
  		}
  		delay_for_interval(5, NSEC_PER_MSEC);
  	}

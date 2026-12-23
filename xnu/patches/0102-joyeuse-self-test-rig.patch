@@ -18,7 +18,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/joyeuse_rig.c
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,256 @@
 +/*
 + * JOYEUSE self-test rig: lets a PC test a build with nobody at the phone. Off unless rigsecs=N.
 + *
@@ -30,8 +30,9 @@ new file mode 100644
 + * As soon as it starts it makes "bootloader" the restart reason (PM6150 PON spare and IMEM), so a panic
 + * or a hang (APSS watchdog, 30 s without a pet) also ends in fastboot.
 + *
-+ * Screenshots go to raw blocks of the root partition, from 20 GiB on: past the 16 GiB HFS volume, before
-+ * the log ring (sweet_ufs_rig_write checks both). Slot n: block 0 header, then 1080 x 2400 XRGB.
++ * Screenshots go to raw blocks near the end of the root partition: 64 slots of 10 MiB, then 16 MiB unused,
++ * then the log ring (sweet_ufs_rig_write). The HFS volume must end before them. Slot n: block 0 header,
++ * then 1080 x 2400 XRGB.
 + * Input comes from the ADT node /joyeuse-rig, property "script": u32 { at_ms, op, a, b }, sorted.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
@@ -42,12 +43,13 @@ new file mode 100644
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
++#include <vm/memory_types.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-+extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int flags);
 +extern int sweet_pon_reason_prepare(void);
 +extern int sweet_pon_reason_bootloader(void);
 +extern int sweet_ufs_rig_write(uint64_t block, const volatile uint64_t *src, uint32_t bytes);
@@ -61,7 +63,6 @@ new file mode 100644
 +#define RIG_FB_BYTES    (1080u * 2400u * 4u)
 +#define RIG_CHUNK       (1u << 20)              /* the UFS bounce buffer */
 +#define RIG_BLOCK       4096u
-+#define RIG_FIRST       (20ull << 30 >> 12)     /* 20 GiB, in blocks */
 +#define RIG_SLOT        2560u                   /* blocks per screenshot */
 +#define RIG_SLOTS       64u
 +
@@ -102,7 +103,7 @@ new file mode 100644
 +static void
 +rig_shot(void)
 +{
-+	const uint64_t first = RIG_FIRST + (uint64_t)(rig_seq % RIG_SLOTS) * RIG_SLOT;
++	const uint64_t first = (uint64_t)(rig_seq % RIG_SLOTS) * RIG_SLOT;
 +	struct rig_header h = {
 +		.magic = { 'J', 'R', 'I', 'G', 'S', 'H', 'O', 'T' }, .version = 1, .id = rig_id, .seq = rig_seq,
 +		.ms = rig_ms(), .width = 1080, .height = 2400, .row = 4320, .bytes = RIG_FB_BYTES,
@@ -221,7 +222,8 @@ new file mode 100644
 +		printf("JOYEUSE RIG: the PMIC restart reason is not writable\n");
 +	}
 +	rig_reason();
-+	rig_fb = (const volatile uint64_t *)ml_io_map_wcomb(RIG_FB_PA, RIG_FB_BYTES);
++	/* not ml_io_map: its submap is 8 MiB for the whole kernel */
++	rig_fb = (const volatile uint64_t *)ml_io_map_unmappable(RIG_FB_PA, RIG_FB_BYTES, VM_WIMG_WCOMB);
 +	printf("JOYEUSE RIG: run %u, %u s, shots every %u s, %u script steps\n", rig_id, rig_secs, rig_shots, rig_steps);
 +	for (;;) {
 +		const uint32_t now = rig_ms();
@@ -288,11 +290,16 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 +	joyeuse_rig_init();         /* rigsecs=N: before anything that can hang */
  	(void)sweet_native_adreno_reserve_pool();   /* owned-BO pool while memory is unfragmented (0147) */
  	sweet_pmem_init();       /* /dev/pmem (sweetpmem=1): bsd/dev/sweet_pmem.c */
-@@ -843,6 +845,43 @@
+@@ -843,6 +845,48 @@
  	return sweet_log_flush_locked();
  }
  
-+/* Self-test rig (bsd/dev/joyeuse_rig.c): raw blocks between 18 GiB and the log ring, nothing else. */
++/*
++ * Self-test rig (bsd/dev/joyeuse_rig.c): block 0..SWEET_RIG_BLOCKS-1 of an area near the end of the partition,
++ * SWEET_RIG_GAP blocks before the log ring. Refused if the partition is not much larger than an iOS root.
++ */
++#define SWEET_RIG_BLOCKS        (64u * 2560u)
++#define SWEET_RIG_GAP           4096u
 +int sweet_ufs_rig_write(uint64_t block, const volatile uint64_t *src, uint32_t bytes);
 +int sweet_log_flush_now(void);
 +
@@ -303,16 +310,16 @@ diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 +	uint64_t *bounce = (uint64_t *)(su.dma + DMA_BOUNCE);
 +
 +	if (!su.ready || !su.writable || bytes == 0 || bytes > BOUNCE_SIZE || (bytes & 7) ||
-+	    su.nblocks < 2 * SWEET_LOG_BLOCKS || block < (18ull << 30) / UFS_BLOCK ||
-+	    block + n > su.nblocks - SWEET_LOG_BLOCKS) {
++	    su.nblocks < (20ull << 30) / UFS_BLOCK || block >= SWEET_RIG_BLOCKS || n > SWEET_RIG_BLOCKS - block) {
 +		return EPERM;
 +	}
++	block += su.first_block + su.nblocks - SWEET_LOG_BLOCKS - SWEET_RIG_GAP - SWEET_RIG_BLOCKS;
 +	lck_mtx_lock(&sweet_ufs_lock);
 +	for (uint32_t i = 0; i < bytes / 8; i++) {
 +		bounce[i] = src[i];
 +	}
 +	bzero((uint8_t *)bounce + bytes, (uint64_t)n * UFS_BLOCK - bytes);
-+	int error = ufs_write_blocks(su.first_block + block, n);
++	int error = ufs_write_blocks(block, n);
 +	lck_mtx_unlock(&sweet_ufs_lock);
 +	return error;
 +}
