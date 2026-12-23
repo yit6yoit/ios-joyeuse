@@ -7,14 +7,18 @@
 #include <string.h>
 #include <time.h>
 
+@protocol JoyLogEvent;
 @interface NSObject (LoggingSupport)
 + (id)liveLocalStore;
 - (void)prepareWithCompletionHandler:(void (^)(id source, NSError *error))done;
 - (id)initWithLiveSource:(id)source;
 - (void)setFlags:(NSUInteger)flags;
-- (void)setEventHandler:(void (^)(id event))handler;
+- (void)setEventHandler:(void (^)(id<JoyLogEvent> event))handler;
 - (void)setInvalidationHandler:(void (^)(id stream, int code))handler;
 - (void)activate;
+@end
+
+@protocol JoyLogEvent
 - (NSString *)composedMessage;
 - (NSString *)process;
 - (NSString *)sender;
@@ -36,7 +40,7 @@ main(int argc, char **argv)
 		id stream = [[NSClassFromString(@"OSLogEventLiveStream") alloc] initWithLiveSource:source];
 		if (debug) [stream setFlags:0x300];     /* info 0x100, debug 0x200 */
 		[stream setInvalidationHandler:^(id s, int code) { printf("oslog: stream ended (%d)\n", code); exit(1); }];
-		[stream setEventHandler:^(id e) {
+		[stream setEventHandler:^(id<JoyLogEvent> e) {
 			@autoreleasepool {
 				const char *text = [e composedMessage].UTF8String;
 				if (!text) return;
