@@ -26,17 +26,18 @@
     /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
      * a sampler or a buffer can scrub it out of the records that name it. Short by
      * construction: a buffer joins only when something is encoded into it.
-@@ -233,6 +245,9 @@
+@@ -233,6 +245,10 @@
      */
     bool shader_read, shader_write;
     unsigned native_base_level, native_levels, native_base_layer, native_layers;   /* 26c views (0 levels = whole) */
 +   enum pipe_format native_format;   /* a view's own format; PIPE_FORMAT_NONE = the resource's */
++   struct pipe_sampler_view *native_cube_view;   /* a cube by its sides, for shaders that read texels */
 +   bool native_swizzled;
 +   uint8_t native_swizzle[4];        /* PIPE_SWIZZLE_x */
  };
  
  /* A sampler is a Gallium state object and nothing more. The state it was built from is
-@@ -325,6 +340,9 @@
+@@ -325,6 +341,9 @@
   * but which the three destroy functions above it have to reach: a resource destroyed
   * after it was encoded has to be scrubbed out of the records that name it.
   */
@@ -46,7 +47,7 @@
  static void argbuf_scrub(struct rwa_device *device, const struct rwa_buffer *buffer,
                           const struct rwa_texture *texture,
                           const struct rwa_sampler *sampler);
-@@ -621,6 +639,7 @@
+@@ -621,6 +640,7 @@
     if(device)for(unsigned k=0;k<3;k++)for(unsigned i=0;i<device->constant_count[k];i++)free((void*)device->constants[k][i].name);
     if (!device)
        return;
@@ -54,7 +55,7 @@
     if (device->default_sampler)
        device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
     device->pipe->destroy(device->pipe);
-@@ -890,6 +909,52 @@
+@@ -890,6 +910,52 @@
     { 123, "MTLPixelFormatRGBA32Uint",      PIPE_FORMAT_R32G32B32A32_UINT },
     { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
     { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
@@ -107,7 +108,7 @@
  
     /* Depth and stencil. These are in the same table because a depth texture is a
      * texture (air_metal.h) and every caller asks for one the same way; what the format
-@@ -908,6 +973,7 @@
+@@ -908,6 +974,7 @@
     { 252, "MTLPixelFormatDepth32Float",    PIPE_FORMAT_Z32_FLOAT },
     { 253, "MTLPixelFormatStencil8",        PIPE_FORMAT_S8_UINT },
     { 260, "MTLPixelFormatDepth32Float_Stencil8", PIPE_FORMAT_Z32_FLOAT_S8X24_UINT },
@@ -115,7 +116,7 @@
  };
  
  /* Whether a format carries each aspect, asked of Mesa's own description rather than of
-@@ -1337,6 +1403,10 @@
+@@ -1337,6 +1404,10 @@
     if (depth_stencil)
        write = false;
  
@@ -126,7 +127,7 @@
     unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                     (write ? PIPE_BIND_SHADER_IMAGE : 0) |
                     ((shape->usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !shape->usage)
-@@ -1346,6 +1416,10 @@
+@@ -1346,6 +1417,10 @@
        bind = PIPE_BIND_SAMPLER_VIEW;
        read = true;
     }
@@ -137,7 +138,15 @@
  
     /* Gallium counts a texture that is not multisampled as zero samples, not one,
      * everywhere a sample count is asked for -- and the difference is not cosmetic here.
-@@ -1629,8 +1703,7 @@
+@@ -1552,6 +1627,7 @@
+     * below is about.
+     */
+    pipe_sampler_view_reference(&texture->view, NULL);
++   pipe_sampler_view_reference(&texture->native_cube_view, NULL);
+    pipe_surface_reference(&texture->native_surface, NULL);
+    pipe_resource_reference(&texture->res, NULL);
+    free(texture);
+@@ -1629,8 +1705,7 @@
  caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
                size_t *out, char *why, size_t why_size)
  {
@@ -147,7 +156,7 @@
     if (stride == 0) {
        *out = least;
        return true;
-@@ -1665,7 +1738,7 @@
+@@ -1665,7 +1740,7 @@
      * filled by the pass's clear and by the draw -- so this declines rather than
      * inventing an aspect argument no caller has asked for.
      */
@@ -156,7 +165,7 @@
        say(why, why_size, "writing texels into a %s texture: a depth or stencil texel has "
                           "an aspect and this call has nowhere to name it. A depth "
                           "attachment is filled by the render pass's clearDepth and by what "
-@@ -1749,7 +1822,7 @@
+@@ -1749,7 +1824,7 @@
     }
     texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
                                            PIPE_MAP_WRITE, &box, bytes, row,
@@ -165,7 +174,7 @@
     return 0;
  }
  
-@@ -1768,7 +1841,7 @@
+@@ -1768,7 +1843,7 @@
        say(why, why_size, "nowhere to read a texture into");
        return -1;
     }
@@ -174,7 +183,7 @@
        say(why, why_size, "reading texels out of a %s texture: it has %s, and the one answer "
                           "this call can give would be whichever aspect the caller did not "
                           "mean. rwa_depth_read takes a float per texel, a byte per texel, "
-@@ -1815,11 +1888,12 @@
+@@ -1815,11 +1890,12 @@
      * that a single memcpy would pass every test here and then tear on the phone, where
      * freedreno's pitch is aligned and softpipe's is not.
      */
@@ -190,7 +199,7 @@
                  map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
  
     pipe->texture_unmap(pipe, xfer);
-@@ -2043,8 +2117,11 @@
+@@ -2043,8 +2119,11 @@
      * clamp_to_zero reads by definition. Written out rather than left to the zeroing
      * above, because it is a decision and not an omission.
      */
@@ -204,7 +213,7 @@
  
     /* Apple's own header says non-normalized coordinates "should only be used with 1D
      * and 2D textures with the ClampToEdge wrap mode, otherwise the results of sampling
-@@ -2092,13 +2169,6 @@
+@@ -2092,13 +2171,6 @@
         * (docs/air.md 3.3 lists it among the decoded and unexercised fields), so this
         * is a shader nobody has seen asking for a colour nobody can bind.
         */
@@ -218,7 +227,7 @@
     }
  
     /* Bicubic is a Metal filter with no MTLSamplerMinMagFilter and no Gallium
-@@ -2223,6 +2293,7 @@
+@@ -2223,6 +2295,7 @@
         */
        .lod_min = _mesa_half_to_float(a->lod_min),
        .lod_max = _mesa_half_to_float(a->lod_max),
@@ -226,7 +235,7 @@
     };
     return true;
  }
-@@ -3326,6 +3397,26 @@
+@@ -3326,6 +3399,26 @@
   * texture turned their answers into evidence. A shape that is almost right is the
   * failure that reads like a result.
   */
@@ -253,7 +262,7 @@
  static bool
  texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *name,
               unsigned index, char *why, size_t why_size)
-@@ -3389,9 +3480,11 @@
+@@ -3389,9 +3482,11 @@
      * slot_element's -- shared with the query so that what a caller is told to bind and
      * what it is refused for cannot be two different things.
      */
@@ -268,7 +277,7 @@
     nir_alu_type have;
     const char *have_word;
     if (!slot_element(s, &have, &have_word, NULL))
-@@ -3544,10 +3637,12 @@
+@@ -3544,10 +3639,12 @@
            * for the application.
            */
           if (r->size && b->size - MIN2(b->size, moffset) < r->size) {
@@ -285,7 +294,7 @@
           }
           break;
        }
-@@ -3578,11 +3673,6 @@
+@@ -3578,11 +3675,6 @@
                                 "MTLTextureUsageShaderWrite", name, r->index);
              return -1;
           }
@@ -297,7 +306,7 @@
           if (!texture_fits(t, &slots[r->index], name, r->index, why, why_size))
              return -1;
           break;
-@@ -3626,6 +3716,18 @@
+@@ -3626,6 +3718,18 @@
   * states and views, which it does not, that must not outlive the caller's next
   * rwa_sampler_destroy or rwa_texture_destroy.
   */
@@ -316,8 +325,31 @@
  struct rwa_bound {
     unsigned num_ssbo, num_views, num_images, num_samplers;
     /* `device` buffers bound at an offset this GPU cannot fetch from: served from an aligned copy */
-@@ -3869,7 +3971,16 @@
+@@ -3867,9 +3971,39 @@
+          /* The view is made once and kept with the texture: a device has one context,
+           * so a view of this texture is a view for every pipeline that will sample it.
            */
++         if (r->cube_fetch && !t->native_cube_view) {
++            struct pipe_sampler_view tmpl = { 0 };
++            u_sampler_view_default_template(&tmpl, t->res, native_view_format(t));
++            tmpl.target = PIPE_TEXTURE_2D_ARRAY;
++            tmpl.u.tex.first_level = t->native_base_level;
++            tmpl.u.tex.last_level = t->native_base_level + MAX2(t->native_levels, 1) - 1;
++            if (!t->native_levels)
++               tmpl.u.tex.last_level = t->res->last_level;
++            tmpl.u.tex.first_layer = t->native_base_layer;
++            tmpl.u.tex.last_layer = t->native_base_layer + (t->native_layers ? t->native_layers : t->layers) - 1;
++            t->native_cube_view = pipe->create_sampler_view(pipe, t->res, &tmpl);
++            if (!t->native_cube_view) {
++               say(why, why_size, "no view of the cube at texture %u by its sides", r->index);
++               return -1;
++            }
++         }
++         if (r->cube_fetch) {
++            views[r->index] = t->native_cube_view;
++            num_views = MAX2(num_views, r->index + 1);
++            break;
++         }
           if (!t->view) {
              struct pipe_sampler_view tmpl = { 0 };
 -            u_sampler_view_default_template(&tmpl, t->res, t->res->format);
@@ -334,7 +366,7 @@
              if (t->native_levels) {
                 tmpl.u.tex.first_level = t->native_base_level;
                 tmpl.u.tex.last_level = t->native_base_level + t->native_levels - 1;
-@@ -3894,7 +4005,7 @@
+@@ -3894,7 +4028,7 @@
        case AIR_RESOURCE_IMAGE:
           images[r->index] = (struct pipe_image_view){
              .resource = t->res,
@@ -343,7 +375,7 @@
              /* what the shader does with it, from the metadata rather than assumed: a
               * read-write image told it is write-only reads zeros on some drivers.
               */
-@@ -3903,9 +4014,9 @@
+@@ -3903,9 +4037,9 @@
              .shader_access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
                               (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
              .u.tex.level = t->native_base_level,
@@ -356,7 +388,7 @@
           };
           num_images = MAX2(num_images, r->index + 1);
           break;
-@@ -4102,11 +4213,7 @@
+@@ -4102,11 +4236,7 @@
            * that runs nothing leaves every buffer exactly as it was, which reads like a
            * kernel that computed nothing rather than like a dispatch that never ran.
            */
@@ -369,7 +401,7 @@
        }
     }
  
-@@ -4129,6 +4236,9 @@
+@@ -4129,6 +4259,9 @@
     /* Everything the kernel declares has to be bound, of the right kind and big enough.
      * The same check, in the same words, guards a draw's stages -- check_bindings.
      */
@@ -379,7 +411,7 @@
     if (check_bindings(&compute->info, compute->slots, bindings, table, table_count,
                        name, why, why_size) != 0)
        return -1;
-@@ -5002,6 +5112,8 @@
+@@ -5002,6 +5135,8 @@
     { 37, "MTLVertexFormatUInt2", PIPE_FORMAT_R32G32_UINT, AIR_ATTRIB_UINT, 8 },
     { 38, "MTLVertexFormatUInt3", PIPE_FORMAT_R32G32B32_UINT, AIR_ATTRIB_UINT, 12 },
     { 39, "MTLVertexFormatUInt4", PIPE_FORMAT_R32G32B32A32_UINT, AIR_ATTRIB_UINT, 16 },
@@ -388,7 +420,7 @@
     { 42, "MTLVertexFormatUChar4Normalized_BGRA", PIPE_FORMAT_B8G8R8A8_UNORM,
           AIR_ATTRIB_FLOAT, 4 },
     { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1 },
-@@ -5166,7 +5278,7 @@
+@@ -5166,7 +5301,7 @@
            * attribute is in vertex_attributes_read either way, and a pipeline whose
            * constants make the predicate false may configure nothing here.
            */
@@ -397,7 +429,7 @@
              say(why, why_size, "%s reads vertex attribute %u (%s, %s) and the vertex "
                                 "descriptor configures no format there, so the fetch "
                                 "would read a slot nothing was set up for", vname,
-@@ -5282,14 +5394,6 @@
+@@ -5282,14 +5417,6 @@
               sf, step_function_name(0));
           return false;
        }
@@ -412,7 +444,7 @@
        out->element[loc] = (struct pipe_vertex_element){
           .src_format = f->pipe,
           .src_offset = (uint16_t)d->offset,
-@@ -5375,6 +5479,7 @@
+@@ -5375,6 +5502,7 @@
      * the draw binds the streams it names instead of the quad.
      */
     struct rwa_vertex_state vstate;
@@ -420,7 +452,7 @@
  };
  
  /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
-@@ -5570,7 +5675,7 @@
+@@ -5570,7 +5698,7 @@
   * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
   */
  static_assert(sizeof(struct rwa_color_blend) == 32 &&
@@ -429,7 +461,7 @@
                   offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
                   offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
                   offsetof(struct rwa_render_shape, color_blend) == 792 &&
-@@ -6094,6 +6199,8 @@
+@@ -6094,6 +6222,8 @@
        }
        out->independent_blend_enable = 1;
     }
@@ -438,7 +470,7 @@
     return true;
  }
  
-@@ -6110,7 +6217,8 @@
+@@ -6110,7 +6240,8 @@
        say(why, why_size, "a render pipeline with no attachment description");
        return NULL;
     }
@@ -448,7 +480,7 @@
        say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
        return NULL;
     }
-@@ -6120,7 +6228,8 @@
+@@ -6120,7 +6251,8 @@
      * nothing for the fragment shader to write at all, and the draw would "succeed"
      * having left no mark.
      */
@@ -458,7 +490,7 @@
        say(why, why_size, "a render pipeline with no colour attachments and no depth "
                           "attachment: there would be nothing for the fragment shader to "
                           "write");
-@@ -6219,6 +6328,8 @@
+@@ -6219,6 +6351,8 @@
      * of why the measurement below this is the Adreno's and not this machine's.
      */
     for (unsigned i = 0; i < shape->color_count; i++) {
@@ -467,7 +499,7 @@
        const struct rwa_pixel_format *fmt = pixel_format(shape->color_format[i]);
        if (!fmt) {
           say(why, why_size, "colour attachment %u: pixel format %u is %s", i,
-@@ -6258,6 +6369,8 @@
+@@ -6258,6 +6392,8 @@
     render->shape = *shape;
  
     struct rwa_render_info out = { 0 };
@@ -476,7 +508,7 @@
  
     /* The fragment shader first. Its AIR -> NIR errors surface here, at creation, which
      * is the half of docs/metal.md 10.18 a driver must put in the right NSError: a link
-@@ -6265,13 +6378,15 @@
+@@ -6265,13 +6401,15 @@
      * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
      */
     struct air_constant_value *ffc;
@@ -496,7 +528,7 @@
     if (!fs) {
        say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
        goto fail;
-@@ -6302,7 +6417,7 @@
+@@ -6302,7 +6440,7 @@
      * writes depth needs a depthAttachmentPixelFormat -- so refusing is both what the API
      * says and what keeps a GPU answering.
      */
@@ -505,7 +537,7 @@
        say(why, why_size, "%s stores to [[depth]] and this pipeline has no depth attachment, "
                           "so there is nowhere for that store to go",
            render->finfo.entry_point ? render->finfo.entry_point : "the fragment function");
-@@ -6315,7 +6430,16 @@
+@@ -6315,7 +6453,16 @@
      * to end. A supplied module is translated and bound, but a vertex shader that reads
      * vertex attributes is refused, because the contract carries no layout to feed them.
      */
@@ -522,7 +554,7 @@
     if (vertex_bitcode) {
        if (vertex_size < 4) {
           say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
-@@ -6415,7 +6539,8 @@
+@@ -6415,7 +6562,8 @@
     /* Compile both stages now. A failure here is a creation failure and says so; the
      * stages are linked later, at the draw.
      */
@@ -532,7 +564,7 @@
        goto fail;
     render->fs_cso = make_stage_cso(device, fs, why, why_size);
     if (!render->fs_cso)
-@@ -6453,6 +6578,21 @@
+@@ -6453,6 +6601,21 @@
     if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
                                 &out.color_write_masks, why, why_size))
        goto fail;
@@ -554,7 +586,7 @@
     render->blend = device->pipe->create_blend_state(device->pipe, &blend);
     /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
      * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
-@@ -6670,8 +6810,11 @@
+@@ -6670,8 +6833,11 @@
  attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
                        char *why, size_t why_size)
  {
@@ -567,7 +599,7 @@
        say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
            what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
            texture_type_name(want_type));
-@@ -6686,12 +6829,15 @@
+@@ -6686,12 +6852,15 @@
     return true;
  }
  
@@ -584,7 +616,7 @@
              .u.tex.level = texture->native_base_level, .u.tex.first_layer = texture->native_base_layer,
              .u.tex.last_layer = texture->native_base_layer });
     struct pipe_surface *surface = NULL;
-@@ -6702,13 +6848,21 @@
+@@ -6702,13 +6871,21 @@
  static struct pipe_surface *
  native_render_surface_at(struct rwa_texture *texture, unsigned level, unsigned layer)
  {
@@ -607,7 +639,7 @@
  static uint64_t native_now_ns(void);
  static void native_draw_checkpoint(struct rwa_device *d,uint64_t *at,unsigned phase)
  {
-@@ -6739,11 +6893,7 @@
+@@ -6739,11 +6916,7 @@
      * state's, and a fragment shader writing a colour a different format would read back
      * as the right bits the wrong way.
      */
@@ -620,7 +652,7 @@
     /* And the depth attachment either is there or is not, on both sides. Metal requires
      * the pass's formats to be the pipeline's; a pass with a depth texture the pipeline
      * knows nothing of would be tested against state the pipeline was not compiled with,
-@@ -6752,13 +6902,6 @@
+@@ -6752,13 +6925,6 @@
      */
     unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
                                                     : render->shape.stencil_format;
@@ -634,7 +666,7 @@
     enum mesa_prim prim;
     if (!mesa_prim_from_metal(draw->primitive, &prim, why, why_size))
        return -1;
-@@ -6767,9 +6910,7 @@
+@@ -6767,9 +6933,7 @@
         * nothing and leaves every attachment as it was, which reads like a shader that
         * stored nothing rather than like a draw that never ran.
         */
@@ -645,7 +677,7 @@
     }
  
     /*
-@@ -6840,7 +6981,12 @@
+@@ -6840,7 +7004,12 @@
           return -1;
        }
        index_start = (unsigned)(draw->index_buffer_offset / index_size);
@@ -659,7 +691,7 @@
                    draw->index_buffer_offset, draw->vertex_count, index_size,
                    prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP,
                    &min_index, &max_index);
-@@ -6879,12 +7025,22 @@
+@@ -6879,12 +7048,22 @@
     const struct rwa_vertex_state *vst = &render->vstate;
     int64_t low_vertex = (int64_t)min_index + (index_size ? draw->base_vertex : 0);
     int64_t high_vertex = (int64_t)max_index + (index_size ? draw->base_vertex : 0);
@@ -685,7 +717,7 @@
        if (!s || !s->buffer) {
           say(why, why_size, "the vertex descriptor fetches from buffer index %u and "
                              "nothing is bound there (the draw covers %u stream slot%s): "
-@@ -6892,36 +7048,7 @@
+@@ -6892,36 +7071,7 @@
               draw->vertex_stream_count, draw->vertex_stream_count == 1 ? "" : "s");
           return -1;
        }
@@ -723,7 +755,7 @@
     }
  
     /* Each colour attachment: a 2D texture, made as a render target, of the format the
-@@ -6929,13 +7056,12 @@
+@@ -6929,13 +7079,12 @@
      */
     unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
     unsigned w = 0, h = 0;
@@ -741,7 +773,7 @@
        snprintf(what, sizeof(what), "colour attachment %u", i);
        if (!attachment_shape_fits(t, samples, what, why, why_size))
           return -1;
-@@ -6944,7 +7070,10 @@
+@@ -6944,7 +7093,10 @@
                              "MTLTextureUsageRenderTarget", i, t->format_name);
           return -1;
        }
@@ -753,7 +785,7 @@
           say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
                              "attachment %u is %u", i, t->shape.pixel_format, i,
               render->shape.color_format[i]);
-@@ -6958,9 +7087,10 @@
+@@ -6958,9 +7110,10 @@
        }
        unsigned tw = u_minify(t->shape.width, lv);
        unsigned th = u_minify(t->shape.height ? t->shape.height : 1, lv);
@@ -765,7 +797,7 @@
        } else {
           w = MIN2(w, tw);
           h = MIN2(h, th);
-@@ -6981,7 +7111,7 @@
+@@ -6981,7 +7134,7 @@
               t->format_name);
           return -1;
        }
@@ -774,7 +806,7 @@
           say(why, why_size, "the depth attachment is pixel format %u and the pipeline's is "
                              "%u", t->shape.pixel_format, zs_format);
           return -1;
-@@ -6992,29 +7122,46 @@
+@@ -6992,29 +7145,46 @@
                              "could be drawn into", t->format_name);
           return -1;
        }
@@ -833,7 +865,7 @@
                           why_size) != 0)
           return -1;
     }
-@@ -7032,9 +7179,11 @@
+@@ -7032,9 +7202,11 @@
      * the next driver rather than by this comment.
      */
     struct pipe_framebuffer_state fb = { .width = w, .height = h,
@@ -847,7 +879,7 @@
        surf[i] = (draw->native_color_level[i] || draw->native_color_layer[i])
           ? native_render_surface_at(draw->color[i], draw->native_color_level[i], draw->native_color_layer[i])
           : native_render_surface(draw->color[i]);
-@@ -7048,11 +7197,13 @@
+@@ -7048,11 +7220,13 @@
        fb.cbufs[i] = surf[i];
     }
     if (draw->depth) {
@@ -863,7 +895,7 @@
              pipe_surface_reference(&surf[j], NULL);
           return -1;
        }
-@@ -7062,12 +7213,8 @@
+@@ -7062,12 +7236,8 @@
        device->batch_fb.height == fb.height && device->batch_fb.samples == fb.samples &&
        device->batch_fb.nr_cbufs == fb.nr_cbufs;
     for (unsigned i=0; same && i<fb.nr_cbufs; i++)
@@ -878,7 +910,7 @@
     if (!same) {
        pipe->set_framebuffer_state(pipe, &fb);
        if(device->in_command)util_copy_framebuffer_state(&device->batch_fb,&fb);
-@@ -7125,7 +7272,7 @@
+@@ -7125,7 +7295,7 @@
     pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
        .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
                       (uint8_t)(draw->stencil_reference[1] & 0xff) } });
@@ -887,7 +919,7 @@
     pipe->bind_vs_state(pipe, render->vs_cso);
     pipe->bind_fs_state(pipe, render->fs_cso);
  
-@@ -7185,7 +7332,7 @@
+@@ -7185,7 +7355,7 @@
           }
           if (!(vst->stream_mask & (1u << k)))
              continue;
@@ -896,7 +928,7 @@
           vbs[k].buffer_offset = (unsigned)s->offset;
           pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
        }
-@@ -7206,13 +7353,13 @@
+@@ -7206,13 +7376,13 @@
     int rc = -1;
     if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                    render->frag_compare_sampler,
@@ -912,7 +944,7 @@
                    &vbound, why, why_size) != 0)
        goto unbind;
  
-@@ -7268,11 +7415,12 @@
+@@ -7268,11 +7438,12 @@
         */
        const bool strip = prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP;
        struct pipe_draw_info info = {
@@ -926,7 +958,7 @@
           .instance_count = instances,
           .start_instance = draw->base_instance,
        };
-@@ -7304,7 +7452,7 @@
+@@ -7304,7 +7475,7 @@
      * sampler state (rwa_sampler_destroy).
      */
     if (!device->in_command) pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
@@ -966,6 +998,16 @@
  };
  
  int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+--- a/tools/mesa/air/nir_air.h
++++ b/tools/mesa/air/nir_air.h
+@@ -164,6 +164,7 @@
+    unsigned argbuf_set;
+    unsigned argbuf_id;
+    unsigned native_read_bytes; /* proved constant-offset UBO extent, zero = unknown */
++   bool cube_fetch;   /* a cube map the shader reads by (x, y, side): it wants a view as a 2D array */
+ };
+ 
+ struct air_varying {
 --- a/tools/mesa/air/air_to_nir.c
 +++ b/tools/mesa/air/air_to_nir.c
 @@ -866,7 +866,14 @@
@@ -984,6 +1026,129 @@
     case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
     case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
     case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
+--- a/tools/mesa/air/air_intrinsics.c
++++ b/tools/mesa/air/air_intrinsics.c
+@@ -1530,6 +1530,25 @@
+    if (!is_float)
+       coord = nir_u2u32(&c->b, coord);
+ 
++   /* read and write name a cube's texel by (x, y), the side and, in an array, the cube: here one layer number */
++   if (!is_float && t->dim == GLSL_SAMPLER_DIM_CUBE) {
++      nir_def *part[2] = { NULL, NULL };
++      for (unsigned i = 0; i < (t->is_array ? 2 : 1); i++) {
++         if (in->num_operands <= *arg || !(part[i] = air_get_ssa(c, in->operands[(*arg)++])) ||
++             part[i]->num_components != 1) {
++            air_error(c, "intrinsic: air.%s without the side of the cube", n->part[0]);
++            return NULL;
++         }
++         part[i] = nir_u2u32(&c->b, part[i]);
++      }
++      if (coord->num_components != 2) {
++         air_error(c, "intrinsic: air.%s with a %u-component place on a side", n->part[0], coord->num_components);
++         return NULL;
++      }
++      nir_def *layer = part[1] ? nir_iadd(&c->b, nir_imul_imm(&c->b, part[1], 6), part[0]) : part[0];
++      return nir_vec3(&c->b, nir_channel(&c->b, coord, 0), nir_channel(&c->b, coord, 1), layer);
++   }
++
+    if (t->is_array) {
+       if (in->num_operands <= *arg) {
+          air_error(c, "intrinsic: air.%s without the array index its signature has",
+@@ -1563,6 +1582,25 @@
+    return coord;
+ }
+ 
++/* { the level a sample here would use, the same before the sampler's limits }; no array layer in the coordinate */
++static nir_def *
++query_level(struct air_ctx *c, const struct air_ptr *tex, const struct air_ptr *samp, const struct air_tex_name *t,
++            nir_def *coord)
++{
++   nir_tex_instr *q = nir_tex_instr_create(c->nir, 1);
++   q->op = nir_texop_lod;
++   q->sampler_dim = t->dim;
++   q->is_array = t->is_array;
++   q->dest_type = nir_type_float32;
++   q->coord_components = coord->num_components;
++   q->texture_index = tex->binding;
++   q->sampler_index = samp->binding;
++   q->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord, .src = nir_src_for_ssa(coord) };
++   nir_def_init(&q->instr, &q->def, 2, 32);
++   nir_builder_instr_insert(&c->b, &q->instr);
++   return &q->def;
++}
++
+ static bool
+ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+ {
+@@ -1690,6 +1728,7 @@
+       nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
+       if (!coord)
+          return false;
++      const nir_alu_type written_type = tex_dest_type(c, in->operands[arg]->type, n);
+       nir_def *value = air_get_ssa(c, in->operands[arg++]);
+       if (!value)
+          return false;
+@@ -1707,7 +1746,16 @@
+                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
+                       nir_imm_int(&c->b, 0),
+                       .image_dim = t.dim, .image_array = t.is_array,
+-                      .src_type = dest_type);
++                      .src_type = written_type);
++      return true;
++   }
++
++   if (!strcmp(t.op, "lod")) {   /* float calculate_(un)clamped_lod(texture, sampler, coordinate, ...) */
++      nir_def *at = in->num_operands > arg ? air_get_ssa(c, in->operands[arg]) : NULL;
++      if (!at || c->nir->info.stage != MESA_SHADER_FRAGMENT)
++         return air_error(c, "intrinsic: air.%s outside a fragment shader", n->part[0]);
++      nir_def *r = nir_channel(&c->b, query_level(c, &tex, &samp, &t, at), !strncmp(n->part[0], "calculate_unclamped", 19));
++      air_set(c, &in->base, air_val_ssa(c, nir_f2fN(&c->b, r, dest_bits)));
+       return true;
+    }
+ 
+@@ -1864,6 +1912,17 @@
+       } else {
+          bool level_is_zero = nir_src_is_const(nir_src_for_ssa(level)) &&
+                               nir_src_as_float(nir_src_for_ssa(level)) == 0.0;
++         /* min_lod_clamp: ir3 has no such source, so the level is worked out here and given */
++         if (!(nir_src_is_const(nir_src_for_ssa(min_lod)) && nir_src_as_float(nir_src_for_ssa(min_lod)) == 0.0)) {
++            nir_def *lowest = nir_f2f32(&c->b, min_lod), *own = nir_f2f32(&c->b, level);
++            if (!is_level && c->nir->info.stage == MESA_SHADER_FRAGMENT) {
++               nir_def *place = nir_trim_vector(&c->b, coord, ncoord - (t.is_array ? 1 : 0));
++               own = nir_fadd(&c->b, own, nir_channel(&c->b, query_level(c, &tex, &samp, &t, place), 1));
++            }
++            level = nir_fmax(&c->b, own, lowest);
++            min_lod = nir_imm_float(&c->b, 0.0);
++            is_level = 1;
++         }
+          if (is_level) {
+             op = nir_texop_txl;
+             srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_lod,
+@@ -1879,8 +1938,7 @@
+ 
+       if (!(nir_src_is_const(nir_src_for_ssa(min_lod)) &&
+             nir_src_as_float(nir_src_for_ssa(min_lod)) == 0.0))
+-         srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_min_lod,
+-                                       .src = nir_src_for_ssa(min_lod) };
++         return air_error(c, "intrinsic: air.%s with gradients and a lowest level (not served)", n->part[0]);
+    } else if (!strcmp(t.op, "gather")) {
+       uint64_t has_offset = 0;
+       nir_def *offset = NULL;
+@@ -1918,6 +1976,14 @@
+    tex_instr->op = op;
+    tex_instr->sampler_dim = t.dim;
+    tex_instr->is_array = t.is_array;
++   if (t.dim == GLSL_SAMPLER_DIM_CUBE && op == nir_texop_txf) {
++      tex_instr->sampler_dim = GLSL_SAMPLER_DIM_2D;
++      tex_instr->is_array = true;
++      ncoord = 3;
++      for (unsigned i = 0; i < c->info->num_resources; i++)
++         if (c->info->resources[i].kind == AIR_RESOURCE_TEXTURE && c->info->resources[i].index == tex.binding)
++            c->info->resources[i].cube_fetch = true;
++   }
+    /* is_new_style_shadow because Metal's sample_compare returns ONE value, which the
+     * declaration says too -- air.sample_compare_depth_2d.f32 returns { float, i8 }, not
+     * { <4 x float>, i8 } the way a colour sample does. NIR's old-style shadow
 --- a/userland/src/redwoodmetal.m
 +++ b/userland/src/redwoodmetal.m
 @@ -216,7 +216,7 @@

@@ -307,9 +307,30 @@ static void t_compute(void)
    struct rwa_compute *c = rwa_compute_create(dev, k, kn, "k_image", &ci, why, sizeof why); NEED(c); const unsigned g[3] = { 4, 4, 1 }, s[3] = { 4, 4, 1 }; NEED(rwa_dispatch(c, &(struct rwa_bindings){ .textures = &t, .texture_count = 1 }, g, s, why, sizeof why) == 0); is4(t, 15, 0, 255, 0, 128, "image written by a kernel"); is4(t, 3, 12, 51, 204, 128, "image written by a kernel");
 }
 
+static struct rwa_compute *kernel(const char *name)
+{
+   const void *k; size_t n; struct rwa_compute_info info; return code(name, &k, &n) ? rwa_compute_create(dev, k, n, name, &info, why, sizeof why) : NULL;
+}
+static void t_cube(void)
+{  /* a cube map written and read by (x, y, side), as WebGL's mipmap maker does */
+   struct rwa_texture *t = rwa_texture_create(dev, &(struct rwa_texture_shape){ .pixel_format = RGBA8, .type = TCUBE, .width = 8, .height = 8, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3 }, why, sizeof why); struct rwa_compute *w = kernel("k_cube"), *r = kernel("k_cube_read"); NEED(t && w && r);
+   const unsigned one[3] = { 1, 1, 1 }, s[3] = { 8, 8, 1 }, line[3] = { 8, 1, 1 }; NEED(rwa_dispatch(w, &(struct rwa_bindings){ .textures = &t, .texture_count = 1 }, one, s, why, sizeof why) == 0);
+   for (unsigned side = 0; side < 6; side++) { uint8_t c[4] = { 0 }; NEED(px(t, 0, side, 5, 2, c)); if (abs(c[0] - (int)(side * 51)) > 2 || abs(c[1] - 182) > 2 || abs(c[2] - 73) > 2) bad("side %u: %u %u %u", side, c[0], c[1], c[2]); }
+   struct rwa_buffer *o = buf(NULL, 256); NEED(o); NEED(rwa_dispatch(r, &(struct rwa_bindings){ .buffers = &o, .buffer_count = 1, .textures = &t, .texture_count = 1 }, one, line, why, sizeof why) == 0 && rwa_finish(dev, why, sizeof why) == 0); const float *f = rwa_buffer_map(o);
+   for (unsigned i = 0; i < 8; i++) if (fabsf(f[4 * i] - (i % 6) / 5.f) > .01f || fabsf(f[4 * i + 1] - i / 7.f) > .01f || fabsf(f[4 * i + 2] - (7 - i) / 7.f) > .01f) bad("read %u: %.2f %.2f %.2f", i, f[4 * i], f[4 * i + 1], f[4 * i + 2]);
+   struct rwa_texture *t2 = rwa_texture_create(dev, &(struct rwa_texture_shape){ .pixel_format = RGBA8, .type = T2D, .width = W, .height = W, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3 }, why, sizeof why); struct rwa_compute *n = kernel("k_image16"); NEED(t2 && n); const unsigned g[3] = { 4, 4, 1 }, q[3] = { 4, 4, 1 };
+   NEED(rwa_dispatch(n, &(struct rwa_bindings){ .textures = &t2, .texture_count = 1 }, g, q, why, sizeof why) == 0); is4(t2, 15, 0, 255, 0, 128, "written with a 16-bit place");
+}
+static void t_levels(void)
+{  /* 64 texels on 16 pixels are level 2 */
+   struct rwa_texture *s = tex(RGBA8, T2D, 64, 0, 0, 7), *t = tex(RGBA8, T2D, W, 0, 0, 0); struct rwa_render *p = pipe1("v_buffer", "f_min_lod"), *q = pipe1("v_buffer", "f_which_lod"); NEED(s && t && p && q); static uint8_t c[64 * 64 * 4]; for (unsigned l = 0; l < 7; l++) { memset(c, 30 * (int)l, sizeof c); NEED(rwa_texture_write(s, l, 0, NULL, NULL, c, (64 >> l) * 4, why, sizeof why) == 0); }
+   for (unsigned l = 0; l < 5; l += 4) { struct rwa_buffer *lb = buf(NULL, 256); NEED(lb); *(float *)rwa_buffer_map(lb) = (float)l; struct D x = { .vb = { full(0), uni(1, 1, 1, 1) }, .fb = { lb }, .ft = { s }, .fs = { smp(0, 0, 0, 0) } }; DRAW(p, x, t, 3, 3); is4(t, 8, 8, l ? 120 : 60, l ? 120 : 60, l ? 120 : 60, l ? "level 4 at least" : "no limit"); }
+   struct D y = { .vb = { full(0), uni(1, 1, 1, 1) }, .ft = { s }, .fs = { smp(0, 0, 0, 0) } }; DRAW(q, y, t, 3, 3); is4(t, 8, 8, 128, 191, 0, "the level asked for");
+}
+
 static const struct { const char *name; void (*run)(void); } tests[] = {
    { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
-   { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "visibility", t_visibility }, { "compute", t_compute },
+   { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
 };
 int main(int n, char **a)
 {

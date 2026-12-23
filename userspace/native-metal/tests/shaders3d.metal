@@ -85,3 +85,16 @@ kernel void k_group(device uint *out [[buffer(0)]], threadgroup uint *tg [[threa
     tg[i] = i; threadgroup_barrier(mem_flags::mem_threadgroup);
     if (i == 0) { uint s = 0; for (uint k = 0; k < size.x; k++) s += tg[k]; out[g.x] = s; }
 }
+kernel void k_cube(texturecube<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
+    for (uint side = 0; side < 6; side++) t.write(float4(float(side) / 5.0, float(p.x) / 7.0, float(p.y) / 7.0, 1), p, side);
+}
+kernel void k_cube_read(texturecube<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = t.read(uint2(i, 7 - i), i % 6);
+}
+fragment float4 f_min_lod(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float &l [[buffer(0)]]) {
+    return t.sample(s, in.uv, min_lod_clamp(l));
+}
+fragment float4 f_which_lod(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(t.calculate_clamped_lod(s, in.uv) / 4.0, (t.calculate_unclamped_lod(s, in.uv) + 4.0) / 8.0, 0, 1);
+}
+kernel void k_image16(texture2d<float, access::write> t [[texture(0)]], ushort2 p [[thread_position_in_grid]]) { t.write(float4(float(p.x) / 15.0, float(p.y) / 15.0, 0.5, 1), p); }
