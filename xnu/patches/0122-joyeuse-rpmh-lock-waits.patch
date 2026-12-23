@@ -1,0 +1,137 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: wait for the power controller's lock
+
+The GPU's and Bluetooth's starts met now and then: the second got EBUSY and gave up, once leaving iOS without GPU.
+
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 4d4783b..1550c87 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -81,6 +81,23 @@ static unsigned rh_lock;
+ static bool rh_poisoned;
+ static bool rh_touch_ready; /* protected by rh_lock; ARC reads run after L11C */
+ 
++/*
++ * joyeuse: takes the lock; true = still taken after 500 ms. Giving up at once lost the GPU for the whole session when
++ * the Bluetooth rails were switched on in the same moment.
++ */
++static bool
++rh_busy(void)
++{
++	for (unsigned tries = 0; __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE); tries++) {
++		if (tries >= 500) {
++			printf("SWEET RPMH: lock busy for 500 ms\n");
++			return true;
++		}
++		delay(1000);
++	}
++	return false;
++}
++
+ /* joyeuse with the Novatek panel: sweettouch=0, the L11C vote never comes and nothing has to wait for it */
+ static bool
+ rh_touch_settled(void)
+@@ -505,7 +522,7 @@ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ 		return EINVAL;
+ 	}
+ 	printf("SWEET RPMH: request accepted; acquiring lock\n");
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		printf("SWEET RPMH: lock busy\n");
+ 		return EBUSY;
+ 	}
+@@ -558,11 +575,8 @@ sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable)
+ 		printf("SWEET RPMH: BT rail vote %s %u mV %s refused\n", res ? res : "(null)", mv, enable ? "on" : "off");
+ 		return EPERM;
+ 	}
+-	for (unsigned tries = 0; __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE); tries++) {
+-		if (tries >= 200) {
+-			return EBUSY;
+-		}
+-		delay(1000);
++	if (rh_busy()) {
++		return EBUSY;
+ 	}
+ 	int error = EIO;
+ 	struct rh_res found = {0};
+@@ -600,7 +614,7 @@ sweet_rpmh_arc_probe(const char *res)
+ 	if (!rh_arc_name(res) && (!res || strcmp(res, "xo.lvl"))) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -636,7 +650,7 @@ sweet_rpmh_adreno_votes(uint32_t *gpu, uint32_t *gmu)
+ {
+  if (!gpu || !gmu) return EINVAL;
+  *gpu = *gmu = 0;
+- if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++ if (rh_busy()) return EBUSY;
+  const char *names[] = {"gfx.lvl", "cx.lvl", "mx.lvl"};
+  const uint32_t address[] = {0x30050, 0x30000, 0x30010};
+  uint32_t levels[3][RH_ARC_MAX_LEVELS] = {{0}};
+@@ -677,7 +691,7 @@ sweet_rpmh_adreno_level_vote(unsigned level, uint32_t *vote, unsigned *mx_level)
+ {
+  if (!vote || !mx_level || !level) return EINVAL;
+  *vote = 0; *mx_level = 0;
+- if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++ if (rh_busy()) return EBUSY;
+  const char *names[] = {"gfx.lvl", "mx.lvl"};
+  const uint32_t address[] = {0x30050, 0x30010};
+  uint32_t levels[2][RH_ARC_MAX_LEVELS] = {{0}};
+@@ -745,7 +759,7 @@ sweet_rpmh_arc_read(const char *res)
+ 	if (!rh_arc_name(res)) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -791,7 +805,7 @@ sweet_rpmh_arc_require(const char *res, unsigned minimum)
+ {
+ 	if (!rh_arc_name(res) || minimum <= 1)
+ 		return EINVAL;
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE))
++	if (rh_busy())
+ 		return EBUSY;
+ 	int error = EIO;
+ 	struct rh_res found = {0};
+@@ -863,7 +877,7 @@ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uin
+ 			return EPERM;
+ 		}
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -907,7 +921,7 @@ sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ 	if (!res || (strcmp(res, "SN15") && strcmp(res, "CN0")) || x > 16 || y > 16 || (!x && !y)) {
+ 		return EPERM;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -943,7 +957,7 @@ sweet_rpmh_arc_raise(const char *res, unsigned target_vlvl)
+ 	if (!res || (strcmp(res, "gfx.lvl") && strcmp(res, "mx.lvl")) || target_vlvl == 0) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -1035,7 +1049,7 @@ rh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ 	if (x > 0x3fffu || y > 0x3fffu || (!x && !y)) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (rh_busy()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
