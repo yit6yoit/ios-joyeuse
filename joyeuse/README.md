@@ -1,0 +1,70 @@
+# iOS 16.7.16 on the Redmi Note 9 Pro
+
+Runs Apple's real iPhone X system files (iOS 16.7.16, build 20H392, the newest iOS for the iPhone X)
+directly on the phone. No Android underneath, no emulator: Apple's open-source XNU kernel is patched for
+the Snapdragon 720G and boots from the normal Xiaomi bootloader.
+
+It is built on the community ports [olaffx/ios-miatoll](https://github.com/olaffx/ios-miatoll) and
+xolizervlad-ctrl/ios16-joyeuse; our own changes (kernel patches 0101 and up, services, tools) are in `port/`,
+branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
+
+## What works (23 December 2026)
+
+| Works | Not yet |
+| --- | --- |
+| Graphics on the phone's GPU: lists 57 fps, Notification Centre 50, Control Centre 45 | Calls, SMS, mobile data (the modem starts, iOS has no phone service) |
+| Touch, gestures, buttons, screenshots, rotation, haptics, brightness, auto-lock | Camera, flashlight, Face ID, fingerprint, GPS, NFC |
+| Wi-Fi finds networks (joining needs the password: untested), Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
+| Speaker, sound engine, motion sensors | Headphones, microphone: untested |
+| Battery level, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
+| About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store and Apple ID: untested without internet |
+| Video, H.264 and HEVC at full speed; Safari with fast JavaScript and video, scrolling at 48-59 fps | WebGL in Safari, games that compile their shaders while running |
+
+Apple's security is mostly off, so keep nothing personal on it, and it is not a phone to rely on for emergency calls.
+Apple's own update services are switched off on purpose: an update would destroy the installation.
+
+## Phone requirements
+
+`joyeuse` (global Redmi Note 9 Pro), 6 GB RAM, **unlocked bootloader**, Tianma panel with Novatek touch (this phone).
+
+## Steps
+
+```sh
+# PC only, no phone needed
+scripts/host-setup.sh                                  # build tools (sudo)
+python3 scripts/fetch-ipsw.py                          # Apple's firmware
+work/venv/bin/python scripts/prepare-ipsw.py           # verify + unpack it
+scripts/build-root.sh                                  # iOS system image (sudo)
+scripts/build-boot.sh                                  # iOS boot image
+
+# Phone in fastboot (Power + Volume Down)
+fastboot devices                                       # find its serial
+scripts/phone.sh enroll SERIAL
+scripts/phone.sh restore-dtbo                          # postmarketOS erases this partition
+
+# Phone in OrangeFox (Power + Volume Up)
+scripts/phone.sh enroll SERIAL                         # again: now checks RAM and touch panel
+scripts/phone.sh backup                                # then copy work/phone/backup somewhere safe
+
+# Back in fastboot. This erases postmarketOS and everything else in userdata
+scripts/phone.sh flash-root work/out/ios16-root.simg
+scripts/phone.sh boot work/out/ios-boot-8core.img      # run this for every iOS start
+
+# GPU, Wi-Fi, sound and so on: kernel from port/ branch "gpu", then the files iOS needs, with iOS running on USB
+scripts/build-boot.sh 8 KERNEL --gpu --wifi --sound --bt --usb --name ios
+scripts/phone.sh boot work/out/ios.img
+scripts/ios-install.sh                                 # lists its parts: base, metal, wifi, sound, bluetooth ...
+python3 -I scripts/dsc-patch.py apply                  # two one-instruction fixes in Apple's library cache
+
+# Useful while it runs
+scripts/usb.py screen a.png                            # picture of the screen; also tap, swipe, key, put, get
+scripts/ios-ssh.sh                                     # shell on the phone
+```
+
+**Black screen or hang:** hold Power + Volume Down, boot recovery, run `scripts/phone.sh log boot.txt`.
+Then try `scripts/build-boot.sh 1` for a single-core image.
+
+**Leaving iOS:** install any ROM for `miatoll` from OrangeFox. For postmarketOS, reflash its images and
+follow its guide again (it erases `dtbo` and puts U-Boot in `boot`).
+
+Never share `work/phone/` (it holds your phone's IMEI calibration) or the built images (Apple's files).
