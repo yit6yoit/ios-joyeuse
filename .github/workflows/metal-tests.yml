@@ -1,0 +1,23 @@
+# Compiles the 3D test shaders of userspace/native-metal/tests with Apple's compiler; nothing else.
+name: metal-tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [gpu-next]
+    paths: ['userspace/native-metal/tests/shaders3d.metal', '.github/workflows/metal-tests.yml']
+permissions:
+  contents: read
+jobs:
+  shaders:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p out && cd out
+          xcrun -sdk iphoneos metal -std=ios-metal2.4 -mios-version-min=16.0 -Wall -o shaders3d.metallib ../userspace/native-metal/tests/shaders3d.metal
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-tests
+          path: out/
