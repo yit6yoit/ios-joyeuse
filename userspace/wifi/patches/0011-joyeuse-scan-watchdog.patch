@@ -1,0 +1,85 @@
+joyeuse: a lost "scan done" no longer keeps iOS without Wi-Fi
+
+Seen once in about 25 starts: the first scan started, four networks were heard, then nothing. scanning stayed 1 for
+ever, so no further scan was sent, wland never said hello to the kernel and iOS had no en0 ("Wi-Fi" greyed out).
+A scan without an end after 8 s (25 s while joined) is stopped and repeated; the third loss in a row counts as done.
+
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index 940abc4..219c595 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -781,6 +781,8 @@ static int display_lit(uint64_t now)
+ 	return lit;
+ }
+ static int scan_started, scanning;
++static uint64_t scan_sent_ms;		/* joyeuse 0011 */
++static unsigned scans_lost, scan_ce_rx;
+ static uint64_t next_scan_ms;
+ static int scan_asked;
+ 
+@@ -853,6 +855,10 @@ static int scan_send_start(void)
+ 	c = put_tlv(p, TAG_ARRAY_FIXED_STRUCT, 8);	/* bssid: broadcast */
+ 	memset(c, 0xff, 6);
+ 	p = put_tlv(c + 8, TAG_ARRAY_BYTE, 0);
++	scan_sent_ms = link_ms();
++	scan_ce_rx = 0;
++	for (unsigned i = 0; i < CE_COUNT; i++)
++		scan_ce_rx += (unsigned)ce[i].rx;
+ 	return wmi_send(CMD_START_SCAN, m, (uint32_t)(p - m));
+ }
+ 
+@@ -996,6 +1002,7 @@ static void scan_event(const uint8_t *t, uint32_t len)
+ 		LOG("scan: STARTED");
+ 	if (e[0] == 0x002 || e[0] == 0x040 || e[0] == 0x010) {
+ 		scanning = 0;
++		scans_lost = 0;
+ 		scans++;
+ 		LOG("*** scan %u done (event %#x): %u networks, %u beacons/probe responses ***", scans, e[0], nbss,
+ 		    scan_frames);
+@@ -2225,6 +2232,38 @@ int radio_start(void)
+ 	return 0;
+ }
+ 
++/*
++ * joyeuse 0011: a scan whose "done" never comes (seen once at start: STARTED, four networks, then nothing) left
++ * scanning = 1 for ever: no other scan, no hello, no en0 for iOS. Now it is stopped (WMI_STOP_SCAN: ath10k
++ * wmi_stop_scan_cmd {req id, scan id, stop one, vdev}) and asked for again; the third loss in a row counts as done, so
++ * iOS gets en0 and the networks heard so far.
++ */
++static void scan_watch(uint64_t now)
++{
++	if (!scanning || !scan_sent_ms || now - scan_sent_ms < (s_state == S_UP ? 25000 : 8000))
++		return;
++	uint8_t m[4 + 16], *q = put_tlv(m, TAG_START_SCAN_CMD + 1, 16);
++	unsigned rx = 0;
++	for (unsigned i = 0; i < CE_COUNT; i++)
++		rx += (unsigned)ce[i].rx;
++	q = put32(q, 0xa000 | 1);
++	q = put32(q, 0xa000 | (scans + 1));
++	q = put32(q, 0);
++	put32(q, 0);
++	int r = wmi_send(0x3002, m, sizeof(m));
++	scans_lost++;
++	LOG("scan: no end after %llu ms (%u messages from the radio meanwhile), stop -> %d, loss %u",
++	    (unsigned long long)(now - scan_sent_ms), rx - scan_ce_rx, r, scans_lost);
++	scanning = 0;
++	if (scans_lost % 3) {
++		next_scan_ms = now + 300;
++	} else {
++		scans++;
++		last_scan_end_ms = now;
++		next_scan_ms = now + 10000;
++	}
++}
++
+ void radio_poll(void)
+ {
+ 	static uint64_t last;
+@@ -2245,6 +2284,7 @@ void radio_poll(void)
+ 		LOG("ce: no HTC READY in 5 s; rri ce1 %08x ce2 %08x, ce2 DRRI %u DR_WR %u, rx %u/%u",
+ 		    rri[1], rri[2], ce_rd(2, CUR_DRRI), ce_rd(2, DR_WR_IDX), ce[1].rx, ce[2].rx);
+ 	}
++	scan_watch(now);
+ 	/*
+ 	 * sweet 0020: not joined and the display on: scan every 20 s, so the list a scan request gets at once
+ 	 * (bridge.c 0019) is never older than ~25 s. Nothing while the display is off (battery).
