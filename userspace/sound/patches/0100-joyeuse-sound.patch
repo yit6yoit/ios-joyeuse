@@ -170,7 +170,7 @@ index 16ef3e9..bafd337 100644
  		snprintf(p, sizeof(p), FW_DIR "/%s", base ? base + 1 : rest);
  		for (char *c = p + strlen(FW_DIR) + 1; *c; c++)
 diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
-index b9f874e..c3ff2a5 100644
+index b9f874e..bce5330 100644
 --- a/phone/wifi/wland.c
 +++ b/phone/wifi/wland.c
 @@ -49,7 +49,7 @@
@@ -496,3 +496,14 @@ index b9f874e..c3ff2a5 100644
  	link_idle = adsp_idle;
  	/*
  	 * 0009: the order 0008 showed: PAS reset returns first, the ADSP's GLINK transport (its rx fifo, SMEM 480) comes
+@@ -1937,6 +1968,10 @@ int main(int argc, char **argv)
+ 				putchar(b[k] >= 32 && b[k] < 127 ? b[k] : '.');
+ 			printf("\n");
+ 		}
++	} else if (!strcmp(c, "peek") && argc > 2) {	/* peek ADDRESS [COUNT]: 32-bit registers */
++		uint64_t pa = strtoull(argv[2], NULL, 0);
++		for (int i = 0, n = argc > 3 ? atoi(argv[3]) : 1; i < n; i++)
++			printf("%llx: %08x\n", (unsigned long long)(pa + 4 * (unsigned)i), rd32(pa + 4 * (unsigned)i));
+ 	} else if (!strcmp(c, "net")) {
+ 		return net(argc > 2 ? (unsigned)atoi(argv[2]) : 10) ? 1 : 0;
+ 	} else if (!strcmp(c, "auto")) {
