@@ -1,0 +1,497 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: audio DSP addresses, tertiary MI2S, TAS2562, high-pass
+
+SM7125 instead of SM7150: DSP memory at 0x91100000, IPC bits 8 and 10, SMMU
+streams 0x1001-0x1005. One TAS2562 on the tertiary MI2S port; an amplifier
+fault is retried instead of ending the DSP session; bass below 250 Hz is cut,
+as the stock speaker protection does not run. The pd-mapper counted its
+answers from an uninitialised byte.
+
+diff --git a/phone/wifi/adsp_smmu.c b/phone/wifi/adsp_smmu.c
+index 57e3ceb..0bc5e3a 100644
+--- a/phone/wifi/adsp_smmu.c
++++ b/phone/wifi/adsp_smmu.c
+@@ -6,11 +6,11 @@
+ #include "pmem.h"
+ 
+ #define RPC_IOVA	0x80000000ull
+-#define RPC_ALIAS	(3ull << 32)	/* the DSP's stream bits 3 (0x1b23) */
+-#define RPC_SID		0x1b23
++#define RPC_ALIAS	(3ull << 32)	/* the DSP's stream bits 3 (0x1003 on SM7125) */
++#define RPC_SID		0x1003
+ 
+-/* audio-ion, the fastrpc compute cbs (0x1b24-0x1b28) and usb-audio: translation off, as on the reference. */
+-static const uint16_t id_sids[] = { 0x1b21, 0x1b24, 0x1b25, 0x1b26, 0x1b27, 0x1b28, 0x1b2f };
++/* audio-ion, the fastrpc compute cbs (0x1004, 0x1005): translation off, as on the reference. */
++static const uint16_t id_sids[] = { 0x1001, 0x1004, 0x1005 };
+ 
+ int adsp_smmu_setup(uint64_t *pa, uint64_t *dsp)
+ {
+diff --git a/phone/wifi/adspedge.c b/phone/wifi/adspedge.c
+index c8d19dc..cc5bdbb 100644
+--- a/phone/wifi/adspedge.c
++++ b/phone/wifi/adspedge.c
+@@ -335,7 +335,7 @@ static int pump_one(void)
+ 
+ int adspedge_open(unsigned timeout_ms)
+ {
+-	glink_edge(SMEM_HOST_ADSP, 24);
++	glink_edge(SMEM_HOST_ADSP, 8);
+ 	uint64_t t0 = link_ms();
+ 	while (!glink_remote_ready()) {
+ 		if (link_ms() - t0 >= timeout_ms) {
+diff --git a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
+index 8e30bfd..d9adb47 100644
+--- a/phone/wifi/pdmapper.c
++++ b/phone/wifi/pdmapper.c
+@@ -15,6 +15,7 @@
+ 
+ static const struct { const char *service, *domain; uint32_t instance; } db[] = {
+ 	{ "tms/servreg", "msm/modem/root_pd", 180 },
++	{ "tms/pdr_enabled", "msm/modem/root_pd", 180 },	/* joyeuse */
+ 	{ "gps/gps_service", "msm/modem/root_pd", 180 },
+ 	{ "kernel/elf_loader", "msm/modem/wlan_pd", 180 },
+ 	{ "tms/servreg", "msm/modem/wlan_pd", 180 },
+@@ -60,7 +61,7 @@ void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ 			memcpy(name, p, l < 79 ? l : 79);
+ 		qmi_get_u32(&m, 0x10, &offset);
+ 		/* domain_list[]: u8 count, then { u8 len + name, u32 instance, u8 valid, u32 data } */
+-		uint8_t list[512];
++		uint8_t list[512] = { 0 };	/* list[0] counts the domains */
+ 		size_t o = 1;
+ 		uint16_t total = 0;
+ 		for (unsigned i = 0; i < sizeof(db) / sizeof(db[0]); i++) {
+diff --git a/phone/wifi/smem.h b/phone/wifi/smem.h
+index e711f43..4af6cc1 100644
+--- a/phone/wifi/smem.h
++++ b/phone/wifi/smem.h
+@@ -3,7 +3,7 @@
+ #define SMEM_H
+ #include <stdint.h>
+ 
+-#define SMEM_BASE	0x86000000ull	/* smem_mem, sm8150 */
++#define SMEM_BASE	0x80900000ull	/* joyeuse DT smem@80900000 */
+ #define SMEM_SIZE	0x200000ull
+ #define SMEM_HOST_APPS	0
+ #define SMEM_HOST_MODEM	1
+diff --git a/phone/wifi/sweet_apr.h b/phone/wifi/sweet_apr.h
+index 6c78efd..e88e3cf 100644
+--- a/phone/wifi/sweet_apr.h
++++ b/phone/wifi/sweet_apr.h
+@@ -50,17 +50,17 @@
+ #define AFE_PARAM_ID_I2S_CONFIG           0x0001020Du
+ #define AFE_MODULE_CLOCK_SET              0x0001028Fu
+ #define AFE_PARAM_ID_CLOCK_SET            0x00010290u
+-#define AFE_PORT_ID_PRIMARY_MI2S_RX       0x1000u
+-#define AFE_PORT_ID_PRIMARY_MI2S_TX       0x1001u
+-/* q6audio_get_port_index(AFE_PORT_ID_PRIMARY_MI2S_RX): the AFE service commands carry this as their APR token. */
+-#define AFE_PORT_INDEX_PRIMARY_MI2S_RX    40u
++#define AFE_PORT_ID_TERTIARY_MI2S_RX      0x1004u
++#define AFE_PORT_ID_TERTIARY_MI2S_TX      0x1005u
++/* q6audio_get_port_index(AFE_PORT_ID_TERTIARY_MI2S_RX): the AFE service commands carry this as their APR token. */
++#define AFE_PORT_INDEX_TERTIARY_MI2S_RX   38u
+ #define AFE_PORT_ID_RX_CODEC_DMA_RX_0     0xB030u
+ #define AFE_PORT_ID_TX_CODEC_DMA_TX_3     0xB037u
+ #define AFE_PORT_I2S_SD0                  1u
+ #define AFE_PORT_I2S_SD1                  2u
+ #define AFE_PORT_I2S_MONO                 0u
+ #define AFE_PORT_I2S_STEREO               1u
+-#define Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT  0x100u
++#define Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT  0x104u
+ #define Q6AFE_LPASS_CLK_ATTRIBUTE_COUPLE_NO 1u
+ 
+ /* CVD (MVM / CVS / CVP) */
+@@ -132,7 +132,7 @@ enum sweet_voice_step {
+ struct sweet_voice {
+     enum sweet_voice_step step;
+     uint16_t src_port;              /* our APR client port for the voice session */
+-    uint16_t tx_port, rx_port;      /* AFE ports, e.g. TX_CODEC_DMA_TX_3 and PRIMARY_MI2S_RX */
++    uint16_t tx_port, rx_port;      /* AFE ports, e.g. TX_CODEC_DMA_TX_3 and TERTIARY_MI2S_RX */
+     uint16_t mvm_handle, cvs_handle, cvp_handle;
+     uint32_t token;                 /* incremented per command */
+     uint32_t last_opcode, last_status;
+diff --git a/phone/wifi/sweet_pcm.c b/phone/wifi/sweet_pcm.c
+index 0e933e6..28b0dd6 100644
+--- a/phone/wifi/sweet_pcm.c
++++ b/phone/wifi/sweet_pcm.c
+@@ -50,8 +50,8 @@ void sweet_pcm_poll(struct sweet_pcm *s,uint64_t now)
+ static size_t pack(struct sweet_pcm *s,uint8_t *out,size_t cap,uint64_t now,uint8_t svc,uint16_t dest,uint32_t op,uint8_t *p,uint16_t len)
+ {
+     uint16_t src=svc==ASM?dest:0;
+-    if(svc==ADM && (op==ADM_OPEN || op==ADM_CLOSE))src=AFE_PORT_ID_PRIMARY_MI2S_RX;
+-    uint32_t token=svc==ADM && op==ADM_OPEN?((AFE_PORT_INDEX_PRIMARY_MI2S_RX<<16)|s->adm_default):s->token+1;
++    if(svc==ADM && (op==ADM_OPEN || op==ADM_CLOSE))src=AFE_PORT_ID_TERTIARY_MI2S_RX;
++    uint32_t token=svc==ADM && op==ADM_OPEN?((AFE_PORT_INDEX_TERTIARY_MI2S_RX<<16)|s->adm_default):s->token+1;
+     size_t n=sweet_apr_pack(out,cap,APR_MSG_TYPE_SEQ_CMD,svc,src,dest,token,op,p,len);
+     if(n){s->token=token;s->waiting=1;s->pending_op=op;s->deadline=now+3000;}
+     return n;
+@@ -65,9 +65,9 @@ size_t sweet_pcm_next(struct sweet_pcm *s,uint8_t *out,size_t cap,uint64_t now)
+         p16(p,3);p16(p+2,1);p32(p+8,s->dsp);p32(p+12,s->dsp>>32);p32(p+16,SWEET_PCM_MAP_BYTES);
+         return pack(s,out,cap,now,ASM,0,MAP,p,20);
+     case P_ADM:
+-        p16(p+2,1);p16(p+4,AFE_PORT_ID_PRIMARY_MI2S_RX);p16(p+6,0xffff);p32(p+8,s->adm_default?0x10314:0x10312);
++        p16(p+2,1);p16(p+4,AFE_PORT_ID_TERTIARY_MI2S_RX);p16(p+6,0xffff);p32(p+8,s->adm_default?0x10314:0x10312);
+         p16(p+12,2);p16(p+14,16);p32(p+16,48000);p[20]=1;p[21]=2;
+-        return pack(s,out,cap,now,ADM,AFE_PORT_ID_PRIMARY_MI2S_RX,ADM_OPEN,p,28);
++        return pack(s,out,cap,now,ADM,AFE_PORT_ID_TERTIARY_MI2S_RX,ADM_OPEN,p,28);
+     case P_OPEN:
+         p16(p+6,16);p32(p+8,0x10c68);p32(p+12,0x10da5);
+         return pack(s,out,cap,now,ASM,STREAM,OPEN,p,16);
+@@ -111,7 +111,7 @@ int sweet_pcm_receive(struct sweet_pcm *s,const uint8_t *packet,size_t n)
+     if(!s->waiting || m.token!=s->token)return 0;
+     unsigned svc=s->step==P_ADM || s->step==P_ROUTE || s->step==P_ADM_CLOSE?ADM:ASM;
+     uint16_t port=svc==ASM && s->step!=P_MAP && s->step!=P_UNMAP?STREAM:0;
+-    if(s->step==P_ADM || s->step==P_ADM_CLOSE)port=AFE_PORT_ID_PRIMARY_MI2S_RX;
++    if(s->step==P_ADM || s->step==P_ADM_CLOSE)port=AFE_PORT_ID_TERTIARY_MI2S_RX;
+     if(m.src_svc!=svc || m.dest_svc!=svc || m.dest_port!=port)return 0;
+     uint32_t status=0,op=0;
+     if(m.opcode==MAP_RSP && s->step==P_MAP){
+diff --git a/phone/wifi/tftp.c b/phone/wifi/tftp.c
+index 16ef3e9..bafd337 100644
+--- a/phone/wifi/tftp.c
++++ b/phone/wifi/tftp.c
+@@ -15,7 +15,6 @@
+ #include "link.h"
+ #include "tftp.h"
+ 
+-#define RO_PREFIX	"/readonly/firmware/image/"
+ #define RW_PREFIX	"/readwrite/"
+ #define FW_DIR		"/var/local/fw/modem"
+ #define RW_DIR		"/var/local/fw/rw"
+@@ -98,8 +97,8 @@ static void send_window(int i, uint32_t acked)
+ static int open_path(const char *path, int write)
+ {
+ 	char p[256];
+-	if (!strncmp(path, RO_PREFIX, strlen(RO_PREFIX))) {
+-		const char *rest = path + strlen(RO_PREFIX);
++	if (!strncmp(path, "/readonly/", 10)) {		/* firmware/image/, vendor/firmware/, vendor/firmware_mnt/image/ */
++		const char *rest = path + 10;
+ 		const char *base = strrchr(rest, '/');
+ 		snprintf(p, sizeof(p), FW_DIR "/%s", base ? base + 1 : rest);
+ 		for (char *c = p + strlen(FW_DIR) + 1; *c; c++)
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index b9f874e..aae7731 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -49,7 +49,7 @@
+ #include "sweet_pcm.h"
+ #include "sweet_pcm_levels.h"
+ #include "sweet_pcm_fifo.h"
+-#include "sweet_aw2032.h"
++#include <math.h>
+ #include "sweet_amp_ctl.h"
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+@@ -609,8 +609,8 @@ static int ipa_fw_load(void)
+  * docs/audio-plan.md); the GLINK "lpass" edge and APR come next.
+  */
+ #define PAS_ADSP	1
+-#define ADSP_PA		0x95700000ull
+-#define ADSP_SIZE	0x02600000ull
++#define ADSP_PA		0x91100000ull	/* joyeuse pil_adsp_region@91100000 */
++#define ADSP_SIZE	0x02800000ull
+ #define ADSP_FW_DIR	"/var/local/fw/adsp"
+ #define SMEM_HOST_ADSP	2
+ /* 0008: qcom,smem = <443 429> is <inbound outbound> as the modem's <435 428> (wland: in 435, out 428): 0006/0007 had them
+@@ -618,7 +618,7 @@ static int ipa_fw_load(void)
+  * Same bug and fix in ios-flame adspboot (3a275a6, sunfish): READY within ~110 ms afterwards. */
+ #define SMP2P_ADSP_OUT	429
+ #define SMP2P_ADSP_IN	443
+-#define IPC_ADSP_SMP2P	26
++#define IPC_ADSP_SMP2P	10		/* SM7125 DT: mboxes = <&apcs_glb 10>; GLINK is 8 */
+ 
+ static uint64_t adsp_out_pa;
+ 
+@@ -872,10 +872,10 @@ static void adsp_sns_provision(void)
+ 		if (mkdir(dirs[i], 0755) == 0)
+ 			printf("adsp: provisioned %s/\n", dirs[i]);
+ 	static const char *const soc0[][2] = {
+-		{"hw_platform", "SWEET\n"}, {"g_hw_platform", "SWEET\n"},
++		{"hw_platform", "IDP\n"}, {"g_hw_platform", "IDP\n"},
+ 		{"platform_subtype_id", "0\n"}, {"g_platform_subtype_id", "0\n"},
+ 		{"platform_version", "65536\n"}, {"g_platform_version", "65536\n"},
+-		{"platform_subtype", "Unknown\n"}, {"soc_id", "365\n"}, {"revision", "1.0\n"},
++		{"platform_subtype", "Unknown\n"}, {"soc_id", "443\n"}, {"revision", "1.0\n"},
+ 	};
+ 	char path[128];
+ 	for (unsigned i = 0; i < sizeof(soc0) / sizeof(soc0[0]); i++) {
+@@ -920,13 +920,13 @@ static void adsp_rpc_poll(void)
+ }
+ 
+ /*
+- * 0013: AFE bring-up test (WLAND_AFE=1): PRI_MI2S_RX clock, I2S config and port start, the checkpoint of
++ * 0013: AFE bring-up test (WLAND_AFE=1): TERT_MI2S_RX clock, I2S config and port start, the checkpoint of
+  * docs/audio-plan.md milestone 3 on the DSP side. The AFE service's APR token is the port *index* (40 for
+- * AFE_PORT_ID_PRIMARY_MI2S_RX), and Linux sends a param_hdr_v1 or v3 depending on the ADSP's instance-ID
++ * AFE_PORT_ID_TERTIARY_MI2S_RX), and Linux sends a param_hdr_v1 or v3 depending on the ADSP's instance-ID
+  * support; try v1 first (the harmless direction if the DSP expects v1) and fall back to v3.
+  */
+ static int afe_on, afe_step = -1;
+-static uint32_t afe_token = AFE_PORT_INDEX_PRIMARY_MI2S_RX;
++static uint32_t afe_token = AFE_PORT_INDEX_TERTIARY_MI2S_RX;
+ 
+ static void afe_send(void)
+ {
+@@ -936,21 +936,21 @@ static void afe_send(void)
+ 		return;
+ 	switch (afe_step) {
+ 	case 0:
+-		n = sweet_apr_afe_clock(b, sizeof b, 0, afe_token, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 1536000, 1);
++		n = sweet_apr_afe_clock(b, sizeof b, 0, afe_token, Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT, 1536000, 1);
+ 		break;
+ 	case 1:
+-		n = sweet_apr_afe_clock_v2(b, sizeof b, 0, afe_token, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, 1536000, 1);
++		n = sweet_apr_afe_clock_v2(b, sizeof b, 0, afe_token, Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT, 1536000, 1);
+ 		break;
+ 	case 2:
+-		n = sweet_apr_afe_i2s_config(b, sizeof b, 0, afe_token, AFE_PORT_ID_PRIMARY_MI2S_RX, 48000, 16,
++		n = sweet_apr_afe_i2s_config(b, sizeof b, 0, afe_token, AFE_PORT_ID_TERTIARY_MI2S_RX, 48000, 16,
+ 					     AFE_PORT_I2S_SD0, AFE_PORT_I2S_STEREO);
+ 		break;
+ 	case 3:
+-		n = sweet_apr_afe_i2s_config_v3(b, sizeof b, 0, afe_token, AFE_PORT_ID_PRIMARY_MI2S_RX, 48000, 16,
++		n = sweet_apr_afe_i2s_config_v3(b, sizeof b, 0, afe_token, AFE_PORT_ID_TERTIARY_MI2S_RX, 48000, 16,
+ 						AFE_PORT_I2S_SD0, AFE_PORT_I2S_STEREO);
+ 		break;
+ 	case 4:
+-		n = sweet_apr_afe_port(b, sizeof b, 0, afe_token, 1, AFE_PORT_ID_PRIMARY_MI2S_RX);
++		n = sweet_apr_afe_port(b, sizeof b, 0, afe_token, 1, AFE_PORT_ID_TERTIARY_MI2S_RX);
+ 		break;
+ 	default:
+ 		return;
+@@ -970,7 +970,7 @@ static void afe_start(void)
+ {
+ 	if (!afe_on || afe_step >= 0)
+ 		return;
+-	printf("afe: starting PRI_MI2S bring-up (clock -> i2s config -> port start)\n");
++	printf("afe: starting TERT_MI2S bring-up (clock -> i2s config -> port start)\n");
+ 	afe_step = 0;
+ 	afe_send();
+ }
+@@ -1021,12 +1021,12 @@ static void afe_result(uint32_t op, uint32_t st)
+ 	case AFE_PORT_CMD_DEVICE_START:
+ 		if (afe_step != 4)
+ 			break;
+-		printf("afe: PRI_MI2S_RX start -> status %u\n", st);
++		printf("afe: TERT_MI2S_RX start -> status %u\n", st);
+ 		afe_step = st == 0 ? 5 : -2;
+ 		if (st == 0)
+-			printf("afe: PRI_MI2S_RX is running (clock + port enabled)\n");
++			printf("afe: TERT_MI2S_RX is running (clock + port enabled)\n");
+ 		else
+-			printf("afe: PRI_MI2S_RX start failed\n");
++			printf("afe: TERT_MI2S_RX start failed\n");
+ 		break;
+ 	default:
+ 		break;
+@@ -1102,85 +1102,115 @@ static void speaker_stop(void)
+     (void)ioctl(speaker_fd,SWEET_AMP_STOP,0);close(speaker_fd);speaker_fd=-1;speaker_on=speaker_prepared=0;
+     printf("speaker: controller closed; amps reset\n");
+ }
++/* joyeuse: one TAS2562, set up by the kernel (xnu 0114). After a fault the kernel resets the amplifier and
++ * refuses this owner; close, wait, open again: the DSP keeps playing, so the sound comes back by itself. */
++static uint64_t speaker_retry_at;
++static unsigned speaker_faults;
++static int speaker_open(void)
++{
++    speaker_fd=open(SWEET_AMP_DEVICE,O_RDWR|O_CLOEXEC);
++    return speaker_fd<0?-1:0;
++}
++static void speaker_fault(const char *what)
++{
++    struct sweet_amp_status st;
++    memset(&st,0,sizeof st);
++    if(speaker_fd>=0){(void)ioctl(speaker_fd,SWEET_AMP_STATUS,&st);close(speaker_fd);speaker_fd=-1;}
++    coalesce_hold(0);
++    speaker_on=speaker_prepared=0;
++    unsigned wait=++speaker_faults<5?1000:speaker_faults<20?5000:60000;
++    speaker_retry_at=link_ms()+wait;
++    if(speaker_faults<=40)printf("[%6llu] speaker: %s failed (errno %d, state %#x, expired %u); fault %u, next try in %u ms\n",(unsigned long long)link_ms(),what,errno,st.sysst[0],st.expired,speaker_faults,wait);
++}
+ static int speaker_prepare(void)
+ {
+     if(!speaker_wanted)return 0;
+-    uint8_t blob[65536];
+-    FILE *f=fopen("/var/local/fw/awinic/aw882xx_pid_2032_acf.bin","rb");
+-    if(!f){printf("speaker: missing private vendor profile\n");return -1;}
+-    size_t bytes=fread(blob,1,sizeof blob,f);int ok=!ferror(f) && feof(f);fclose(f);
+-    struct sweet_aw_profile profiles[2];
+-    if(!ok || sweet_aw_profile_select(blob,bytes,0,&profiles[0]) || sweet_aw_profile_select(blob,bytes,1,&profiles[1])){
+-        printf("speaker: profile validation failed; amps untouched\n");return -1;
+-    }
+     if(speaker_media){
+         media_fd=open("/dev/sweet-pcm",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+         if(media_fd<0){printf("speaker: PCM reader unavailable (%d)\n",errno);return -1;}
+     }
+-    speaker_fd=open(SWEET_AMP_DEVICE,O_RDWR|O_CLOEXEC);
+-    if(speaker_fd<0){printf("speaker: no kernel amp controller (%d)\n",errno);speaker_stop();return -1;}
++    if(speaker_open()){printf("speaker: no kernel amp controller (%d)\n",errno);speaker_stop();return -1;}
+     atexit(speaker_stop);
+-    for(unsigned c=0;c<2;c++){
+-        struct sweet_amp_profile p;memset(&p,0,sizeof p);p.channel=c;p.count=(uint32_t)profiles[c].count;
+-        memcpy(p.records,profiles[c].records,profiles[c].count*4);
+-        /* Current kernel0214 preserves profile BCLK ratio. Normalize this copy
+-         * to 32FS for our 48kHz/16-bit/stereo AFE (1.536MHz), retaining RX/map. */
+-        for(unsigned k=0;k<p.count;k++){
+-            uint8_t *v=p.records+4*k;
+-            if(v[0]==6 && v[1]==0)v[2]&=(uint8_t)~0x30u;
+-        }
+-        if(ioctl(speaker_fd,SWEET_AMP_LOAD,&p)){printf("speaker: profile load refused (%d)\n",errno);speaker_stop();return -1;}
+-    }
+-    if(speaker_service){printf("speaker: service profiles loaded; amps remain off until app PCM\n");return 0;}
+-    uint32_t mask=3;
++    if(speaker_service){printf("speaker: ready; the amplifier stays off until an app plays\n");return 0;}
++    uint32_t mask=1;
+     if(ioctl(speaker_fd,SWEET_AMP_PREPARE,&mask)){printf("speaker: muted amp preparation failed (%d)\n",errno);speaker_stop();return -1;}
+-    speaker_prepared=1;printf("speaker: both profiles prepared muted; waiting for PCM completions\n");return 0;
++    speaker_prepared=1;printf("speaker: prepared muted; waiting for PCM completions\n");return 0;
+ }
+ static int speaker_poll(const struct sweet_pcm *s)
+ {
+-    if(!speaker_wanted || speaker_fd<0)return 0;
+-    if(ioctl(speaker_fd,SWEET_AMP_HEARTBEAT,0)){printf("speaker: heartbeat refused (%d)\n",errno);speaker_stop();return -1;}
++    if(!speaker_wanted)return 0;
+     if(s->failed || s->done || (s->sent==s->limit && !s->inflight)){
+         speaker_stop();return 0;
+     }
+-    if(speaker_service)return 0;
++    if(speaker_service){
++        if(speaker_fd<0){
++            if(link_ms()>=speaker_retry_at && speaker_open())speaker_fault("reopen");
++        }else if(ioctl(speaker_fd,SWEET_AMP_HEARTBEAT,0))speaker_fault("heartbeat");
++        return 0;
++    }
++    if(speaker_fd<0)return 0;
++    if(ioctl(speaker_fd,SWEET_AMP_HEARTBEAT,0)){printf("speaker: heartbeat refused (%d)\n",errno);speaker_stop();return -1;}
+     if(!speaker_on && s->completed && s->sent<s->limit){
+-        struct sweet_amp_start start={3,speaker_atten};
++        struct sweet_amp_start start={1,speaker_atten};
+         if(ioctl(speaker_fd,SWEET_AMP_START,&start)){printf("speaker: clock/fault gate refused output (%d)\n",errno);speaker_stop();return -1;}
+-        speaker_on=1;speaker_t0=link_ms();printf("speaker: bounded %s on both amps, digital attenuation24dB\n",speaker_media?"app PCM":"1kHz tone");
++        speaker_on=1;speaker_t0=link_ms();printf("speaker: bounded %s, attenuation %u/8 dB\n",speaker_media?"app PCM":"1kHz tone",speaker_atten);
+     }
+     if(speaker_on && link_ms()-speaker_t0>=(speaker_media?30000u:(speaker_tone_periods*10u+1000u))){printf("speaker: independent playback test limit reached\n");speaker_stop();return -1;}
+     return 0;
+ }
+ 
+-/* Service mode keeps the existing DSP/DMA session. Idle stops/resets the PAs
+- * through the same kernel operation used by the validated tone teardown;
+- * profiles/reader remain owned, so new data can prepare them without remapping. */
++/* Service mode keeps the DSP/DMA session; only the amplifier goes off when nothing has played for a while. */
+ static int speaker_activity(const uint8_t *samples,size_t bytes)
+ {
+-    if(!speaker_service)return 0;
++    if(!speaker_service || speaker_fd<0)return 0;
+     unsigned nonzero=0;for(size_t i=0;i<bytes;i++)nonzero|=samples[i];
+     if(nonzero){
+         speaker_last_signal=link_ms();
+         if(!speaker_prepared){
+-            uint32_t mask=3;
+-            if(ioctl(speaker_fd,SWEET_AMP_PREPARE,&mask))return -1;
++            uint32_t mask=1;
++            if(ioctl(speaker_fd,SWEET_AMP_PREPARE,&mask)){speaker_fault("prepare");return 0;}
+             speaker_prepared=1;
+         }
+         if(!speaker_on){
+-            struct sweet_amp_start start={3,speaker_atten};
+-            if(ioctl(speaker_fd,SWEET_AMP_START,&start))return -1;
+-            speaker_on=1;coalesce_hold(1);printf("speaker: app PCM active, attenuation %u/8 dB (kernel floor: stock profile)\n",speaker_atten);
++            struct sweet_amp_start start={1,speaker_atten};
++            if(ioctl(speaker_fd,SWEET_AMP_START,&start)){speaker_fault("start");return 0;}
++            speaker_on=1;coalesce_hold(1);printf("[%6llu] speaker: app PCM active, attenuation %u/8 dB\n",(unsigned long long)link_ms(),speaker_atten);
+         }
+     }else if(speaker_prepared && link_ms()-speaker_last_signal>=speaker_idle_ms){
+-        /* 0018: 10 s (was 1 s): a pause/seek must not cost a full amp reset+prepare. */
+-        coalesce_hold(0);
+-        if(ioctl(speaker_fd,SWEET_AMP_STOP,0))return -1;
+-        speaker_prepared=speaker_on=0;printf("speaker: idle; amps reset, DSP session retained\n");
++        coalesce_hold(0);speaker_faults=0;
++        speaker_prepared=speaker_on=0;
++        if(ioctl(speaker_fd,SWEET_AMP_STOP,0)){speaker_fault("stop");return 0;}
++        printf("[%6llu] speaker: idle; amplifier off, DSP session kept\n",(unsigned long long)link_ms());
+     }
+     return 0;
+ }
+ 
++/*
++ * joyeuse: the small speaker cannot move enough air below a few hundred hertz and the stock firmware's excursion
++ * protection does not run here, so bass is cut before the DSP: second-order Butterworth high-pass, 48 kHz.
++ * WLAND_SPEAKER_HPF_HZ=0 turns it off. A silent period stays exactly silent (idle detection counts on zeros).
++ */
++static unsigned speaker_hpf_hz=250;
++static void speaker_highpass(uint8_t *pcm,size_t bytes)
++{
++    static float b0,b1,b2,a1,a2,z[2][2];
++    static unsigned made;
++    if(!speaker_hpf_hz)return;
++    if(made!=speaker_hpf_hz){
++        const float w=2.0f*(float)M_PI*(float)speaker_hpf_hz/48000.0f,c=cosf(w),al=sinf(w)/1.41421356f,a0=1.0f+al;
++        b0=(1.0f+c)/2.0f/a0;b1=-(1.0f+c)/a0;b2=b0;a1=-2.0f*c/a0;a2=(1.0f-al)/a0;
++        memset(z,0,sizeof z);made=speaker_hpf_hz;
++    }
++    unsigned any=0;for(size_t i=0;i<bytes;i++)any|=pcm[i];
++    if(!any){memset(z,0,sizeof z);return;}
++    for(size_t i=0;i+3<bytes;i+=4)for(unsigned c=0;c<2;c++){
++        int16_t v;memcpy(&v,pcm+i+2*c,2);
++        const float x=(float)v;float y=b0*x+z[c][0];
++        z[c][0]=b1*x-a1*y+z[c][1];z[c][1]=b2*x-a2*y;
++        y=y>32767.0f?32767.0f:y<-32768.0f?-32768.0f:y;v=(int16_t)lrintf(y);memcpy(pcm+i+2*c,&v,2);
++    }
++}
++
+ static struct sweet_pcm pcm_test;
+ static int pcm_enabled, pcm_started, pcm_reported;
+ static uint64_t pcm_pa,pcm_ready_at,pcm_last_poll,pcm_max_gap,pcm_gaps10,pcm_gaps40,pcm_underflows;
+@@ -1215,7 +1245,7 @@ static void adsp_pcm_poll(void)
+             printf("pcm: initializing DMA failed; not started\n");speaker_stop();pm_free(pcm_pa);pcm_enabled=0;return;
+         }
+         struct pmem_smmu q;
+-        memset(&q,0,sizeof q);q.op=2;q.nsid=1;q.sid[0]=0x1b21;
++        memset(&q,0,sizeof q);q.op=2;q.nsid=1;q.sid[0]=0x1001;
+         q.iova=0xa0000000ull;q.alias=1ull<<32;q.pa=pcm_pa;
+         q.len=SWEET_PCM_MAP_BYTES;
+         if(pm_smmu(&q)) {
+@@ -1225,7 +1255,7 @@ static void adsp_pcm_poll(void)
+         sweet_pcm_init(&pcm_test,q.iova|q.alias);
+         sweet_pcm_fifo_init(&pcm_fifo,pcm_prebuf_frames,1000);
+         if(sweet_pcm_set_limit(&pcm_test,speaker_service?SWEET_PCM_STREAM_LIMIT:speaker_media?3000:speaker_tone_periods)){speaker_stop();pcm_enabled=0;return;}
+-        printf("pcm: bounded test starts: %u periods, 48 kHz stereo s16, PRI_MI2S; speaker=%d media=%d\n",pcm_test.limit,speaker_wanted,speaker_media);
++        printf("pcm: bounded test starts: %u periods, 48 kHz stereo s16, TERT_MI2S; speaker=%d media=%d\n",pcm_test.limit,speaker_wanted,speaker_media);
+     }
+     sweet_pcm_poll(&pcm_test,link_ms());
+     if(speaker_poll(&pcm_test))sweet_pcm_abort(&pcm_test,0xfffffffcu);
+@@ -1238,6 +1268,7 @@ static void adsp_pcm_poll(void)
+             uint32_t slot=(uint32_t)b[36]|(uint32_t)b[37]<<8|(uint32_t)b[38]<<16|(uint32_t)b[39]<<24;
+             uint8_t audio[SWEET_PCM_PERIOD]={0};
+             ssize_t got=(speaker_service && !pcm_test.completed)?0:pcm_fifo_period(media_fd,audio,link_ms());
++            if(got>0)speaker_highpass(audio,sizeof audio);
+             if(got<0 || (got&3) || slot>=SWEET_PCM_SLOTS || pm_wr(pcm_pa+(uint64_t)slot*SWEET_PCM_STRIDE,audio,sizeof audio)){
+                 printf("pcm: media read/DMA refill failed; stopping\n");speaker_stop();sweet_pcm_abort(&pcm_test,0xfffffffbu);break;
+             }
+@@ -1270,7 +1301,7 @@ static void adsp_pcm_poll(void)
+             pcm_test.failed,pcm_test.status,pcm_test.sent,pcm_test.completed,
+             pcm_test.mapped,pcm_test.stream_open,pcm_test.copp_open);
+         struct pmem_smmu q;
+-        memset(&q,0,sizeof q);q.op=3;q.nsid=1;q.sid[0]=0x1b21;
++        memset(&q,0,sizeof q);q.op=3;q.nsid=1;q.sid[0]=0x1001;
+         if(pm_smmu(&q))printf("pcm: audio-ion fault status unavailable\n");
+         else printf("pcm: audio-ion FSR=%#x faultbits=%#x FSYNR=%#x\n",q.fsr,q.fsr&0xc00001feu,q.fsynr0);
+         /* PMEM_SMMU has no mapping teardown. Retain its 32 KiB backing even
+@@ -1346,7 +1377,7 @@ static int adsp_net(unsigned secs)
+      * FIFO prebuffer and amp idle timeout. Defaults: stock level, 30 ms, 10 s. */
+     static const struct {const char *name;unsigned *v,min,max,scale;} knobs[]={
+         {"WLAND_SPEAKER_ATTEN_DB",&speaker_atten,0,48,8},{"WLAND_PCM_PREBUF_MS",&pcm_prebuf_frames,10,200,48},
+-        {"WLAND_SPEAKER_IDLE_MS",&speaker_idle_ms,1000,60000,1}};
++        {"WLAND_SPEAKER_IDLE_MS",&speaker_idle_ms,1000,60000,1},{"WLAND_SPEAKER_HPF_HZ",&speaker_hpf_hz,0,1000,1}};
+     for(unsigned k=0;k<sizeof knobs/sizeof knobs[0];k++){
+         const char *e=getenv(knobs[k].name);if(!e)continue;char *end=NULL;unsigned long v=strtoul(e,&end,10);
+         if(!*e || *end || v<knobs[k].min || v>knobs[k].max){printf("pcm: invalid %s\n",knobs[k].name);return -1;}
+@@ -1360,7 +1391,7 @@ static int adsp_net(unsigned secs)
+ 	afe_on = getenv("WLAND_AFE") != NULL || pcm_enabled;
+ 	if (afe_on)
+ 		printf("adsp: AFE bring-up test enabled (WLAND_AFE)\n");
+-	glink_edge(SMEM_HOST_ADSP, 24);
++	glink_edge(SMEM_HOST_ADSP, 8);
+ 	link_idle = adsp_idle;
+ 	/*
+ 	 * 0009: the order 0008 showed: PAS reset returns first, the ADSP's GLINK transport (its rx fifo, SMEM 480) comes

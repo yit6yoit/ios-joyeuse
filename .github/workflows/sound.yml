@@ -1,0 +1,47 @@
+name: sound
+# iOS 16 user side of sound and motion sensors:
+#   soundd              boots the audio DSP and plays /dev/sweet-pcm on the speaker (wland's `adsp` command)
+#   SweetAudio.driver   CoreAudio HAL plug-in: Speaker, microphone, Taptic Engine devices
+on:
+  workflow_dispatch:
+  push:
+    branches: [gpu-next]
+    paths: [userspace/sound/**, .github/workflows/sound.yml]
+env:
+  DONOR_REPO: https://github.com/Yofuness/ios-flame.git
+  DONOR_COMMIT: f09fdb58a2c074d131072947b247240532b7d97d
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the pinned sources and patch them
+        run: |
+          git init -q donor
+          git -C donor remote add origin "$DONOR_REPO"
+          git -C donor fetch -q --depth 1 origin "$DONOR_COMMIT"
+          git -C donor checkout -q FETCH_HEAD
+          w=$PWD/donor/phone/wifi
+          for p in userspace/sound/patches/00*.patch; do git -C donor apply "$PWD/$p"; done
+          cp userspace/sound/dsp/* "$w/"
+          mkdir -p donor/phone/sensors && cp userspace/sound/sensors/*.[ch] donor/phone/sensors/
+          git -C donor apply "$PWD/userspace/sound/patches/0100-joyeuse-sound.patch"
+      - name: Build
+        run: |
+          out=$PWD/userspace/out/sound-joyeuse-ios16; mkdir -p "$out/SweetAudio.driver"
+          cc="xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Wno-unused-parameter"
+          $cc -bundle -framework CoreFoundation -o "$out/SweetAudio.driver/SweetAudio" userspace/sound/plugin/sweet_audio_plugin.c
+          cp userspace/sound/plugin/Info.plist "$out/SweetAudio.driver/"
+          plutil -lint "$out/SweetAudio.driver/Info.plist"
+          cd donor/phone/wifi
+          $cc -o "$out/soundd" wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c tftp.c scm.c wlfw.c radio.c \
+            ipnet.c bridge.c cell.c adspedge.c adsp_smmu.c fastrpc.c sweet_apr.c sweet_pcm.c \
+            ../sensors/{sns_run,dm_fusion,sensor,sns,pb,sns_link}.c -lm
+          for f in "$out/soundd" "$out/SweetAudio.driver/SweetAudio"; do
+            codesign --force --sign - --pagesize 4096 "$f"; codesign --verify --strict "$f"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sound-joyeuse-ios16
+          path: userspace/out/sound-joyeuse-ios16/
