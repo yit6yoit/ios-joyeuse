@@ -6,7 +6,7 @@ address comes from the sweet live FDT.
 
 Usage:  mkadt.py OUT.adt [--device sweet|miatoll] [--dump] [--qemu] [--highmem]
                       [--phys 0xBASE] [--mem 0xSIZE] [--novatek-fw FILE]
-                      [--adreno-fw DIR] [--rig-script FILE] [--wlan]
+                      [--adreno-fw DIR] [--rig-script FILE] [--wlan] [--haptics]
 
 Device profiles: sweet = Redmi Note 10 Pro (SM7150), miatoll = Redmi Note 9
 Pro (SM7125). Both are the same Atoll platform and the stock miatoll boot.img
@@ -146,7 +146,7 @@ def rig_node(path):
 
 
 def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None, novatek_fw=None,
-          adreno_fw=None, rig_script=None, wlan=False):
+          adreno_fw=None, rig_script=None, wlan=False, haptics=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     device: key of DEVICES (sweet or miatoll). phys/mem: override the single
     highmem window (hex); read the shim's MEM0.. lines at boot to see the live
@@ -309,7 +309,14 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
     # as soon as the GPU is on, which the framebuffer cannot show: black screen (found by ios-sweet).
     product_props = [(k, cstr('sRGB') if k in ('artwork-display-gamut', 'display-gamut') else v)
                      for k, v in product_props or []]
-    product = [node('product', [ph()] + product_props)] if product_props else []
+    # /product/haptics as on the iPhone X: iOS then plays its feedback and vibrations as waveforms on the audio
+    # device "Actuator" (DeviceSupportsClosedLoopHaptics); without it it looks for a motor in IOKit (ios-sweet).
+    product_kids = [node('haptics', [
+        ph(),
+        ('closed-loop', u32(1)),
+        ('supports-3rd-party-haptics', u32(1)),
+    ])] if haptics else []
+    product = [node('product', [ph()] + product_props, product_kids)] if product_props else []
 
     miatoll_touch = []
     if novatek_fw is not None:
@@ -370,6 +377,7 @@ if __name__ == '__main__':
     highmem = '--highmem' in argv
     dump = '--dump' in argv
     wlan = '--wlan' in argv
+    haptics = '--haptics' in argv
     phys_s, mem_s = flag_value('--phys'), flag_value('--mem')
     phys = int(phys_s, 0) if phys_s else None
     mem = int(mem_s, 0) if mem_s else None
@@ -378,7 +386,7 @@ if __name__ == '__main__':
     if (phys_s or mem_s) and not highmem:
         print('warning: --phys/--mem only apply with --highmem', file=sys.stderr)
     root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem, novatek_fw=novatek_fw,
-                 adreno_fw=adreno_fw, rig_script=rig_script, wlan=wlan)
+                 adreno_fw=adreno_fw, rig_script=rig_script, wlan=wlan, haptics=haptics)
     blob = adt.serialize(root)
     open(out, 'wb').write(blob)
     if dump:

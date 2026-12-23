@@ -23,10 +23,10 @@ index 18b69ae..37836a5 100644
  bsd/dev/sweet_adreno_clock.c		standard
 diff --git a/bsd/dev/joyeuse_sound.c b/bsd/dev/joyeuse_sound.c
 new file mode 100644
-index 0000000..80a6ff9
+index 0000000..a847306
 --- /dev/null
 +++ b/bsd/dev/joyeuse_sound.c
-@@ -0,0 +1,1218 @@
+@@ -0,0 +1,1221 @@
 +/*
 + * 0114: the two chips on this phone's QUP0 SE4 I2C bus (0x890000, GPIO 115/116):
 + *   - the vibration motor driver, Awinic AW8624 at 0x5a (reset GPIO 52)
@@ -353,6 +353,9 @@ index 0000000..80a6ff9
 +	}
 +	const uint32_t branches[] = {0x17004, 0x17008, 0x1700c, 0x17014, BUS_CBCR};
 +	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		if (bus_rd(bus.gcc, branches[i]) & 2u) {
++			continue;       /* hardware clock gating: "off" only means idle (Linux skips the check too) */
++		}
 +		if (!bus_wait_clear(bus.gcc, branches[i], 1u << 31)) {
 +			printf("JOY I2C: GCC branch %#x halted (%#x)\n", branches[i], bus_rd(bus.gcc, branches[i]));
 +			return false;

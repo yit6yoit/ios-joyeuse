@@ -1,0 +1,29 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: USB network, 1.2 MB/s to line speed
+
+The gadget thread looked at the controller once per millisecond and so sent one frame per millisecond. While a
+frame is on its way or traffic has just come in it now looks again for up to 200 us.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index c6c8ec9..33c6276 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -837,6 +837,18 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			__atomic_store_n(&ud.poll_long, false, __ATOMIC_SEQ_CST);
+ 			continue;
+ 		}
++		/*
++		 * A frame takes 35 us on the wire. With one on its way, or right after some traffic, look again at once
++		 * for up to 200 us: one look per millisecond sent one frame per millisecond, 1.2 MB/s.
++		 */
++		bool more = false;
++		for (unsigned i = 0; !more && i < 100 && (count || __atomic_load_n(&ud.tx_busy, __ATOMIC_ACQUIRE)); i++) {
++			delay(2);
++			more = (dwc_rd(GEVNTCOUNT) & 0xffff) != 0;
++		}
++		if (more) {
++			continue;
++		}
+ 		ud_sleep_ms(1);
+ 	}
+ }
