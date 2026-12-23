@@ -294,6 +294,17 @@ static void t_samples(void)
    struct rwa_render *p = pipe_with("v_buffer", "f_color", (struct rwa_render_shape){ .color_format = { RGBA8 }, .color_count = 1, .sample_count = 4 }); NEED(p); NEED(clear(ms, 0, 0, 0, NULL, 0, 0)); const float tri[12] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1 };
    struct D x = { .vb = { buf(tri, sizeof tri), uni(1, 1, 1, 1) } }; DRAW(p, x, ms, 3, 3); NEED(rwa_resolve(dev, ms, 0, t, 0, 0, why, sizeof why) == 0); is4(t, 2, 13, 255, 255, 255, "inside"); is4(t, 13, 2, 0, 0, 0, "outside"); unsigned grey = 0; for (unsigned i = 0; i < W; i++) { uint8_t c[4]; if (px(t, 0, 0, i, i, c) && c[0] > 40 && c[0] < 215) grey++; } if (grey < 8) bad("only %u of 16 edge pixels are smoothed", grey);
 }
+static void t_samples_command(void)
+{  /* the same inside a command buffer, as every Metal app does it: clear, draw, resolve, then wait for the end */
+   if (soft || !rwa_pixel_format_usable(dev, RGBA8, 4, true, false)) { printf("SKIP %s: no multisampling here\n", test); skipped++; return; }
+   for (unsigned way = 0; way < 4; way++) { char n[40]; snprintf(n, sizeof n, "way %u", way);
+      struct rwa_texture *ms = rwa_texture_create(dev, &(struct rwa_texture_shape){ .pixel_format = RGBA8, .type = T2DMS, .width = W, .height = W, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 4, .usage = 5 }, why, sizeof why), *t = tex(RGBA8, T2D, W, 0, 0, 0); NEED(ms && t);
+      struct rwa_render *p = pipe_with("v_buffer", "f_color", (struct rwa_render_shape){ .color_format = { RGBA8 }, .color_count = 1, .sample_count = 4 }); NEED(p); const float tri[12] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1 }; uint64_t fence = 0;
+      struct D x = { .vb = { buf(tri, sizeof tri), uni(1, 0, 0, 1) } }; NEED(rwa_command_begin(dev, why, sizeof why) == 0); if (way != 1) NEED(clear(ms, 0, 0, 1, NULL, 0, 0)); if (way != 2) DRAW(p, x, ms, 3, 3);
+      if (way == 3) { NEED(rwa_command_submit(dev, &fence, why, sizeof why) == 0); NEED(rwa_command_poll(dev, fence, true, why, sizeof why) == 0); NEED(rwa_command_begin(dev, why, sizeof why) == 0); }
+      NEED(rwa_resolve(dev, ms, 0, t, 0, 0, why, sizeof why) == 0); NEED(rwa_command_submit(dev, &fence, why, sizeof why) == 0); NEED(rwa_command_poll(dev, fence, true, why, sizeof why) == 0);
+      if (way != 2) is4(t, 2, 13, 255, 0, 0, n); if (way != 1) is4(t, 13, 2, 0, 0, 255, n); }
+}
 static void t_visibility(void)
 {
    if (soft) { printf("SKIP %s: not in the software renderer\n", test); skipped++; return; }
@@ -439,7 +450,7 @@ static void t_over_buffer(void)
 }
 static const struct { const char *name; void (*run)(void); } tests[] = {
    { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
-   { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
+   { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "samples-command", t_samples_command }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
    { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset }, { "pvrtc", t_pvrtc }, { "gather-compare", t_gather_compare }, { "over-buffer", t_over_buffer },
 };
 int main(int n, char **a)

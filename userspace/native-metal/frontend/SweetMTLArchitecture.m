@@ -121,6 +121,26 @@ static void sweet_set_responsible_task_ids(id self, SEL _cmd, const void *ids, u
 	(void)self; (void)_cmd; (void)ids; (void)count;
 }
 
+/* What each object is, for callers that ask with -conformsToProtocol:. MetalPerformanceShaders does, and gave
+ * up on a command buffer that did not say MTLCommandBuffer. Metal's protocols are known at run time only. */
+static void sweet_declare_protocols(void)
+{
+	static const char *const what[][2] = {
+		{ "SweetNativeMetalCommandQueue", "MTLCommandQueue" }, { "SweetNativeMetalCommandBuffer", "MTLCommandBuffer" },
+		{ "SweetNativeMetalRenderEncoder", "MTLRenderCommandEncoder" }, { "SweetNativeMetalComputeEncoder", "MTLComputeCommandEncoder" },
+		{ "SweetNativeMetalBlitEncoder", "MTLBlitCommandEncoder" }, { "SweetNativeParallelEncoder", "MTLParallelRenderCommandEncoder" },
+		{ "SweetNativeMetalComputePipeline", "MTLComputePipelineState" }, { "SweetNativeMetalRenderPipeline", "MTLRenderPipelineState" },
+		{ "SweetNativeMetalSampler", "MTLSamplerState" }, { "SweetNativeMetalDepthStencilState", "MTLDepthStencilState" },
+		{ "SweetNativeHeap", "MTLHeap" },
+	};
+	for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
+		Class c = objc_getClass(what[i][0]);
+		Protocol *p = objc_getProtocol(what[i][1]);
+		if (c && p && !class_conformsToProtocol(c, p) && !class_addProtocol(c, p))
+			fprintf(stderr, "SweetNativeMetal: %s could not be declared %s\n", what[i][0], what[i][1]);
+	}
+}
+
 static void sweet_install_fallbacks(void)
 {
 	sweet_sink = [[SweetMTLSink alloc] init];
@@ -209,6 +229,10 @@ static void sweet_install_orientation(void)
 		fprintf(stderr, "SweetNativeMetal: SweetNativeMetalDevice already implements targetDeviceArchitecture\n");
 	}
 	sweet_install_fallbacks();
+	sweet_declare_protocols();
+	/* Core Image joins its filters with function stitching, which this driver cannot link. This is Apple's own
+	 * switch for the path before it, which compiles one kernel per filter chain. An app's own choice stays. */
+	setenv("CI_ENABLE_METAL_DAG", "0", 0);
 }
 @end
 

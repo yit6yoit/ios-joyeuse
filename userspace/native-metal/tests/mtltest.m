@@ -9,6 +9,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <SceneKit/SceneKit.h>
 #import <SpriteKit/SpriteKit.h>
+#import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
 #include <unistd.h>
 #import <objc/message.h>
@@ -219,7 +220,7 @@ static void t_memory(void)
         id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:m length:n options:0 deallocator:round ? nil : ^(void *p, NSUInteger l) { gone = p == m && l == n; last = m[4100]; }]; NEED(b); if (b.contents != m || b.length != n) bad("contents %p, not %p", b.contents, m);
         m[3] = 99; m[n - 1] = 77; copy(b, 0, o, 0, n); if (memcmp(o.contents, m, n) || m[3] != 99) bad("the GPU does not see what the app writes");
         memset(o.contents, 0x5a, n); copy(o, 0, b, 4096, 4096); if (m[4095] == 0x5a || m[4096] != 0x5a || m[8191] != 0x5a) bad("the app does not see what the GPU writes: %02x %02x", m[4096], m[8191]);
-        [b release]; if (!round && (!gone || last != 0x5a)) bad("the deallocator: %d, byte %02x", gone, last);
+        [b release]; for (unsigned w = 0; w < 100 && !round && !gone; w++) usleep(5000); /* the driver lets go of it when it hears of the end */ if (!round && (!gone || last != 0x5a)) bad("the deallocator: %d, byte %02x", gone, last);
         copy(o, 0, o, 8192, 16); m[4097] = 1; if (m[4096] != 0x5a || m[3] != 99) bad("the memory lost its contents with the buffer"); vm_deallocate(mach_task_self(), at, n);
     }
     @autoreleasepool {
@@ -249,6 +250,22 @@ static void t_methods(void)
 }
 
 /* What apps use on top of Metal: Apple's own shaders and engines, with this device handed to them */
+static void t_surfaces(void)
+{  /* images over IOSurfaces: the same size and smaller, written by the GPU, read by the GPU and by the processor */
+    static const struct { MTLPixelFormat f; uint32_t code; unsigned bytes; } k[] = { { MTLPixelFormatRGBA16Float, 'RGhA', 8 }, { MTLPixelFormatBGRA8Unorm, 'BGRA', 4 }, { MTLPixelFormatRGBA8Unorm, 'BGRA', 4 }, { MTLPixelFormatR16Float, 'L00h', 2 }, { MTLPixelFormatR8Unorm, 'L008', 1 }, { MTLPixelFormatRGBA32Float, 'RGfA', 16 } };
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) for (unsigned small = 0; small < 2; small++) @autoreleasepool {
+        const unsigned w = 128, h = 96, tw = small ? 90 : w, th = small ? 70 : h; char n[60]; snprintf(n, sizeof n, "format %lu %s", (unsigned long)k[i].f, small ? "smaller" : "whole");
+        IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @(k[i].bytes), (id)kIOSurfaceBytesPerRow: @(w * k[i].bytes), (id)kIOSurfacePixelFormat: @(k[i].code) }); NEED(s);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:k[i].f width:tw height:th mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; id<MTLTexture> t = [[dev newTextureWithDescriptor:d iosurface:s plane:0] autorelease];
+        if (!t) { bad("%s: no texture over the surface", n); CFRelease(s); continue; }
+        MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor]; r.colorAttachments[0].texture = t; r.colorAttachments[0].loadAction = MTLLoadActionClear; r.colorAttachments[0].storeAction = MTLStoreActionStore; r.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 1, 1);
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; [[cb renderCommandEncoderWithDescriptor:r] endEncoding]; id<MTLBuffer> o = [[dev newBufferWithLength:w * h * 16 options:0] autorelease]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(tw, th, 1) toBuffer:o destinationOffset:0 destinationBytesPerRow:w * 16 destinationBytesPerImage:0]; [b endEncoding]; end(cb);
+        uint8_t one[16] = { 0 }; const float f1 = 1; const uint16_t h1 = 0x3c00; switch (k[i].bytes) { case 8: memcpy(one, &h1, 2); memcpy(one + 4, &h1, 2); memcpy(one + 6, &h1, 2); break; case 4: one[0] = one[2] = one[3] = 255; break; case 2: memcpy(one, &h1, 2); break; case 1: one[0] = 255; break; default: memcpy(one, &f1, 4); memcpy(one + 8, &f1, 4); memcpy(one + 12, &f1, 4); }
+        const uint8_t *g = o.contents; if (memcmp(g, one, k[i].bytes) || memcmp(g + (th - 1) * w * 16 + (tw - 1) * k[i].bytes, one, k[i].bytes)) bad("%s: the GPU reads %02x %02x %02x %02x", n, g[0], g[1], g[2], g[3]);
+        IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL); const uint8_t *c = IOSurfaceGetBaseAddress(s); const size_t row = IOSurfaceGetBytesPerRow(s); if (memcmp(c, one, k[i].bytes) || memcmp(c + (th - 1) * row + (tw - 1) * k[i].bytes, one, k[i].bytes)) bad("%s: the processor reads %02x %02x %02x %02x", n, c[0], c[1], c[2], c[3]); if (small && !memcmp(c + (tw + 2) * k[i].bytes, one, k[i].bytes)) bad("%s: written beyond the image", n); IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL); CFRelease(s);
+    }
+}
 static void t_mps(void)
 {
     if (!MPSSupportsMTLDevice(dev)) { bad("MPS refuses this device"); return; }
@@ -297,7 +314,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

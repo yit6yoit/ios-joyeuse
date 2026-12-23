@@ -781,7 +781,13 @@ int submit(drm_msm_gem_submit *s) {
         return e;
     }
     state.fences.erase(std::remove_if(state.fences.begin(),state.fences.end(),[](const Fence &f){return f.kernel<=state.completed;}),state.fences.end());
-    if(state.fences.size()>=4096){state.lost=true;return ENOSPC;}
+    if(state.fences.size()>=4096) {
+        // Nobody asked the kernel for a while: freedreno reads the GPU's own fence word when a program only waits
+        // for single results. That is no lost GPU (it was called one): ask now, the oldest half is long done.
+        const int late=wait(state.fences[state.fences.size()/2].kernel,WaitNS);
+        if(late){state.lost=true;return late;}
+        state.fences.erase(std::remove_if(state.fences.begin(),state.fences.end(),[](const Fence &f){return f.kernel<=state.completed;}),state.fences.end());
+    }
     state.submitted=std::max(state.submitted,last);
     s->fence=state.next++;s->fence_fd=-1;
     state.fences.push_back({s->fence,last,s->queueid});
@@ -918,7 +924,7 @@ extern "C" int sweet_transport_poll_fence(uint64_t fence) {
 
 // Diagnostics without a rebuild: /var/local/sweet-native-env holds KEY=VALUE
 // lines for Mesa (FD_*, IR3_*, MESA_*, GALLIUM_*, SWEET_*), applied before freedreno
-// reads them at screen creation. Absent file = no change.
+// reads them at screen creation. Absent file = no change; what a program was started with stays.
 static void load_debug_environment() {
     static bool loaded=false;
     if(loaded)return;
@@ -934,7 +940,8 @@ static void load_debug_environment() {
         if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8) && strncmp(line,"SWEET_",6)) {
             fprintf(stderr,"SweetNativeMetal: env file ignores %s\n",line);continue;
         }
-        setenv(line,eq+1,1);
+        if(getenv(line)){fprintf(stderr,"SweetNativeMetal: %s=%s stays\n",line,getenv(line));continue;}
+        setenv(line,eq+1,0);
         fprintf(stderr,"SweetNativeMetal: env file sets %s=%s\n",line,eq+1);
     }
     fclose(f);

@@ -421,6 +421,11 @@ int rwa_resolve(struct rwa_device *d,struct rwa_texture *src,unsigned src_layer,
    b.dst.resource=t;b.dst.level=dst_level;b.dst.format=native_view_format(dst);native_box(&b.dst.box,0,0,dst_layer,w,h,1);
    b.mask=zs?util_format_get_mask(s->format)&util_format_get_mask(t->format):PIPE_MASK_RGBA;
    b.filter=PIPE_TEX_FILTER_NEAREST;
+   /* pipe->blit answers nothing: a resolve it cannot do would leave the target as it was, without a word */
+   if(!d->screen->is_format_supported(d->screen,b.src.format,s->target,s->nr_samples,s->nr_storage_samples,PIPE_BIND_SAMPLER_VIEW) ||
+      !d->screen->is_format_supported(d->screen,b.dst.format,t->target,t->nr_samples,t->nr_storage_samples,zs?PIPE_BIND_DEPTH_STENCIL:PIPE_BIND_RENDER_TARGET)) {
+      say(why,n,"resolve: %u samples of %s to %s cannot be done here",s->nr_samples,util_format_short_name(b.src.format),util_format_short_name(b.dst.format));return -1;
+   }
    d->pipe->blit(d->pipe,&b);
    static unsigned told;
    if(told++<6)fprintf(stderr,"SweetNativeMetal: resolve %ux%u %u samples %s -> %s level %u slice %u\n",w,h,s->nr_samples,

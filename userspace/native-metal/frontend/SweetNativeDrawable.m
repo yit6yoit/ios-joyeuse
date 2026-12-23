@@ -137,11 +137,22 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *device,void *surf
     case 70:case 71:fourcc='RGBA';bpp=4;break;
     case 80:case 81:fourcc='BGRA';bpp=4;break;
     case 115:fourcc='RGhA';bpp=8;break;
+    /* no code of their own here: any surface whose elements have the same size */
+    case 11:case 12:case 13:case 14:bpp=1;break;
+    case 20:case 22:case 23:case 24:case 25:case 31:case 32:case 33:case 34:bpp=2;break;
+    case 53:case 54:case 55:case 60:case 62:case 63:case 64:case 65:case 72:case 73:case 74:case 90:case 91:case 92:case 93:case 94:bpp=4;break;
+    case 103:case 104:case 105:case 110:case 112:case 113:case 114:bpp=8;break;
+    case 123:case 124:case 125:bpp=16;break;
     default:REFUSE("interface: Metal format %u / IOSurface %#x (%zux%zu pitch %zu) is not a supported linear import",want->pixel_format,IOSurfaceGetPixelFormat(s),width,height,pitch);
     }
-    if(want->width!=width || want->height!=height || want->type!=2 || want->depth>1 ||
+    /* a texture may be smaller than its surface (Core Image lays its steps over larger ones it has in stock) */
+    if(!want->width || !want->height || want->width>width || want->height>height || want->type!=2 || want->depth>1 ||
        want->array_length>1 || want->mip_levels>1 || want->sample_count>1)
-        REFUSE("interface: IOSurface texture must match a single 2D plane, mip and sample");
+        REFUSE("interface: a %ux%u texture (type %u, %u levels, %u samples) is not a single 2D image inside a %zux%zu IOSurface",
+               want->width,want->height,want->type,want->mip_levels,want->sample_count,width,height);
+    if(surface_format!=fourcc && !plane_width && !IOSurfaceGetPlaneCount(s) && IOSurfaceGetBytesPerElement(s)==bpp &&
+       IOSurfaceGetElementWidth(s)<=1 && IOSurfaceGetElementHeight(s)<=1)
+        fourcc=surface_format;     /* the same bytes under another name, as Metal allows it */
     if(surface_format!=fourcc || width>UINT32_MAX || height>UINT32_MAX ||
        pitch>UINT32_MAX-63 || width>SIZE_MAX/bpp || pitch<width*bpp)
         REFUSE("interface: IOSurface %#x for Metal %u expected %#x, %zux%zu pitch %zu; incompatible A618 linear layout",IOSurfaceGetPixelFormat(s),want->pixel_format,fourcc,width,height,pitch);
