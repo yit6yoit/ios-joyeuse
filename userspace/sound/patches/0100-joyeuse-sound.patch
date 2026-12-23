@@ -5,7 +5,8 @@ SM7125 instead of SM7150: DSP memory at 0x91100000, IPC bits 8 and 10, SMMU
 streams 0x1001-0x1005. One TAS2562 on the tertiary MI2S port; an amplifier
 fault is retried instead of ending the DSP session; bass below 250 Hz is cut,
 as the stock speaker protection does not run. The pd-mapper counted its
-answers from an uninitialised byte.
+answers from an uninitialised byte. Without playback the service sleeps 8-20 ms
+at a time instead of 1 ms.
 
 diff --git a/phone/sensors/sns_run.c b/phone/sensors/sns_run.c
 index 8a0a39c..030d956 100644
@@ -50,7 +51,7 @@ index 57e3ceb..0bc5e3a 100644
  int adsp_smmu_setup(uint64_t *pa, uint64_t *dsp)
  {
 diff --git a/phone/wifi/adspedge.c b/phone/wifi/adspedge.c
-index c8d19dc..cc5bdbb 100644
+index c8d19dc..6a83c0b 100644
 --- a/phone/wifi/adspedge.c
 +++ b/phone/wifi/adspedge.c
 @@ -335,7 +335,7 @@ static int pump_one(void)
@@ -62,6 +63,35 @@ index c8d19dc..cc5bdbb 100644
  	uint64_t t0 = link_ms();
  	while (!glink_remote_ready()) {
  		if (link_ms() - t0 >= timeout_ms) {
+@@ -389,6 +389,16 @@ int adspedge_pump_one(void)
+ 	return pump_one();
+ }
+ 
++/* joyeuse: one pause instead of a look every millisecond, for when nothing is playing (that woke a core 770 times a second) */
++void adspedge_nap(unsigned ms)
++{
++	while (pump_one() > 0)
++		;
++	usleep(ms * 1000);
++	while (pump_one() > 0)
++		;
++}
++
+ int adspedge_ipcrtr_up(void)
+ {
+ 	return ipcrtr && ipcrtr->up;
+diff --git a/phone/wifi/adspedge.h b/phone/wifi/adspedge.h
+index 6c9b5d3..3ba8fdf 100644
+--- a/phone/wifi/adspedge.h
++++ b/phone/wifi/adspedge.h
+@@ -12,6 +12,7 @@
+ int adspedge_open(unsigned timeout_ms);
+ /* Handle everything in the rx fifo; for ms (0 = once). */
+ int adspedge_poll(unsigned ms);
++void adspedge_nap(unsigned ms);
+ 
+ int adspedge_ipcrtr_up(void);
+ int adspedge_pump_one(void);	/* 0021 */		/* IPCRTR open both ways */
 diff --git a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
 index 8e30bfd..d9adb47 100644
 --- a/phone/wifi/pdmapper.c
@@ -132,6 +162,12 @@ index 6c78efd..e88e3cf 100644
      uint16_t mvm_handle, cvs_handle, cvp_handle;
      uint32_t token;                 /* incremented per command */
      uint32_t last_opcode, last_status;
+diff --git a/phone/wifi/sweet_aw2032.c b/phone/wifi/sweet_aw2032.c
+deleted file mode 100644
+index ca3c149..0000000
+diff --git a/phone/wifi/sweet_aw2032.h b/phone/wifi/sweet_aw2032.h
+deleted file mode 100644
+index 2139fc8..0000000
 diff --git a/phone/wifi/sweet_pcm.c b/phone/wifi/sweet_pcm.c
 index 0e933e6..28b0dd6 100644
 --- a/phone/wifi/sweet_pcm.c
@@ -192,7 +228,7 @@ index 16ef3e9..bafd337 100644
  		snprintf(p, sizeof(p), FW_DIR "/%s", base ? base + 1 : rest);
  		for (char *c = p + strlen(FW_DIR) + 1; *c; c++)
 diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
-index b9f874e..cda67c1 100644
+index b9f874e..f6e7455 100644
 --- a/phone/wifi/wland.c
 +++ b/phone/wifi/wland.c
 @@ -49,7 +49,7 @@
@@ -527,17 +563,20 @@ index b9f874e..cda67c1 100644
  	link_idle = adsp_idle;
  	/*
  	 * 0009: the order 0008 showed: PAS reset returns first, the ADSP's GLINK transport (its rx fifo, SMEM 480) comes
-@@ -1420,7 +1451,8 @@ static int adsp_net(unsigned secs)
+@@ -1420,7 +1451,11 @@ static int adsp_net(unsigned secs)
  	adspedge_status();
  	const uint64_t end = secs ? link_ms() + 1000ull * secs : 0;
  	for (uint64_t next = link_ms(); !end || link_ms() < end;) {
 -		adspedge_poll(pcm_enabled ? 2 : sns_wanted() ? (sns_dark() ? 20 : 5) : 100);
 +		/* joyeuse: 80 ms are queued at the DSP; look often only while something plays */
-+		adspedge_poll(pcm_enabled ? (speaker_on || !pcm_started ? 2 : 8) : sns_wanted() ? (sns_dark() ? 20 : 5) : 100);
++		if (pcm_enabled && (speaker_on || !pcm_started))
++			adspedge_poll(2);
++		else
++			adspedge_nap(sns_wanted() ? (sns_dark() ? 20 : 8) : pcm_enabled ? 10 : 100);
  		adsp_rpc_poll();
  		adsp_apr_poll();
  		if (sns_wanted())
-@@ -1432,7 +1464,7 @@ static int adsp_net(unsigned secs)
+@@ -1432,7 +1467,7 @@ static int adsp_net(unsigned secs)
  			printf("[%6llu] adsp: alive; SMEM 443 %s\n", (unsigned long long)link_ms(),
  			       smem_get(SMEM_HOST_ADSP, SMP2P_ADSP_IN, &pa, &sz) ? "absent" : "present");
  			adspedge_status();
@@ -546,7 +585,7 @@ index b9f874e..cda67c1 100644
  		}
  		if (adsp_last != 0xffffffff && (adsp_last & 1)) {
  			printf("adsp: ERR-FATAL while serving the edge\n");
-@@ -1937,6 +1969,10 @@ int main(int argc, char **argv)
+@@ -1937,6 +1972,10 @@ int main(int argc, char **argv)
  				putchar(b[k] >= 32 && b[k] < 127 ? b[k] : '.');
  			printf("\n");
  		}
