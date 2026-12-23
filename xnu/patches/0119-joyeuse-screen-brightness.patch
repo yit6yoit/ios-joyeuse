@@ -1,0 +1,244 @@
+From: ios-joyeuse
+Subject: [PATCH] xnu 0119: joyeuse: iOS sets the screen's brightness
+
+The slider in Control Centre moved, but nothing happened: CoreBrightness found no
+backlight service. AppleARMBacklight takes its brightness (in nits) and sets the
+level of the LCD's WLED, which so far only knew off and on.
+
+diff --git a/bsd/dev/sweet_backlight.c b/bsd/dev/sweet_backlight.c
+index 2a926ac..23fb894 100644
+--- a/bsd/dev/sweet_backlight.c
++++ b/bsd/dev/sweet_backlight.c
+@@ -88,4 +88,32 @@ sweet_backlight_set(int on)
+ 	IOLockUnlock(sb_lock);
+ 	return rc;
+ }
++
++/* joyeuse: the level (1..4095) the backlight has, or gets back on wake; 0 = this driver does not control it. */
++unsigned
++sweet_backlight_raw(void)
++{
++	return sb_mode == 1 ? (unsigned)sb_state.saved_msb << 8 | sb_state.saved_lsb : 0;
++}
++
++/* joyeuse: set that level. Returns 0 on success, -1 otherwise. */
++int
++sweet_backlight_level(unsigned raw)
++{
++	const struct swbl_hw hw = { .rd = sb_rd, .wr = sb_wr, .log = sb_log };
++	int rc = -1;
++
++	if (sb_mode != 1) {
++		return -1;
++	}
++	IOLockLock(sb_lock);
++	if (sb_mode == 1) {
++		rc = swbl_level(&hw, &sb_state, raw);
++		if (!sb_state.ready) {
++			sb_mode = 2;
++		}
++	}
++	IOLockUnlock(sb_lock);
++	return rc;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_blseq.h b/bsd/dev/sweet_blseq.h
+index 9dabeef..ca91b97 100644
+--- a/bsd/dev/sweet_blseq.h
++++ b/bsd/dev/sweet_blseq.h
+@@ -173,4 +173,37 @@ swbl_set(const struct swbl_hw *hw, struct swbl_state *st, int on)
+ 	return -1;
+ }
+ 
++/*
++ * joyeuse: another level (1..4095, 12 bit). While the backlight is off only the level for the wake changes.
++ * Verified by read-back; a bus that fails twice ends the control like above. Returns 0 on success.
++ */
++static inline int
++swbl_level(const struct swbl_hw *hw, struct swbl_state *st, unsigned raw)
++{
++	const uint8_t wl = (uint8_t)raw, wm = (uint8_t)(raw >> 8);
++	uint8_t rl = 0xff, rm = 0xff;
++
++	if (!st->ready || raw == 0 || raw > 0xfff) {
++		return -1;
++	}
++	for (int attempt = 0; !st->off && attempt < 2; attempt++) {
++		if (st->saved_lsb == wl && st->saved_msb == wm) {
++			return 0;
++		}
++		if (swbl_write_brightness(hw, st->mod, wl, wm) == 0 &&
++		    swbl_read_pair(hw, st->mod, &rl, &rm) == 0 && rl == wl && rm == wm) {
++			break;
++		}
++		if (attempt == 1) {
++			hw->log(hw->ctx, "SWEET BL: level %02x%02x FAILED (read back %02x%02x); restoring and disabling\n", wm, wl, rm, rl);
++			(void)swbl_write_brightness(hw, st->mod, st->saved_lsb, st->saved_msb);
++			st->ready = 0;
++			return -1;
++		}
++	}
++	st->saved_lsb = wl;
++	st->saved_msb = wm;
++	return 0;
++}
++
+ #endif /* SWEET_BLSEQ_H */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index de4c033..400eded 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -105,6 +105,8 @@ enum {
+ #define SWEET_FB_WAKE_BL_PRESENTS       3
+ /* bsd/dev/sweet_backlight.c: no-op unless boot-arg sweetbl=1. 0 ok, -1 failure/disabled. */
+ extern "C" int sweet_backlight_set(int on);
++extern "C" int sweet_backlight_level(unsigned raw);     /* 1..4095 */
++extern "C" unsigned sweet_backlight_raw(void);          /* 0 = not under our control */
+ /* bsd/dev/sweet_dark.c: display-dark state for the pollers and the CPU clocks */
+ extern "C" int sweet_display_dark;
+ extern "C" const uint32_t sweet_dark_fb_ms, sweet_dark_fb_after_ms;
+@@ -130,6 +132,25 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ 
+ class IOMobileFramebufferUserClient;
+ 
++/*
++ * joyeuse: the screen's brightness. CoreBrightness (in backboardd) looks for a service of this class with
++ * backlight-control = true. Without it the slider moved and nothing happened, and automatic brightness was off.
++ * It sets brightness-nits (nits x 65536, negative = off) or IODisplayParameters/brightness (0..65536); both become a
++ * linear level of the WLED behind the LCD (bsd/dev/sweet_backlight.c). Without calibration data CoreBrightness counts
++ * with 5 to 400 nits, so 400 is the brightest level here. sweetblctl=0 leaves the level alone.
++ * The service and the keys were worked out in DC28088/ios-sweet (0130, 0131) for an AMOLED panel.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++	uint32_t fValue;        /* 0..65536 */
++	unsigned fKeysLogged, fLevelsLogged;
++	bool     fNits;         /* brightness-nits seen: the older key is ignored from then on */
++	void     publish(void);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
+ class AppleCLCD : public IOMobileFramebuffer {
+ 	OSDeclareDefaultStructors(AppleCLCD);
+ 
+@@ -246,6 +267,101 @@ public:
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++#define JOY_BL_SCALE    65536u
++#define JOY_BL_RAW_MAX  4095u
++#define JOY_BL_NITS     400u
++
++bool
++AppleARMBacklight::start(IOService *provider)
++{
++	const unsigned raw = sweet_backlight_raw();
++	if (raw == 0 || !IOService::start(provider)) {
++		return false;
++	}
++	fValue = raw * JOY_BL_SCALE / JOY_BL_RAW_MAX;
++	setName("backlight");
++	setProperty("backlight-control", true);
++	setProperty("DisplayStateControlSupported", false);
++	publish();
++	registerService();
++	IOLog("SWEET BL: brightness service, level %u of %u\n", raw, JOY_BL_RAW_MAX);
++	return true;
++}
++
++void
++AppleARMBacklight::publish(void)
++{
++	OSDictionary *all = OSDictionary::withCapacity(1), *one = OSDictionary::withCapacity(3);
++	const struct { const char *key; uint32_t value; } parts[] = {{"min", 0}, {"max", JOY_BL_SCALE}, {"value", fValue}};
++	for (const auto &p : parts) {
++		OSNumber *n = OSNumber::withNumber(p.value, 32);
++		if (one != NULL && n != NULL) {
++			one->setObject(p.key, n);
++		}
++		OSSafeReleaseNULL(n);
++	}
++	if (all != NULL && one != NULL) {
++		all->setObject("brightness", one);
++		setProperty("IODisplayParameters", all);
++	}
++	OSSafeReleaseNULL(one);
++	OSSafeReleaseNULL(all);
++}
++
++/* A number, or the "value" in a dictionary. */
++static OSNumber *
++joy_bl_number(OSObject *object)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, object);
++	return OSDynamicCast(OSNumber, dict != NULL ? dict->getObject("value") : object);
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	if (dict == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (fKeysLogged < 24) {
++		++fKeysLogged;
++		dict->iterateObjects(^bool (const OSSymbol *key, OSObject *object) {
++			OSNumber *n = joy_bl_number(object);
++			IOLog("SWEET BL: iOS sets %s = %s %lld\n", key->getCStringNoCopy(), object->getMetaClass()->getClassName(),
++			    n != NULL ? (long long)(int32_t)n->unsigned32BitValue() : -1LL);
++			return false;
++		});
++	}
++	OSDictionary *params = OSDynamicCast(OSDictionary, dict->getObject("IODisplayParameters"));
++	OSNumber *nits = joy_bl_number(dict->getObject("brightness-nits"));
++	OSNumber *old = joy_bl_number((params != NULL ? params : dict)->getObject("brightness"));
++	int64_t value;
++	if (nits != NULL) {
++		value = (int32_t)nits->unsigned32BitValue() / (int32_t)JOY_BL_NITS;
++		fNits = true;
++	} else if (old != NULL && !fNits) {
++		value = old->unsigned32BitValue();
++	} else {
++		return kIOReturnSuccess;
++	}
++	value = value < 0 ? 0 : value > JOY_BL_SCALE ? JOY_BL_SCALE : value;
++	if ((uint32_t)value == fValue) {
++		return kIOReturnSuccess;
++	}
++	/* never quite 0: the display's own off (sweet_backlight_set) does that, and a wake must be visible */
++	unsigned raw = (unsigned)(value * JOY_BL_RAW_MAX / JOY_BL_SCALE);
++	raw = raw < 4 ? 4 : raw;
++	const int error = sweet_backlight_level(raw);
++	if (fLevelsLogged < 40 || error) {
++		++fLevelsLogged;
++		IOLog("SWEET BL: brightness %lld/65536 -> level %u: %d\n", (long long)value, raw, error);
++	}
++	fValue = (uint32_t)value;
++	publish();
++	return error ? kIOReturnIOError : kIOReturnSuccess;
++}
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+@@ -376,6 +492,16 @@ AppleCLCD::start(IOService *provider)
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	int blctl = 1;
++	PE_parse_boot_argn("sweetblctl", &blctl, sizeof(blctl));
++	AppleARMBacklight *bl = blctl ? new AppleARMBacklight : NULL;
++	if (bl != NULL) {
++		if (!bl->init() || !bl->attach(this) || !bl->start(this)) {
++			IOLog("SWEET BL: no brightness service\n");
++			bl->detach(this);
++		}
++		bl->release();
++	}
+ 	return true;
+ }
+ 
