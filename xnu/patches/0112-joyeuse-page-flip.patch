@@ -1,0 +1,378 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: page flip, the GPU scales straight into the hidden buffer (sweetfb_flip=1)
+
+A frame waited 12 ms on average for a place behind the panel's beam and was
+then copied by the CPU. With two buffers in the bootloader's display memory
+the GPU writes the hidden one and the display controller takes it over at the
+next refresh. Registers, flush guard and method from DC28088/ios-sweet
+0181/0244/0245. Off by default; any mismatch or timeout goes back to the copy.
+The test rig's screenshots follow the shown buffer.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -158,7 +158,24 @@
+ 	void scaleSetup(void);
+ 	bool presentScaled(SweetSurface *s, bool drawnByGpu);
+ 	uint64_t gpuSourceIova(SweetSurface *s);
+-	bool gpuScale(SweetSurface *s);
++	bool gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch);
++	/* joyeuse 0112 (sweetfb_flip=1): two panel-size buffers in the bootloader's display memory. The GPU scales a
++	 * frame into the hidden one, the display controller switches to it at the next refresh: no copy, no tearing. */
++	int           fFlip;                    /* 0 not asked or off, 1 wanted, 2 running */
++	bool          fFlipPending;
++	unsigned      fScan;                    /* the buffer shown, or about to be */
++	volatile uint32_t *fMdp;
++	uint32_t      fPipe, fPipeFlush, fFirstRow;
++	uintptr_t     fFirstPixels;
++	uint64_t      fBufPhys[2];
++	uintptr_t     fBufVA[2];
++	IOMemoryMap  *fBufMap;
++	void         *fScanMap[2];
++	uint64_t      fStatsFlips, fStatsFlipWaitUs, fStatsFlipGpuUs, fStatsUnderruns, fStatsFlipGuards;
++	bool flipSetup(void);
++	bool flipWait(void);
++	void flipTo(unsigned idx);
++	void flipOff(const char *why);
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -492,6 +509,15 @@
+ 		    __atomic_exchange_n(&fStatsDropped, 0, __ATOMIC_RELAXED),
+ 		    __atomic_exchange_n(&fStatsWaits, 0, __ATOMIC_RELAXED),
+ 		    __atomic_exchange_n(&fStatsWaitBusy, 0, __ATOMIC_RELAXED));
++		if (fFlip == 2) {
++			const uint64_t flips = __atomic_exchange_n(&fStatsFlips, 0, __ATOMIC_RELAXED);
++			const uint64_t wait_us = __atomic_exchange_n(&fStatsFlipWaitUs, 0, __ATOMIC_RELAXED);
++			const uint64_t gpu_us = __atomic_exchange_n(&fStatsFlipGpuUs, 0, __ATOMIC_RELAXED);
++			IOLog("SWEET FLIP: flips=%llu wait_avg_us=%llu gpu_avg_us=%llu guards=%llu underruns=%llu\n", flips,
++			    flips ? wait_us / flips : 0, flips ? gpu_us / flips : 0,
++			    __atomic_exchange_n(&fStatsFlipGuards, 0, __ATOMIC_RELAXED),
++			    __atomic_exchange_n(&fStatsUnderruns, 0, __ATOMIC_RELAXED));
++		}
+ 		uint64_t ui_little = 0, ui_big = 0, pulls = 0, leaves = 0;
+ 		sweet_sched_take_stats(&ui_little, &ui_big, &pulls, &leaves);
+ 		IOLog("SWEET SCHED: window_ms=%llu ui_run_us a55=%llu a76=%llu big_pulls=%llu big_leaves=%llu\n",
+@@ -1253,13 +1279,200 @@
+ #define SWEET_GPU_SCALED_IOVA   0xb0000000ULL
+ #define SWEET_GPU_SCRATCH_IOVA  0xb1f00000ULL
+ #define SWEET_GPU_SRC_IOVA      0xb2000000ULL
++#define SWEET_GPU_SCAN_IOVA     0xba000000ULL           /* 0112: the two buffers of the panel */
+ #define SWEET_GPU_SRC_SLOT      0x02000000ULL
+ 
++/*
++ * joyeuse 0112: page flip. The method and the registers are those of DC28088/ios-sweet 0181, 0244 and 0245, tested on
++ * the SM7150; atoll's device tree gives the same offsets (mdss_mdp@ae00000: vig 0x5000, dma 0x25000, ctl 0x2000).
++ * The GPU writes rows in steps of 64 bytes and the bootloader's rows have 4320, so the row length changes with the
++ * first flip; address and row length are latched together. Written: the pipe's SRC0 address and YSTRIDE0, CTL0
++ * flush, INTR_CLEAR of the underrun bit. The memory is cont_splash_region (23 MiB), which XNU never manages.
++ */
++#define SWEET_MDP_PA            0x0ae00000ULL
++#define SWEET_MDP_LEN           0x30000
++#define SWEET_FLIP_REGION       0x9c000000ULL
++#define SWEET_FLIP_BUFFER       0xa00000ULL
++#define SWEET_FLIP_ROW          4352u
++#define SWEET_SSPP_SRC_SIZE     0x00
++#define SWEET_SSPP_SRC0_ADDR    0x14
++#define SWEET_SSPP_YSTRIDE0     0x24
++#define SWEET_CTL0_LAYER0       0x2000
++#define SWEET_CTL0_FLUSH        0x2018
++#define SWEET_CTL0_INTF_ACTIVE  0x20f4
++#define SWEET_MDP_INTR_STATUS   0x1014
++#define SWEET_MDP_INTR_CLEAR    0x1018
++#define SWEET_INTF1_UNDERRUN    (1u << 26)
++#define SWEET_FLIP_GUARD        64u             /* lines before the frame end in which no flush is written (0245) */
++
++static AppleCLCD *gSweetPanel;
++
++/* For the test rig's screenshots: where the shown frame starts in the region, and its row length. */
++extern "C" uint32_t
++sweet_fb_shown(uint32_t *row)
++{
++	AppleCLCD *fb = gSweetPanel;
++	if (fb == NULL || fb->fFlip != 2) {
++		*row = 0;
++		return 0;
++	}
++	*row = fb->fRowBytes;
++	return (uint32_t)(fb->fScan * SWEET_FLIP_BUFFER);
++}
++
++/* Present thread, with the first frame of the GPU. Nothing is written before every check has passed. */
++bool
++AppleCLCD::flipSetup(void)
++{
++	static const struct { uint32_t pipe, flush; const char *name; } pipes[] = {
++		{ 0x5000, 1u << 0, "vig0" }, { 0x25000, 1u << 11, "dma0" }, { 0x27000, 1u << 12, "dma1" }, { 0x29000, 1u << 24, "dma2" },
++	};
++	fFlip = 0;
++	if (!fBeamProbed) {
++		beamProbe();
++	}
++	if (fIntf == NULL || fPhys != SWEET_FLIP_REGION || fWidth * 4 > SWEET_FLIP_ROW ||
++	    (uint64_t)SWEET_FLIP_ROW * fHeight > SWEET_FLIP_BUFFER) {
++		IOLog("SWEET FLIP: off: no timing engine, or another panel memory (%#llx)\n", fPhys);
++		return false;
++	}
++	fMdp = (volatile uint32_t *)ml_io_map(SWEET_MDP_PA, SWEET_MDP_LEN);
++	if (fMdp == NULL) {
++		IOLog("SWEET FLIP: off: display controller not mapped\n");
++		return false;
++	}
++	unsigned found = 0;
++	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
++		const uint32_t base = pipes[i].pipe;
++		const uint32_t addr = fMdp[(base + SWEET_SSPP_SRC0_ADDR) / 4], size = fMdp[(base + SWEET_SSPP_SRC_SIZE) / 4];
++		const uint32_t stride = fMdp[(base + SWEET_SSPP_YSTRIDE0) / 4];
++		IOLog("SWEET FLIP: %s addr %#x size %#x stride %#x\n", pipes[i].name, addr, size, stride);
++		if (addr == (uint32_t)fPhys && size == ((fHeight << 16) | fWidth) && (stride & 0xffff) == fRowBytes) {
++			fPipe = base;
++			fPipeFlush = pipes[i].flush | (1u << 6) | (1u << 17);   /* the pipe, mixer 0, the control path */
++			found++;
++		}
++	}
++	const uint32_t layer = fMdp[SWEET_CTL0_LAYER0 / 4], intf = fMdp[SWEET_CTL0_INTF_ACTIVE / 4], flush = fMdp[SWEET_CTL0_FLUSH / 4];
++	IOLog("SWEET FLIP: ctl0 layer %#x intf %#x flush %#x, %u pipe(s) show the panel memory\n", layer, intf, flush, found);
++	if (found != 1 || layer == 0 || intf == 0 || flush != 0) {
++		IOLog("SWEET FLIP: off: not the expected pipeline\n");
++		return false;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SWEET_FLIP_REGION, 2 * SWEET_FLIP_BUFFER, kIODirectionInOut);
++	fBufMap = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	if (fBufMap == NULL || fBufMap->getVirtualAddress() == 0) {
++		IOLog("SWEET FLIP: off: buffers not mapped\n");
++		return false;
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		fBufPhys[i] = SWEET_FLIP_REGION + i * SWEET_FLIP_BUFFER;
++		fBufVA[i] = (uintptr_t)fBufMap->getVirtualAddress() + i * SWEET_FLIP_BUFFER;
++		fScanMap[i] = sweet_native_adreno_kmap(NULL, fBufVA[i], fBufPhys[i], SWEET_FLIP_BUFFER,
++		    SWEET_GPU_SCAN_IOVA + i * SWEET_FLIP_BUFFER, 1);
++		if (fScanMap[i] == NULL) {
++			IOLog("SWEET FLIP: off: the GPU cannot map buffer %u\n", i);
++			return false;
++		}
++	}
++	fFirstPixels = fPixels;
++	fFirstRow = fRowBytes;
++	fScan = 0;
++	fFlipPending = false;
++	gSweetPanel = this;
++	fFlip = 2;
++	IOLog("SWEET FLIP: on, pipe %#x flush %#x\n", fPipe, fPipeFlush);
++	return true;
++}
++
++/* The hidden buffer may be written only once the panel has left it, i.e. the last flip has been latched. */
++bool
++AppleCLCD::flipWait(void)
++{
++	const uint64_t began = mach_absolute_time();
++	uint64_t ns = 0;
++	while (fFlipPending) {
++		if ((fMdp[SWEET_CTL0_FLUSH / 4] & fPipeFlush) == 0) {
++			fFlipPending = false;
++			break;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		if (ns > 50000000) {
++			flipOff("a flip was not taken over within 50 ms");
++			return false;
++		}
++		/* latched at the end of the frame: sleep most of the way */
++		const uint32_t line = fIntf[INTF_LINE_COUNT / 4];
++		const uint64_t us = line < fBeamTotal ? (uint64_t)(fBeamTotal - line) * fBeamLineNs / NSEC_PER_USEC : 0;
++		if (us > 150) {
++			sweet_nap_us((uint32_t)us - 50);
++		} else {
++			IODelay(20);
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++	__atomic_add_fetch(&fStatsFlipWaitUs, ns / NSEC_PER_USEC, __ATOMIC_RELAXED);
++	const uint32_t status = fMdp[SWEET_MDP_INTR_STATUS / 4] & SWEET_INTF1_UNDERRUN;
++	if (status != 0) {
++		fMdp[SWEET_MDP_INTR_CLEAR / 4] = status;
++		__atomic_add_fetch(&fStatsUnderruns, 1, __ATOMIC_RELAXED);
++	}
++	return true;
++}
++
++void
++AppleCLCD::flipTo(unsigned idx)
++{
++	uint64_t ns = 0;
++	const uint64_t began = mach_absolute_time();
++	uint32_t line = fIntf[INTF_LINE_COUNT / 4];
++	/* a flush close to the frame end races the fetch of the next frame (0245) */
++	if (line >= fBeamLast - SWEET_FLIP_GUARD || line < fBeamFirst + 8) {
++		while ((line >= fBeamLast - SWEET_FLIP_GUARD || line < fBeamFirst + 8) && ns < 1000000) {
++			IODelay(5);
++			line = fIntf[INTF_LINE_COUNT / 4];
++			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		}
++		__atomic_add_fetch(&fStatsFlipGuards, 1, __ATOMIC_RELAXED);
++	}
++	const uint32_t stride = fMdp[(fPipe + SWEET_SSPP_YSTRIDE0) / 4];
++	fMdp[(fPipe + SWEET_SSPP_SRC0_ADDR) / 4] = (uint32_t)fBufPhys[idx];
++	fMdp[(fPipe + SWEET_SSPP_YSTRIDE0) / 4] = (stride & 0xffff0000u) | SWEET_FLIP_ROW;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	fMdp[SWEET_CTL0_FLUSH / 4] = fPipeFlush;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	fScan = idx;
++	fPixels = fBufVA[idx];          /* the CPU's writes (fade, small updates) go into what is shown */
++	fRowBytes = SWEET_FLIP_ROW;
++	fFlipPending = true;
++	__atomic_add_fetch(&fStatsFlips, 1, __ATOMIC_RELAXED);
++}
++
++/* Back to the bootloader's single buffer and the copy; the frame being presented fills it completely. */
++void
++AppleCLCD::flipOff(const char *why)
++{
++	const uint32_t stride = fMdp[(fPipe + SWEET_SSPP_YSTRIDE0) / 4];
++	IOLog("SWEET FLIP: off: %s (flush %#x addr %#x)\n", why, fMdp[SWEET_CTL0_FLUSH / 4], fMdp[(fPipe + SWEET_SSPP_SRC0_ADDR) / 4]);
++	fFlip = 0;
++	fFlipPending = false;
++	fScan = 0;
++	fPixels = fFirstPixels;
++	fRowBytes = fFirstRow;
++	fMdp[(fPipe + SWEET_SSPP_SRC0_ADDR) / 4] = (uint32_t)fPhys;
++	fMdp[(fPipe + SWEET_SSPP_YSTRIDE0) / 4] = (stride & 0xffff0000u) | fFirstRow;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	fMdp[SWEET_CTL0_FLUSH / 4] = fPipeFlush;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ void
+ AppleCLCD::scaleSetup(void)
+ {
+ 	int on = 1;
+ 	PE_parse_boot_argn("sweetfb_scale", &on, sizeof(on));
++	fFlip = 0;
+ 	if (!on || (fLogicalW == fWidth && fLogicalH == fHeight)) {
+ 		return;
+ 	}
+@@ -1281,6 +1494,9 @@
+ 		bzero(fScratch, 16384);
+ 	}
+ 	fScale = true;
++	int flip = 0;
++	PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
++	fFlip = flip == 1 ? 1 : 0;
+ 	IOLog("SWEET FB: %ux%u scaled onto %ux%u, GPU buffer %s\n", fLogicalW, fLogicalH, fWidth, fHeight, fGpuBroken ? "missing" : "ready");
+ }
+ 
+@@ -1295,9 +1511,20 @@
+ 	if (src == 0 || s->memory == NULL || s->elementWidth != 1 || s->elementHeight != 1 || last > s->memory->getLength()) {
+ 		return true;            /* nothing to show; the same check drops such a frame in the unscaled path */
+ 	}
++	if (drawnByGpu && !fGpuBroken && fFlip != 0 && (fFlip == 2 || flipSetup()) && flipWait()) {
++		const uint64_t began = mach_absolute_time();
++		const unsigned hidden = fScan ^ 1;
++		if (gpuScale(s, SWEET_GPU_SCAN_IOVA + hidden * SWEET_FLIP_BUFFER, SWEET_FLIP_ROW)) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++			__atomic_add_fetch(&fStatsFlipGpuUs, ns / NSEC_PER_USEC, __ATOMIC_RELAXED);
++			flipTo(hidden);
++			return true;
++		}
++	}
+ 	if (drawnByGpu && !fGpuBroken) {
+ 		const uint64_t began = mach_absolute_time();
+-		if (gpuScale(s) && sweet_fb_acquire_memory(fScaled, 0, (uint64_t)fScaledRow * fHeight) == kIOReturnSuccess) {
++		if (gpuScale(s, SWEET_GPU_SCALED_IOVA, fScaledRow) && sweet_fb_acquire_memory(fScaled, 0, (uint64_t)fScaledRow * fHeight) == kIOReturnSuccess) {
+ 			uint64_t ns = 0;
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+ 			from = (uintptr_t)fScaled->getBytesNoCopy();
+@@ -1398,9 +1625,9 @@
+ 	return 0x70000000u | count | (sweet_pm4_parity(count) << 15) | ((opcode & 0x7f) << 16) | (sweet_pm4_parity(opcode) << 23);
+ }
+ 
+-/* Present thread only. True: the whole frame of `s` is scaled into fScaled and the GPU finished. */
++/* Present thread only. True: the whole frame of `s` is scaled to `dst` and the GPU finished. */
+ bool
+-AppleCLCD::gpuScale(SweetSurface *s)
++AppleCLCD::gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch)
+ {
+ 	if (s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 || (s->bytesPerRow & 63) ||
+ 	    (s->offset & 63) || s->width == 0 || s->height == 0 || s->width > 0x7fff || s->height > 0x7fff) {
+@@ -1423,7 +1650,6 @@
+ 		return false;
+ 	}
+ 	const uint64_t srcAddr = src + s->offset;
+-	const uint64_t dst = SWEET_GPU_SCALED_IOVA;
+ 	const uint64_t ts = SWEET_GPU_SCRATCH_IOVA;
+ 	const uint32_t sw = fLogicalW, sh = fLogicalH;
+ 	uint32_t w[96];
+@@ -1460,7 +1686,7 @@
+ 	REG(0x8c17, 4);
+ 	w[n++] = 0x30u;                                                         /* RB_2D_DST_INFO */
+ 	w[n++] = (uint32_t)dst; w[n++] = (uint32_t)(dst >> 32);                 /* RB_2D_DST */
+-	w[n++] = fScaledRow >> 6;                                                /* RB_2D_DST_PITCH */
++	w[n++] = pitch >> 6;                                                /* RB_2D_DST_PITCH */
+ 	/* emit_blit_fini (a6xx gen1: RB_DBG_ECO_CNTL and its blit value are both 0x04100000) */
+ 	WFI();
+ 	REG(0x8e04, 1); w[n++] = 0x04100000;
+diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
+--- a/bsd/dev/joyeuse_rig.c
++++ b/bsd/dev/joyeuse_rig.c
+@@ -40,9 +40,11 @@
+ void joyeuse_rig_init(void);
+ int joyeuse_rig_command(const char *line);
+ uint32_t joyeuse_rig_screen(uint64_t *to, uint32_t offset, uint32_t bytes);
++extern uint32_t sweet_fb_shown(uint32_t *row);  /* SweetFramebuffer.cpp; row 0: the bootloader's buffer */
+ 
+ #define RIG_FB_PA       0x9c000000UL
+ #define RIG_FB_BYTES    (1080u * 2400u * 4u)
++#define RIG_FB_REGION   (2u * 0xa00000u)        /* both buffers of the page flip */
+ #define RIG_CHUNK       (1u << 20)              /* the UFS bounce buffer */
+ #define RIG_BLOCK       4096u
+ #define RIG_SLOT        2560u                   /* blocks per screenshot */
+@@ -87,17 +89,20 @@
+ rig_shot(void)
+ {
+ 	const uint64_t first = (uint64_t)(rig_seq % RIG_SLOTS) * RIG_SLOT;
++	uint32_t row = 0;
++	const uint32_t shown = sweet_fb_shown(&row);
++	const uint32_t total = row ? round_page_32(row * 2400u) : RIG_FB_BYTES;
+ 	struct rig_header h = {
+ 		.magic = { 'J', 'R', 'I', 'G', 'S', 'H', 'O', 'T' }, .version = 1, .id = rig_id, .seq = rig_seq,
+-		.ms = rig_ms(), .width = 1080, .height = 2400, .row = 4320, .bytes = RIG_FB_BYTES,
++		.ms = rig_ms(), .width = 1080, .height = 2400, .row = row ? row : 4320, .bytes = total,
+ 	};
+ 	int error = 0;
+ 
+ 	if (rig_fb == NULL) {
+ 		return;
+ 	}
+-	for (uint32_t off = 0; off < RIG_FB_BYTES && !error; off += RIG_CHUNK) {
+-		error = sweet_ufs_rig_write(first + 1 + off / RIG_BLOCK, rig_fb + off / 8, MIN(RIG_CHUNK, RIG_FB_BYTES - off));
++	for (uint32_t off = 0; off < total && !error; off += RIG_CHUNK) {
++		error = sweet_ufs_rig_write(first + 1 + off / RIG_BLOCK, rig_fb + (shown + off) / 8, MIN(RIG_CHUNK, total - off));
+ 	}
+ 	if (!error) {
+ 		bzero(rig_page, sizeof(rig_page));
+@@ -206,7 +211,7 @@
+ 	}
+ 	rig_reason();
+ 	/* not ml_io_map: its submap is 8 MiB for the whole kernel */
+-	rig_fb = (const volatile uint64_t *)ml_io_map_unmappable(RIG_FB_PA, RIG_FB_BYTES, VM_WIMG_WCOMB);
++	rig_fb = (const volatile uint64_t *)ml_io_map_unmappable(RIG_FB_PA, RIG_FB_REGION, VM_WIMG_WCOMB);
+ 	printf("JOYEUSE RIG: run %u, %u s, shots every %u s, %u script steps\n", rig_id, rig_secs, rig_shots, rig_steps);
+ 	for (;;) {
+ 		const uint32_t now = rig_ms();
+@@ -307,8 +312,11 @@
+ 	if ((offset & 7) || (bytes & 7) || offset > RIG_FB_BYTES || bytes > RIG_FB_BYTES - offset) {
+ 		return 0;
+ 	}
++	uint32_t row = 0;
++	const uint32_t shown = sweet_fb_shown(&row);
+ 	for (uint32_t i = 0; i < bytes / 8; i++) {
+-		to[i] = rig_fb[offset / 8 + i];
++		const uint32_t at = offset + i * 8;     /* rows of 4320 bytes for the reader */
++		to[i] = rig_fb[(row ? shown + at / 4320 * row + at % 4320 : at) / 8];
+ 	}
+ 	return bytes;
+ }

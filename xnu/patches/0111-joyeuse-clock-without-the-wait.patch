@@ -1,0 +1,70 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: the clock survives, and boot no longer waits 30 s for it
+
+clock_initialize_calendar() ran after 0108 and set the calendar back to zero,
+after IOKitInitializeTime() had waited 30 s for an "IORTC" nobody published.
+The RTC value now comes through the platform expert, and the resource appears
+as soon as the RTC has been read.
+
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -460,7 +460,22 @@
+  * (Linux rtc-pm8xxx, pm8941 layout: control 0x6046 bit 7 enabled, seconds 0x6048-0x604b little endian) keeps counting
+  * while the battery is connected, but from an arbitrary start, and Linux keeps the difference to the real time in a
+  * file. sweetrtc=N is that difference in seconds; 0 or no argument leaves the calendar alone.
++ * clock_initialize_calendar() runs later and asks the platform expert, so the value is kept for it (sweet_rtc_now).
+  */
++static uint64_t gSweetRtcSeconds, gSweetRtcReadAt;
++
++extern "C" clock_sec_t
++sweet_rtc_now(void)
++{
++	uint64_t ns = 0;
++
++	if (gSweetRtcSeconds == 0) {
++		return 0;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - gSweetRtcReadAt, &ns);
++	return (clock_sec_t)(gSweetRtcSeconds + ns / NSEC_PER_SEC);
++}
++
+ static void
+ sweetCalendarFromRtc(void)
+ {
+@@ -486,7 +501,8 @@
+ 		}
+ 		if (sweet_spmi_read(0, 0x6048, &again) == 0 && again == b[0]) {
+ 			const uint64_t seconds = (uint64_t)b[0] | ((uint64_t)b[1] << 8) | ((uint64_t)b[2] << 16) | ((uint64_t)b[3] << 24);
+-			clock_set_calendar_microtime((clock_sec_t)(seconds + offset), 0);
++			gSweetRtcReadAt = mach_absolute_time();
++			gSweetRtcSeconds = seconds + offset;
+ 			IOLog("SWEET RTC: calendar set to %llu (RTC %llu + %llu)\n", seconds + offset, seconds, offset);
+ 			return;
+ 		}
+@@ -507,6 +523,8 @@
+ 	if (sweet_spmi_init() == 0) {
+ 		sweetCalendarFromRtc();
+ 	}
++	/* IOKitInitializeTime() waits up to 30 s for this resource on every boot. */
++	publishResource("IORTC");
+ 	if (fReal) {
+ 		readSdam();
+ 		readQgAnchors();
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -390,10 +390,12 @@
+ #endif
+ }
+ 
++extern "C" clock_sec_t sweet_rtc_now(void);    /* SweetBattery.cpp */
++
+ long
+ IOPlatformExpert::getGMTTimeOfDay(void)
+ {
+-	return 0;
++	return (long)sweet_rtc_now();   /* 0 without a clock, as before */
+ }
+ 
+ void
