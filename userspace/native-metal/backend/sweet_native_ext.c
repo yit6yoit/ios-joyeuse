@@ -270,13 +270,77 @@ void rwa_discard(struct rwa_device *d,struct rwa_texture *const *color,unsigned 
       d->pipe->invalidate_resource(d->pipe,res);
    }
 }
+void rwa_discard_depth(struct rwa_device *d,struct rwa_texture *depth)
+{
+   if(!d || d->lost || !depth || !depth->res)return;
+   struct pipe_resource *res=depth->res;
+   if(res->target!=PIPE_TEXTURE_2D || res->last_level || res->array_size>1 || !format_is_depth_stencil(res->format))return;
+   d->pipe->invalidate_resource(d->pipe,res);
+}
+static void native_clear_value(enum pipe_format f,const float in[4],union pipe_color_union *out)
+{
+   memcpy(out->f,in,sizeof(out->f));
+   if(util_format_is_pure_uint(f))for(unsigned c=0;c<4;c++)out->ui[c]=in[c]>0?(uint32_t)in[c]:0;
+   else if(util_format_is_pure_sint(f))for(unsigned c=0;c<4;c++)out->i[c]=(int32_t)in[c];
+}
+/*
+ * The load actions as part of the pass they belong to. A clear of a surface is a job of its own for the GPU, one for
+ * the depth and one for each colour, and the pass that follows then loads into every tile what the clear has just
+ * stored: with four samples that came to more than the drawing. Cleared in the pass's own framebuffer (the one
+ * native_render_draw() makes for its draws, so that they join it), nothing is loaded and the depth has its fast path.
+ * Only for passes with depth or several samples. False: nothing was done, clear the surfaces one by one.
+ */
+static bool native_clear_in_pass(struct rwa_device *d,struct rwa_texture *const *color,unsigned count,unsigned mask,
+                                 const float values[8][4],struct rwa_texture *depth,const float *z,const unsigned *s,
+                                 const unsigned *levels,const unsigned *layers,unsigned zlevel,unsigned zlayer)
+{
+   static int separate=-1;
+   if(separate<0){const char *e=getenv("SWEET_SEPARATE_CLEARS");separate=e&&*e=='1';}
+   if(separate || !d->in_command)return false;
+   unsigned w=0,h=0,samples=0;
+   for(unsigned i=0;i<=count;i++) {
+      const struct rwa_texture *t=i<count?(color?color[i]:NULL):depth;
+      if(!t)continue;
+      const unsigned lv=(i<count?(levels?levels[i]:0):zlevel)+t->native_base_level;
+      if(!t->res || lv>t->res->last_level || !(t->res->bind&(i<count?PIPE_BIND_RENDER_TARGET:PIPE_BIND_DEPTH_STENCIL)))return false;
+      const unsigned tw=u_minify(t->res->width0,lv),th=u_minify(t->res->height0,lv),ts=MAX2(t->res->nr_samples,1);
+      if(!samples){w=tw;h=th;samples=ts;}
+      else if(w!=tw || h!=th || samples!=ts)return false;   /* a clear covers the whole attachment, a pass their common part */
+   }
+   if(!samples || (samples==1 && !depth))return false;
+   struct pipe_framebuffer_state fb={.width=w,.height=h,.nr_cbufs=count,.samples=samples};
+   bool made=true;
+   for(unsigned i=0;i<count;i++)if(color && color[i]) {
+      const unsigned lv=levels?levels[i]:0,ly=layers?layers[i]:0;
+      fb.cbufs[i]=lv||ly?native_render_surface_at(color[i],lv,ly):native_render_surface(color[i]);
+      made=made && fb.cbufs[i];
+   }
+   if(depth){fb.zsbuf=zlevel||zlayer?native_render_surface_at(depth,zlevel,zlayer):native_render_surface(depth);made=made && fb.zsbuf;}
+   if(made) {
+      d->pipe->set_framebuffer_state(d->pipe,&fb);
+      util_copy_framebuffer_state(&d->batch_fb,&fb);
+      unsigned buffers=(z?PIPE_CLEAR_DEPTH:0)|(s?PIPE_CLEAR_STENCIL:0);
+      union pipe_color_union value;memset(&value,0,sizeof value);
+      for(unsigned i=0;i<count;i++)if(mask&(1u<<i)) {   /* the depth goes with the first colour */
+         native_clear_value(native_view_format(color[i]),values[i],&value);
+         d->pipe->clear(d->pipe,buffers|(PIPE_CLEAR_COLOR0<<i),NULL,&value,z?*z:0,s?*s&0xff:0);
+         buffers=0;
+      }
+      if(buffers)d->pipe->clear(d->pipe,buffers,NULL,&value,z?*z:0,s?*s&0xff:0);
+   }
+   for(unsigned i=0;i<count;i++)pipe_surface_reference(&fb.cbufs[i],NULL);
+   pipe_surface_reference(&fb.zsbuf,NULL);
+   return made;
+}
 int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned count,unsigned mask,
                const float values[8][4],struct rwa_texture *depth,const float *z,const unsigned *s,
                const unsigned *levels,const unsigned *layers,unsigned zlevel,unsigned zlayer,char *why,size_t n)
 {
    if(!d || d->lost || count>8 || (mask>>count)){say(why,n,"invalid clear attachments");return -1;}
+   for(unsigned i=0;i<count;i++)if(mask&(1u<<i) && (!color || !color[i])){say(why,n,"clear attachment %u is missing",i);return -1;}
+   if((!z && !s) || (depth && (!z || format_has_depth(depth->res->format)) && (!s || format_has_stencil(depth->res->format))))
+      if(native_clear_in_pass(d,color,count,mask,values,depth,z,s,levels,layers,zlevel,zlayer))return 0;
    for(unsigned i=0;i<count;i++)if(mask&(1u<<i)) {
-      if(!color || !color[i]){say(why,n,"clear attachment %u is missing",i);return -1;}
       struct pipe_resource *res=color[i]->res;
       if(!(res->bind&PIPE_BIND_RENDER_TARGET)) {
          say(why,n,"clear attachment %u is not a render target",i);return -1;
@@ -286,10 +350,7 @@ int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned cou
       struct pipe_surface *surface=(lv||ly)?native_render_surface_at(color[i],lv,ly):native_render_surface(color[i]);
       if(!surface){say(why,n,"failed to create clear surface");return -1;}
       union pipe_color_union value;
-      memcpy(value.f,values[i],sizeof(value.f));
-      const enum pipe_format cf=native_view_format(color[i]);
-      if(util_format_is_pure_uint(cf))for(unsigned c=0;c<4;c++)value.ui[c]=values[i][c]>0?(uint32_t)values[i][c]:0;
-      else if(util_format_is_pure_sint(cf))for(unsigned c=0;c<4;c++)value.i[c]=(int32_t)values[i][c];
+      native_clear_value(native_view_format(color[i]),values[i],&value);
       d->pipe->clear_render_target(d->pipe,surface,&value,0,0,u_minify(res->width0,alv),u_minify(res->height0,alv),false);
       pipe_surface_reference(&surface,NULL);
    }

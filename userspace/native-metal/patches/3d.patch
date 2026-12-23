@@ -4341,7 +4341,17 @@
              case 4: brc=rwa_fill_buffer(md,[work->color[0] mesaBuffer],work->blitDstOffset,work->blitBytes,work->blitValue,why,sizeof why);break;
              }
              if(brc){rw_print("the blit failed: %s\n",why);[self failWith:why];goto done;}
-@@ -3703,7 +4142,8 @@
+@@ -3690,7 +4129,8 @@
+         if(work->nativeDiscard) {
+             struct rwa_texture *targets[8]={0};
+             for(unsigned i=0;i<work->colorCount;i++)targets[i]=[work->color[i] mesaTexture];
+-            rwa_discard([[_queue device] mesaDevice],targets,work->colorCount,work->nativeDiscard);
++            rwa_discard([[_queue device] mesaDevice],targets,work->colorCount,work->nativeDiscard&0xff);
++            if(work->nativeDiscard&0x100)rwa_discard_depth([[_queue device] mesaDevice],[work->depth mesaTexture]);
+             continue;
+         }
+         if(work->nativeBarrier) {
+@@ -3703,7 +4143,8 @@
              if(rwa_clear([[_queue device] mesaDevice],targets,work->colorCount,work->nativeClearMask,
                           work->nativeClearColors,[work->depth mesaTexture],
                           work->clearsDepth?&work->clearDepth:NULL,work->clearsStencil?&work->clearStencil:NULL,
@@ -4351,7 +4361,7 @@
          }
          if(work->nativeClearOnly)continue;
  		if (work->render != nil) {
-@@ -3744,6 +4184,15 @@
+@@ -3744,6 +4185,15 @@
  			.threadgroup_bytes = work->threadgroupBytes,
  		};
  
@@ -4367,7 +4377,7 @@
  		/* rwa_dispatch_buffers when the library has it, which is the same call with
  		 * Metal's offsets passed as well; a library too old to have it is used
  		 * through rwa_dispatch, and then a kernel with a set is refused by name
-@@ -3770,7 +4219,8 @@
+@@ -3770,7 +4220,8 @@
      {
          char completionWhy[512]={0};
          // A failed encoding still waits its submitted prefix before reporting.
@@ -4377,7 +4387,7 @@
              uint64_t nativeFence=0;
              if(rwa_command_submit([[_queue device] mesaDevice],&nativeFence,completionWhy,sizeof completionWhy))
                  [self failWith:completionWhy];
-@@ -3782,6 +4232,7 @@
+@@ -3782,6 +4233,7 @@
          } else if(rwa_command_end([[_queue device] mesaDevice],completionWhy,sizeof completionWhy))
              [self failWith:completionWhy];
          else if(_status!=RW_CB_ERROR)_status=RW_CB_COMPLETED;
@@ -4385,7 +4395,7 @@
      }
  	/* The queue's slot goes back here and on every way out of this method, a failed draw
  	 * included: a buffer that errored is as finished as one that drew, and a slot kept
-@@ -3792,6 +4243,51 @@
+@@ -3792,6 +4244,51 @@
  	[self redwoodDeliverHandlers];
  }
  
@@ -4437,7 +4447,7 @@
  /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
   * two have different bindings -- a draw has them per stage -- and folding them together would
   * mean a struct whose fields mean different things depending on a flag. */
-@@ -3803,6 +4299,8 @@
+@@ -3803,6 +4300,8 @@
  	struct rwa_buffer *fragment_buffers[RW_MAX_BUFFERS] = { NULL };
  	struct rwa_texture *fragment_textures[RW_MAX_BUFFERS] = { NULL };
  	struct rwa_sampler *fragment_samplers[RW_MAX_BUFFERS] = { NULL };
@@ -4446,7 +4456,7 @@
  	/* and Metal's own table for each stage: the same entries as the arrays above with
  	 * the OFFSET beside each, which rwa_bindings has nowhere to put. One array for
  	 * both of the things an offset means -- which encoding of an argument buffer, and
-@@ -3884,6 +4382,10 @@
+@@ -3884,6 +4383,10 @@
  	for (unsigned i = 0; i < work->samplerCount; i++) {
  		fragment_samplers[i] = [work->samplers[i] mesaSampler];
  	}
@@ -4457,7 +4467,7 @@
  	struct rwa_draw draw = {
  		.color = color,
  		.color_count = work->colorCount,
-@@ -3899,7 +4401,9 @@
+@@ -3899,7 +4402,9 @@
  		.depth_stencil = [work->depthStencilState mesaDepthStencil],
  		.stencil_reference = { work->stencilReference[0], work->stencilReference[1] },
  		.depth_range = work->hasDepthRange ? work->depthRange : NULL,
@@ -4468,7 +4478,7 @@
  		/* and the streams the layout fetches from, at Metal's own indices with
  		 * Metal's own offsets; the count is what the library needs covered, which
  		 * is the highest index the pipeline fetches from plus one. */
-@@ -3943,8 +4447,18 @@
+@@ -3943,8 +4448,18 @@
          .native_viewport={work->nativeViewport[0],work->nativeViewport[1],work->nativeViewport[2],work->nativeViewport[3]},
          .native_scissor={work->nativeScissor[0],work->nativeScissor[1],work->nativeScissor[2],work->nativeScissor[3]},
          .native_blend={work->nativeBlend[0],work->nativeBlend[1],work->nativeBlend[2],work->nativeBlend[3]},
@@ -4487,7 +4497,7 @@
  	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
  		snprintf(why, size, "the index buffer of this draw did not come from the "
  		         "compiler library, so there is nothing to read the indices out of");
-@@ -4098,6 +4612,8 @@
+@@ -4098,6 +4613,8 @@
          _scheduled=nil;completed=all;
      }
      _completed=nil;_nativePending=NO;
@@ -4496,7 +4506,7 @@
      if(rc)[self failWith:why];
      else if(_status!=RW_CB_ERROR)_status=RW_CB_COMPLETED;
      *queue=[_queue redwoodCompletionQueue];
-@@ -4107,6 +4623,7 @@
+@@ -4107,6 +4624,7 @@
  
  - (void)redwoodDeliverHandlers
  { NATIVE_OBJECT_LOCK; 
@@ -4504,9 +4514,11 @@
  	NSArray *scheduled = _scheduled;
  	NSArray *completed = _nativePending ? nil : _completed;
      /* 26b8 flicker: kept for the completion thread, which delivers them after the fence (native_late_scheduled) */
-@@ -4208,6 +4725,14 @@
+@@ -4207,7 +4725,16 @@
+     unsigned _nativeClearMask;
      float _nativeClearColors[8][4];
      unsigned _nativeDiscardLoad, _nativeDiscardStore, _nativeOwnTargets;
++    unsigned _nativeDepthKeeps;   /* 1 = the depth, 2 = the stencil has to outlive the pass, 4 = not ours to drop */
      unsigned _nativeColorLevel[8], _nativeColorLayer[8];   /* 26c */
 +    unsigned _nativeCull, _nativeWinding, _nativeFill, _nativeDepthClamp, _nativeDepthLevel, _nativeDepthLayer;
 +    float _nativeBias[3];
@@ -4519,7 +4531,7 @@
  	id _vertexBuffers[RW_MAX_BUFFERS];
  	NSUInteger _vertexBufferOffsets[RW_MAX_BUFFERS];
  	id _fragmentBuffers[RW_MAX_BUFFERS];
-@@ -4219,14 +4744,15 @@
+@@ -4219,14 +4746,15 @@
  	BOOL _complained;
  }
  
@@ -4537,7 +4549,7 @@
  
  	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
  	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
-@@ -4238,7 +4764,7 @@
+@@ -4238,7 +4766,7 @@
  		if (texture == nil) {
  			continue;
  		}
@@ -4546,7 +4558,7 @@
          {
              const bool surface=[(id<MTLTexture>)texture iosurface]!=NULL || [(id<MTLTexture>)texture parentTexture]!=nil;
              const NSUInteger la=[attachment loadAction],sa=[attachment storeAction];
-@@ -4251,29 +4777,11 @@
+@@ -4251,29 +4779,11 @@
  		_nativeColorLayer[i] = (unsigned)([texture textureType] == MTLTextureType3D ? [attachment depthPlane]
  		                                                                         : [attachment slice]);
  		_colorCount = i + 1;
@@ -4581,7 +4593,7 @@
  		if ([attachment loadAction] == MTLLoadActionClear) {
  			MTLClearColor c = [attachment clearColor];
  
-@@ -4310,11 +4818,19 @@
+@@ -4310,11 +4820,27 @@
  	id stex = [sa texture];
  
  	if (ztex != nil && stex != nil && ztex != stex) {
@@ -4599,6 +4611,14 @@
 +		native_bind(&_depth, ztex != nil ? ztex : stex);
 +		_nativeDepthLevel = (unsigned)[at level];
 +		_nativeDepthLayer = (unsigned)[at slice];
++		_nativeDepthKeeps=0;
++		if(_depth!=nil) {
++			const NSUInteger pf=[(id<MTLTexture>)_depth pixelFormat];
++			const bool both=pf==MTLPixelFormatDepth32Float_Stencil8 || pf==255 /* Depth24Unorm_Stencil8 */;
++			if(ztex!=nil?[za storeAction]!=MTLStoreActionDontCare:both)_nativeDepthKeeps|=1;
++			if(stex!=nil?[sa storeAction]!=MTLStoreActionDontCare:both)_nativeDepthKeeps|=2;
++			if([(id<MTLTexture>)_depth iosurface]!=NULL || [(id<MTLTexture>)_depth parentTexture]!=nil)_nativeDepthKeeps|=4;
++		}
 +		native_bind(&_nativeResolve[8], [at resolveTexture]);
 +		_nativeStore[8] = (unsigned)[at storeAction];
 +		_nativeResolveLevel[8] = (unsigned)[at resolveLevel];
@@ -4606,7 +4626,7 @@
  		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
  			_clearDepth = (float)[za clearDepth];
  			_clearsDepth = YES;
-@@ -4329,7 +4845,18 @@
+@@ -4329,7 +4855,18 @@
  
  - (id)device { NATIVE_OBJECT_LOCK;  return [_commandBuffer device]; }
  
@@ -4626,7 +4646,7 @@
  
  /*
   * One table, two meanings, and the offset is no longer thrown away.
-@@ -4350,7 +4877,7 @@
+@@ -4350,7 +4887,7 @@
  		_complained = YES;
  		return;
  	}
@@ -4635,7 +4655,7 @@
  	_vertexBufferOffsets[index] = offset;
  	if (index + 1 > _vertexBufferCount) {
  		_vertexBufferCount = (unsigned)index + 1;
-@@ -4377,7 +4904,7 @@
+@@ -4377,7 +4914,7 @@
  		_complained = YES;
  		return;
  	}
@@ -4644,7 +4664,7 @@
  	_fragmentBufferOffsets[index] = offset;
  	if (index + 1 > _fragmentBufferCount) {
  		_fragmentBufferCount = (unsigned)index + 1;
-@@ -4407,7 +4934,7 @@
+@@ -4407,7 +4944,7 @@
  	if (index >= RW_MAX_BUFFERS) {
  		return;
  	}
@@ -4653,7 +4673,7 @@
  	if (index + 1 > _fragmentTextureCount) {
  		_fragmentTextureCount = (unsigned)index + 1;
  	}
-@@ -4418,7 +4945,7 @@
+@@ -4418,7 +4955,7 @@
  	if (index >= RW_MAX_BUFFERS) {
  		return;
  	}
@@ -4662,7 +4682,7 @@
  	if (index + 1 > _fragmentSamplerCount) {
  		_fragmentSamplerCount = (unsigned)index + 1;
  	}
-@@ -4449,9 +4976,9 @@
+@@ -4449,9 +4986,9 @@
      if(r.x>UINT32_MAX||r.y>UINT32_MAX||r.width>UINT32_MAX||r.height>UINT32_MAX){[_commandBuffer failWith:"scissor exceeds 32-bit range"];return;}
      _nativeScissor[0]=r.x;_nativeScissor[1]=r.y;_nativeScissor[2]=r.width;_nativeScissor[3]=r.height;_nativeFlags|=2;
  }
@@ -4675,7 +4695,7 @@
  
  /* The depth/stencil state, recorded like the pipeline state: nothing runs at encode time,
   * so what a draw tests against is whatever was bound when that draw was encoded. A state
-@@ -4465,7 +4992,7 @@
+@@ -4465,7 +5002,7 @@
  		         class_getName(object_getClass(state)));
  		state = nil;
  	}
@@ -4684,7 +4704,7 @@
  }
  - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
  { NATIVE_OBJECT_LOCK; 
-@@ -4544,6 +5071,12 @@
+@@ -4544,6 +5081,12 @@
      memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);
      memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);
      memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);
@@ -4697,7 +4717,7 @@
      _nativeClearMask=0;_clears=NO;_clearsDepth=NO;_clearsStencil=NO;
  	work->primitive = (unsigned)primitive;
  	work->vertexStart = (unsigned)start;
-@@ -4656,26 +5189,31 @@
+@@ -4656,26 +5199,31 @@
  
  - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
  { NATIVE_OBJECT_LOCK; 
@@ -4734,7 +4754,7 @@
  }
  - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range
  { NATIVE_OBJECT_LOCK; 
-@@ -4786,9 +5324,11 @@
+@@ -4786,9 +5334,11 @@
  	indirectBuffer:(id)indirectBuffer
    indirectBufferOffset:(NSUInteger)offset
  { NATIVE_OBJECT_LOCK; 
@@ -4749,7 +4769,7 @@
  }
  - (void)drawIndexedPrimitives:(NSUInteger)primitive
  		    indexType:(NSUInteger)type
-@@ -4797,8 +5337,11 @@
+@@ -4797,8 +5347,11 @@
  	       indirectBuffer:(id)indirectBuffer
  	 indirectBufferOffset:(NSUInteger)indirectOffset
  { NATIVE_OBJECT_LOCK; 
@@ -4763,7 +4783,7 @@
  }
  
  /* Raster state the contract does not carry yet. Collected here with one line each so that
-@@ -4816,23 +5359,16 @@
+@@ -4816,23 +5369,16 @@
  }
  - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count
  { NATIVE_OBJECT_LOCK; 
@@ -4790,7 +4810,7 @@
  }
  /* The stencil reference, which Metal keeps on the encoder and not in the state object, so
   * it is recorded with the draw like the clear colour. */
-@@ -4846,9 +5382,23 @@
+@@ -4846,9 +5392,23 @@
  	_stencilReference[0] = front;
  	_stencilReference[1] = back;
  }
@@ -4815,7 +4835,7 @@
  }
  - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const void *)mappings
  { NATIVE_OBJECT_LOCK; 
-@@ -4868,6 +5418,7 @@
+@@ -4868,6 +5428,7 @@
  - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
  { NATIVE_OBJECT_LOCK; 
      if(index>=8)return;
@@ -4823,16 +4843,25 @@
      if(action==MTLStoreActionDontCare && (_nativeOwnTargets&(1u<<index)))_nativeDiscardStore|=1u<<index;
      else _nativeDiscardStore&=~(1u<<index);
  }
-@@ -4878,7 +5429,7 @@
+@@ -4878,8 +5439,15 @@
      work->colorCount=_colorCount;for(unsigned i=0;i<8;i++)work->color[i]=_color[i];
      [_commandBuffer recordWork:work];[work release];
  }
 -- (void)setDepthStoreAction:(NSUInteger)action                 { NATIVE_OBJECT_LOCK;  (void)action; }
-+- (void)setDepthStoreAction:(NSUInteger)action                 { NATIVE_OBJECT_LOCK;  _nativeStore[8]=(unsigned)action; }
- - (void)setStencilStoreAction:(NSUInteger)action               { NATIVE_OBJECT_LOCK;  (void)action; }
+-- (void)setStencilStoreAction:(NSUInteger)action               { NATIVE_OBJECT_LOCK;  (void)action; }
++- (void)setDepthStoreAction:(NSUInteger)action
++{ NATIVE_OBJECT_LOCK;
++    _nativeStore[8]=(unsigned)action;
++    _nativeDepthKeeps=(_nativeDepthKeeps&~1u)|(action!=MTLStoreActionDontCare?1:0);
++}
++- (void)setStencilStoreAction:(NSUInteger)action
++{ NATIVE_OBJECT_LOCK;
++    _nativeDepthKeeps=(_nativeDepthKeeps&~2u)|(action!=MTLStoreActionDontCare?2:0);
++}
  - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
  { NATIVE_OBJECT_LOCK; 
-@@ -5549,7 +6100,7 @@
+ 	(void)options; (void)index;
+@@ -5549,7 +6117,7 @@
   * -endEncoding undefined, and this driver would still record it; refusing that is separate
   * work and nothing has asked for it.
   */
@@ -4841,7 +4870,7 @@
  { NATIVE_OBJECT_LOCK; 
      if(_nativeClearMask || _clearsDepth || _clearsStencil) {
          SweetNativeMetalWork *work=[SweetNativeMetalWork new];work->nativeClearOnly=YES;
-@@ -5557,11 +6108,31 @@
+@@ -5557,11 +6125,35 @@
          work->nativeClearMask=_nativeClearMask;memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);
          memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);
          work->depth=_depth;work->clearDepth=_clearDepth;work->clearStencil=_clearStencil;
@@ -4858,6 +4887,10 @@
 +        _nativeEnded=YES;
 +        [self nativeEndVisibility];
 +        [self nativeFlushClear];
++        if(_depth!=nil && !_nativeDepthKeeps && native_discard_mode()>0) {   /* before a resolve ends the pass for the GPU */
++            SweetNativeMetalWork *work=[SweetNativeMetalWork new];work->nativeDiscard=0x100;work->depth=_depth;
++            [_commandBuffer recordWork:work];[work release];
++        }
 +        for(unsigned i=0;i<9;i++) {
 +            const unsigned store=_nativeStore[i];
 +            id from=i<8?_color[i]:_depth;
@@ -4875,7 +4908,7 @@
      [super endEncoding];
  }
  
-@@ -5576,6 +6147,7 @@
+@@ -5576,6 +6168,7 @@
  	id _textures[RW_MAX_BUFFERS];
  	id _samplers[RW_MAX_BUFFERS];
  	unsigned _highest, _highestTexture, _highestSampler;
@@ -4883,7 +4916,7 @@
  	BOOL _complained;
  }
  
-@@ -5590,11 +6162,17 @@
+@@ -5590,11 +6183,17 @@
  	return self;
  }
  
@@ -4902,7 +4935,7 @@
  }
  
  - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
-@@ -5611,7 +6189,7 @@
+@@ -5611,7 +6210,7 @@
  	 * library takes a `constant` binding at any offset (uploading the block when the
  	 * GPU cannot fetch from that offset) and refuses a `device` one the GPU cannot
  	 * fetch from, by name, where the shader's own address space is in hand. */
@@ -4911,7 +4944,7 @@
  	_offsets[index] = offset;
  	if (index + 1 > _highest) {
  		_highest = (unsigned)index + 1;
-@@ -5625,7 +6203,7 @@
+@@ -5625,7 +6224,7 @@
  		         (unsigned long)index, RW_MAX_BUFFERS);
  		return;
  	}
@@ -4920,7 +4953,7 @@
  	if (index + 1 > _highestTexture) {
  		_highestTexture = (unsigned)index + 1;
  	}
-@@ -5645,7 +6223,7 @@
+@@ -5645,7 +6244,7 @@
  		         (unsigned long)index, RW_MAX_BUFFERS);
  		return;
  	}
@@ -4929,7 +4962,7 @@
  	if (index + 1 > _highestSampler) {
  		_highestSampler = (unsigned)index + 1;
  	}
-@@ -5716,6 +6294,7 @@
+@@ -5716,6 +6315,7 @@
  	work->size[1] = (unsigned)size.height;
  	work->size[2] = (unsigned)size.depth;
  	work->threadgroupBytes = (unsigned)_threadgroupLength;
@@ -4937,7 +4970,7 @@
  	[_commandBuffer recordWork:work];
  	[work release];
  }
-@@ -5725,23 +6304,14 @@
+@@ -5725,23 +6325,14 @@
   * threads the application did not ask for. */
  - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
  { NATIVE_OBJECT_LOCK; 
@@ -4969,7 +5002,7 @@
  }
  
  - (void)useResource:(id)resource usage:(NSUInteger)usage { NATIVE_OBJECT_LOCK;  (void)resource; (void)usage; }
-@@ -5830,9 +6400,10 @@
+@@ -5830,9 +6421,10 @@
  			  indirectBufferOffset:(NSUInteger)offset
  			 threadsPerThreadgroup:(MTLSize)size
  { NATIVE_OBJECT_LOCK; 

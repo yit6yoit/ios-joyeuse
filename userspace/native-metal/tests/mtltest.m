@@ -137,7 +137,7 @@ static void t_webgl(void)
     NSError *e = nil; id<MTLLibrary> l = [[dev newLibraryWithSource:text options:nil error:&e] autorelease]; if (!l) { bad("%s", e.localizedDescription.UTF8String); return; }
     MTLFunctionConstantValues *k = [[[MTLFunctionConstantValues alloc] init] autorelease]; const bool val[2] = { false, true }; [k setConstantValues:val type:MTLDataTypeBool withRange:NSMakeRange(0, 2)];
     static NSString *const names[3][2] = { { @"v", @"f" }, { @"v", @"g" }, { @"pv", @"pf" } }; static const char *const what[3] = { "outputs switched off", "sample mask switched on", "point position alone" };
-    for (unsigned m = 0; m < 24; m++) {
+    for (unsigned m = 0; m < 24; m++) @autoreleasepool {   /* the pictures go before the next ones come: a program has room for some 200 MB */
         const unsigned kind = m / 8, n = m & 1 ? 1024 : 64, s = m & 2 ? 4 : 1; const bool z = m & 4; if (kind == 1 && s == 1) continue; char w[90]; snprintf(w, sizeof w, "%s, %u pixels, %u samples%s", what[kind], n, s, z ? ", depth" : "");
         id<MTLFunction> vf = [[l newFunctionWithName:names[kind][0] constantValues:k error:&e] autorelease], ff = [[l newFunctionWithName:names[kind][1] constantValues:k error:&e] autorelease]; if (!vf || !ff) { bad("%s", e.localizedDescription.UTF8String); return; }
         id<MTLTexture> ms = s > 1 ? tex(MTLPixelFormatRGBA8Unorm, n, s, 1) : nil, t = tex(MTLPixelFormatRGBA8Unorm, n, 1, 1), zt = z ? tex(MTLPixelFormatDepth32Float, n, s, 1) : nil; NEED(t);
@@ -174,6 +174,28 @@ static void t_vertex_texture(void)
     id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1), s = tex(MTLPixelFormatRGBA8Unorm, 1, 1, 1); id p = mkpipe(@"vt", @"fc", nil); const uint8_t c[4] = { 30, 220, 90, 255 }; NEED(t && s && p); [s replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:c bytesPerRow:4];
     id<MTLSamplerState> sm = [[dev newSamplerStateWithDescriptor:[[[MTLSamplerDescriptor alloc] init] autorelease]] autorelease]; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))];
     [e setRenderPipelineState:p]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexTexture:s atIndex:0]; [e setVertexSamplerState:sm atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb); is(t, 8, 8, 30, 220, 90, "vertex texture");
+}
+/* what a pass clears, keeps and drops: two colours with clears of their own and depth, several sizes, 1 and 4 samples */
+static void t_clears(void)
+{
+    MTLDepthStencilDescriptor *dd = [[[MTLDepthStencilDescriptor alloc] init] autorelease]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES; id<MTLDepthStencilState> ds = [[dev newDepthStencilStateWithDescriptor:dd] autorelease];
+    for (unsigned m = 0; m < 24; m++) @autoreleasepool {
+        const NSUInteger n = m & 1 ? 1024 : 48, s = m & 2 ? 4 : 1; const bool drop = m & 4; const MTLPixelFormat zf = m / 8 == 0 ? MTLPixelFormatDepth32Float : m / 8 == 1 ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatInvalid; char w[120];
+        id<MTLTexture> t[2] = { tex(MTLPixelFormatRGBA8Unorm, n, 1, 1), tex(MTLPixelFormatRGBA8Unorm_sRGB, n, 1, 1) }, c[2] = { t[0], t[1] }, z = zf ? tex(zf, n, s, 1) : nil; if (s > 1) for (unsigned i = 0; i < 2; i++) c[i] = tex(t[i].pixelFormat, n, s, 1); NEED(t[0] && t[1] && c[0] && c[1] && (z || !zf));
+        id p = mkpipe(@"vs", @"f2", ^(MTLRenderPipelineDescriptor *d) { d.sampleCount = s; d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm_sRGB; d.depthAttachmentPixelFormat = zf; if (zf == MTLPixelFormatDepth32Float_Stencil8) d.stencilAttachmentPixelFormat = zf; }); NEED(p);
+        for (unsigned round = 0; round < 3; round++) {   /* 0: clears and a left half in front of the depth; 1: the same targets again, loaded, right half; 2: only cleared */
+            MTLRenderPassDescriptor *d = pass(c[0], MTLClearColorMake(.2, .4, .6, 1)); d.colorAttachments[1].texture = c[1]; d.colorAttachments[1].clearColor = MTLClearColorMake(1, 0, .2140411, 1);
+            for (unsigned i = 0; i < 2; i++) { d.colorAttachments[i].loadAction = round == 1 ? MTLLoadActionLoad : MTLLoadActionClear; d.colorAttachments[i].storeAction = MTLStoreActionStore; if (s > 1) { d.colorAttachments[i].resolveTexture = t[i]; d.colorAttachments[i].storeAction = MTLStoreActionStoreAndMultisampleResolve; } }
+            if (z) { const MTLStoreAction st = drop ? MTLStoreActionDontCare : MTLStoreActionStore; const MTLLoadAction la = round == 1 && !drop ? MTLLoadActionLoad : MTLLoadActionClear; d.depthAttachment.texture = z; d.depthAttachment.clearDepth = .5; d.depthAttachment.loadAction = la; d.depthAttachment.storeAction = st; if (zf == MTLPixelFormatDepth32Float_Stencil8) { d.stencilAttachment.texture = z; d.stencilAttachment.loadAction = la; d.stencilAttachment.storeAction = st; } }
+            id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+            if (round < 2) { [e setRenderPipelineState:p]; if (z) [e setDepthStencilState:ds]; [e setScissorRect:(MTLScissorRect){ round * n / 2, 0, n / 2, n }];
+                [e setVertexBuffer:tri(.25f) offset:0 atIndex:0]; [e setVertexBuffer:uni(1, 0, 0) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (z) { [e setScissorRect:(MTLScissorRect){ 0, 0, n, n }]; [e setVertexBuffer:tri(.75f) offset:0 atIndex:0]; [e setVertexBuffer:uni(0, 0, 0) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; } }   /* behind the .5 the depth was cleared to: not to be seen */
+            [e endEncoding]; end(cb);
+            for (unsigned half = 0; half < 2; half++) for (unsigned y = 0; y < 2; y++) { const bool drawn = round < 2 && half <= round; const NSUInteger x = half ? n - 5 : 4, yy = y ? n - 5 : 4; snprintf(w, sizeof w, "%lu pixels, %lu samples, depth format %lu%s, round %u, %s", (unsigned long)n, (unsigned long)s, (unsigned long)zf, drop ? " dropped" : "", round, drawn ? "drawn" : "cleared");
+                is(t[0], x, yy, drawn ? 255 : 51, drawn ? 0 : 102, drawn ? 0 : 153, w); is(t[1], x, yy, drawn ? 0 : 255, drawn ? 255 : 0, drawn ? 255 : 127, w); }
+        }
+    }
 }
 static void t_depth(void)
 {   /* depth-only pass without a fragment function, then a pass that tests against it with a bias */
@@ -376,7 +398,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

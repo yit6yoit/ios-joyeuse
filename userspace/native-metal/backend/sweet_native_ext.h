@@ -42,6 +42,7 @@ int rwa_clear(struct rwa_device *, struct rwa_texture *const *, unsigned, unsign
  * until something writes them), so the tile memory is neither filled from nor written back to them. Whole
  * one-level one-layer textures only; others are left alone. Always succeeds. */
 void rwa_discard(struct rwa_device *, struct rwa_texture *const *, unsigned count, unsigned mask);
+void rwa_discard_depth(struct rwa_device *, struct rwa_texture *);   /* depth and stencil both */
 /* MTLBlitCommandEncoder primitives (26c: the donor had no blit encoder, so QuartzCore's copies were dropped).
  * Origins/sizes are {x, y, z}; slice is the array layer (or cube face). Inside a command transaction they are
  * recorded on the context; outside one they finish before returning. */

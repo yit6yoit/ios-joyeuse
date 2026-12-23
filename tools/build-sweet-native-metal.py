@@ -321,6 +321,16 @@ static struct pipe_resource *
 fd_resource_from_handle(struct pipe_screen *pscreen,
 """))
 
+def adapt_depth_tiles(mesa):
+    # The size of a tile: layout.cpp already counts every sample of a multisampled depth buffer, and Mesa multiplied it by
+    # the samples once more. With four of them a tile was a quarter of what fits: 936 tiles for a full-screen pass of
+    # Maps, too many for sorting the draws into them, so the GPU went through all 148 draws 936 times (0.2 s a picture).
+    p=mesa/'src/gallium/drivers/freedreno/freedreno_gmem.c'
+    text=exact(p.read_text(),"key->zsbuf_cpp[0] = rsc->layout.cpp * pfb->samples;",
+        "/* layout.cpp includes the samples the buffer has by itself */\n      key->zsbuf_cpp[0] = rsc->layout.cpp / fd_resource_nr_samples(&rsc->b.b) * pfb->samples;")
+    p.write_text(exact(text,"key->zsbuf_cpp[1] = rsc->stencil->layout.cpp * pfb->samples;",
+        "key->zsbuf_cpp[1] = rsc->stencil->layout.cpp / fd_resource_nr_samples(&rsc->stencil->b.b) * pfb->samples;"))
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -342,6 +352,7 @@ def prepare_mesa(donor,archive):
     adapt_unused_targets(mesa)
     adapt_conversion_folding(mesa)
     adapt_buffer_images(mesa)
+    adapt_depth_tiles(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()
