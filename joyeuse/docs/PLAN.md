@@ -30,6 +30,9 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0125 | Slower CPU clocks from 90 °C, lowest from 97 °C: iOS finds no temperature sensors here. Measured: 51 °C in normal use, 79 °C after 95 s with all cores busy. Tested with the limit at 60 °C (first step and return); the lowest step was not reached |
 | 0126 | The signal limits wifid asks the driver for (`RSSI_BOUNDS`). Refused, its threshold stayed 0 and iOS joined no known network by itself |
 | 0127 | Room for 512 frames on the way to `wland` (was 64): an upload's bursts were lost at 802.11n/ac speed |
+| 0128 | USB comes back after the cable was out. Not proven yet |
+| 0129 | The GPU for programs of their own (up to then only the display service used it), some 200 MB of memory each |
+| 0130 | A GPU that hangs is restarted (proven with a real hang: 0.6 ms, everything carried on) |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -53,6 +56,22 @@ buffers moved out of the slow device mapping (`userspace/wifi` 0013, kernel patc
 code and was seen in scans, but the router was too far away for it to be chosen, so it has not been measured. If a start with
 the fast rates goes wrong, the next one falls back to 802.11g by itself (`/var/local/wlan-ht.trying`).
 
+**3D graphics, 2026-12-23.** The graphics plug-in (`userspace/native-metal`) takes shaders as text, through iOS's own compiler, and
+says it is GPU family Apple 3, which WebKit asks for. WebGL's own test page: 15 of 15, WebGL 2: 21 of 21. What was in the way,
+for the next time a picture stays empty:
+
+- *Shader outputs:* one that is switched off by a function constant must not be written at all, and the position has to be the
+  first output of a vertex shader, or the GPU loses the triangles when it sorts them into tiles.
+- *Maps was a black area:* an iPhone X's display chip shows several pictures over each other, the display driver here one.
+  The plug-in sets Core Animation's switch `CA_DISABLE_DETACHED` in `backboardd`; `SWEET_SCREEN_LAYERS=1` leaves it alone.
+- *Maps was slow (6 pictures a second):* Mesa counted the samples of smoothed depth buffers twice, which made the tiles four times
+  too small, and clears were jobs of their own. Now about 23; the test scene with 400 cubes runs at 60.
+- *Measuring:* `MESA_GPU_TRACES=print` and `MESA_GPU_TRACEFILE=FILE` in `/var/local/sweet-native-env` time every GPU step.
+  With the screen off the phone is much slower: wake it first.
+
+All programs share the GPU's address space: a hostile native app could in theory read other programs' pictures. WebGL pages cannot
+form such addresses.
+
 ## Next steps
 
 | Step | Needs |
@@ -61,7 +80,7 @@ the fast rates goes wrong, the next one falls back to 802.11g by itself (`/var/l
 | Headphones, turning the phone, proximity | You: hands |
 | Start without a PC: `scripts/boot-partition.sh install IMAGE` | Your decision: it writes the `boot` partition |
 | More speed: compressed (UBWC) screen buffers | Work in the kernel's display driver and the graphics plug-in |
-| WebGL and games: the graphics plug-in only takes precompiled shaders (`newLibraryWithSource` refuses, and WebKit falls back to OpenGL, which does not exist here) | Connecting iOS's own shader compiler (MTLCompilerService), then claiming GPU family Apple 3 |
+| Big games: more graphics memory for one program, smoothing resolved inside the tiles | Kernel patch 0129 (address window) and the graphics plug-in |
 | Camera, calls, Face ID | Not planned: no driver or no matching hardware |
 
 ## Which port (as first chosen)

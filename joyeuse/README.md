@@ -18,7 +18,8 @@ branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
 | Speaker, sound engine, motion sensors | Headphones, microphone: untested |
 | Battery level, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
 | About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store opens; installing apps and Apple ID: untested |
-| Video, H.264 and HEVC at full speed; Safari with fast JavaScript and video, scrolling at 48-59 fps | WebGL in Safari, games that compile their shaders while running |
+| Video, H.264 and HEVC at full speed; Safari with fast JavaScript, video and WebGL 1 and 2, scrolling at 48-59 fps | Siri: blank |
+| 3D: shaders compiled while a program runs, SceneKit, SpriteKit, Core Image; Maps (about 23 pictures a second while dragged) | Programs that need more than some 200 MB of graphics memory |
 
 Apple's security is mostly off, so keep nothing personal on it, and it is not a phone to rely on for emergency calls.
 Apple's own update services are switched off on purpose: an update would destroy the installation.
