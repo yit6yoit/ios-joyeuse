@@ -1,0 +1,437 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: the next frame is prepared while the GPU draws this one (sweetfb_depth=2)
+
+CoreAnimation waited for the frame it had just handed in: until the GPU had drawn
+it, the present thread had seen that, and a second GPU job had scaled it onto the
+panel. Only then did it start the next frame, so drawing and preparing never
+overlapped (gate 20 ms + scaling 5 ms + CoreAnimation's own work = 25-30 fps in
+full scenes).
+
+Now the scaling is queued at SwapEnd, right behind the frame's own GPU work, into a
+third panel buffer (RAM at 0xb0400000, which this kernel does not manage), and
+SwapWait for the newest frame waits for the one before it. sweetfb_depth=1 is the
+old way.
+
+diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
+index f814150..7f88663 100644
+--- a/bsd/dev/joyeuse_rig.c
++++ b/bsd/dev/joyeuse_rig.c
+@@ -45,6 +45,7 @@ extern uint32_t sweet_fb_shown(uint32_t *row);  /* SweetFramebuffer.cpp; row 0:
+ #define RIG_FB_PA       0x9c000000UL
+ #define RIG_FB_BYTES    (1080u * 2400u * 4u)
+ #define RIG_FB_REGION   (2u * 0xa00000u)        /* both buffers of the page flip */
++#define RIG_FB_THIRD    0xb0400000UL            /* its third one (0120), "at" RIG_FB_REGION */
+ #define RIG_CHUNK       (1u << 20)              /* the UFS bounce buffer */
+ #define RIG_BLOCK       4096u
+ #define RIG_SLOT        2560u                   /* blocks per screenshot */
+@@ -71,7 +72,14 @@ struct rig_header {
+ static uint32_t rig_secs, rig_shots = 30, rig_id, rig_seq;
+ static uint64_t rig_start;
+ static volatile uint32_t *rig_wdt, *rig_imem;
+-static const volatile uint64_t *rig_fb;
++static const volatile uint64_t *rig_fb, *rig_third;
++
++/* Panel memory at `off`, counted as sweet_fb_shown() does. */
++static const volatile uint64_t *
++rig_at(uint32_t off)
++{
++	return off >= RIG_FB_REGION && rig_third != NULL ? rig_third + (off - RIG_FB_REGION) / 8 : rig_fb + off / 8;
++}
+ static uint64_t rig_page[RIG_BLOCK / 8];
+ static const struct rig_step *rig_script;
+ static unsigned rig_steps;
+@@ -102,7 +110,7 @@ rig_shot(void)
+ 		return;
+ 	}
+ 	for (uint32_t off = 0; off < total && !error; off += RIG_CHUNK) {
+-		error = sweet_ufs_rig_write(first + 1 + off / RIG_BLOCK, rig_fb + (shown + off) / 8, MIN(RIG_CHUNK, total - off));
++		error = sweet_ufs_rig_write(first + 1 + off / RIG_BLOCK, rig_at(shown + off), MIN(RIG_CHUNK, total - off));
+ 	}
+ 	if (!error) {
+ 		bzero(rig_page, sizeof(rig_page));
+@@ -212,6 +220,7 @@ rig_thread(__unused void *arg, __unused wait_result_t wr)
+ 	rig_reason();
+ 	/* not ml_io_map: its submap is 8 MiB for the whole kernel */
+ 	rig_fb = (const volatile uint64_t *)ml_io_map_unmappable(RIG_FB_PA, RIG_FB_REGION, VM_WIMG_WCOMB);
++	rig_third = (const volatile uint64_t *)ml_io_map_unmappable(RIG_FB_THIRD, RIG_FB_REGION / 2, VM_WIMG_WCOMB);
+ 	printf("JOYEUSE RIG: run %u, %u s, shots every %u s, %u script steps\n", rig_id, rig_secs, rig_shots, rig_steps);
+ 	for (;;) {
+ 		const uint32_t now = rig_ms();
+@@ -316,7 +325,7 @@ joyeuse_rig_screen(uint64_t *to, uint32_t offset, uint32_t bytes)
+ 	const uint32_t shown = sweet_fb_shown(&row);
+ 	for (uint32_t i = 0; i < bytes / 8; i++) {
+ 		const uint32_t at = offset + i * 8;     /* rows of 4320 bytes for the reader */
+-		to[i] = rig_fb[(row ? shown + at / 4320 * row + at % 4320 : at) / 8];
++		to[i] = *rig_at(row ? shown + at / 4320 * row + at % 4320 : at);
+ 	}
+ 	return bytes;
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 400eded..d495595 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -67,6 +67,8 @@ extern "C" void *sweet_native_adreno_kmap(void *task, uint64_t address, uint64_t
+ extern "C" int sweet_native_adreno_kunmap(void *cookie);
+ extern "C" int sweet_native_adreno_submit_async(const uint32_t *words, unsigned count, unsigned *fence);
+ extern "C" int sweet_native_adreno_fence_wait(unsigned fence, unsigned timeout_us);
++extern "C" int sweet_native_adreno_fence_sleep(unsigned fence, unsigned timeout_us);
++extern "C" uint32_t sweet_native_adreno_written(uint64_t physical);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ /* MDP INTF timing engines (sweet DT qcom,sde-intf-off 0x6b000.. from
+@@ -179,19 +181,31 @@ public:
+ 	void scaleSetup(void);
+ 	bool presentScaled(SweetSurface *s, bool drawnByGpu);
+ 	uint64_t gpuSourceIova(SweetSurface *s);
+-	bool gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch);
++	bool gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch, unsigned *queued = NULL);
+ 	/* joyeuse 0112 (sweetfb_flip=1): two panel-size buffers in the bootloader's display memory. The GPU scales a
+ 	 * frame into the hidden one, the display controller switches to it at the next refresh: no copy, no tearing. */
++	/* joyeuse 0120 (sweetfb_depth=2, the default; 1: as before): a third buffer. The scaling is queued behind the
++	 * frame's own GPU work as soon as CoreAnimation hands the frame in, and SwapWait for the newest frame waits for
++	 * the one before it: CoreAnimation prepares the next frame while the GPU draws this one. All under fLock. */
++	unsigned      fBufs;                    /* 2, or 3 with depth 2 */
++	unsigned      fPrevScan;                /* what the panel still reads while fFlipPending */
++	int           fPendingBuf, fPresentBuf, fReservedBuf;   /* -1: none, the present thread scales the frame */
++	uint32_t      fPendingBlit, fPresentBlit;               /* fence of the scaling */
++	IOLock       *fScaleLock;               /* gpuScale: two threads use it now */
++	uint64_t      fStatsEarly;
++	int freeBufferLocked(void);
++	int scaleEarly(const uint8_t *rec, SweetSurface **surf, uint32_t *fence);
++	bool presentEarly(void);
+ 	int           fFlip;                    /* 0 not asked or off, 1 wanted, 2 running */
+ 	bool          fFlipPending;
+ 	unsigned      fScan;                    /* the buffer shown, or about to be */
+ 	volatile uint32_t *fMdp;
+ 	uint32_t      fPipe, fPipeFlush, fFirstRow;
+ 	uintptr_t     fFirstPixels;
+-	uint64_t      fBufPhys[2];
+-	uintptr_t     fBufVA[2];
+-	IOMemoryMap  *fBufMap;
+-	void         *fScanMap[2];
++	uint64_t      fBufPhys[3];
++	uintptr_t     fBufVA[3];
++	IOMemoryMap  *fBufMap, *fThirdMap;
++	void         *fScanMap[3];
+ 	uint64_t      fStatsFlips, fStatsFlipWaitUs, fStatsFlipGpuUs, fStatsUnderruns, fStatsFlipGuards;
+ 	bool flipSetup(void);
+ 	bool flipWait(void);
+@@ -639,7 +653,8 @@ AppleCLCD::rearmVsync(void)
+ 			const uint64_t flips = __atomic_exchange_n(&fStatsFlips, 0, __ATOMIC_RELAXED);
+ 			const uint64_t wait_us = __atomic_exchange_n(&fStatsFlipWaitUs, 0, __ATOMIC_RELAXED);
+ 			const uint64_t gpu_us = __atomic_exchange_n(&fStatsFlipGpuUs, 0, __ATOMIC_RELAXED);
+-			IOLog("SWEET FLIP: flips=%llu wait_avg_us=%llu gpu_avg_us=%llu guards=%llu underruns=%llu\n", flips,
++			IOLog("SWEET FLIP: flips=%llu early=%llu wait_avg_us=%llu gpu_avg_us=%llu guards=%llu underruns=%llu\n", flips,
++			    __atomic_exchange_n(&fStatsEarly, 0, __ATOMIC_RELAXED),
+ 			    flips ? wait_us / flips : 0, flips ? gpu_us / flips : 0,
+ 			    __atomic_exchange_n(&fStatsFlipGuards, 0, __ATOMIC_RELAXED),
+ 			    __atomic_exchange_n(&fStatsUnderruns, 0, __ATOMIC_RELAXED));
+@@ -907,7 +922,12 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		const uint32_t id = get32(rec, 0x54 + 4 * i);
+ 		surf[i] = (mask & (1u << i)) && id != 0 ? sweet_surface_copy(id) : NULL;
+ 	}
++	uint32_t blit = 0;
++	const int buf = scaleEarly(rec, surf, &blit);
+ 	IOLockLock(fLock);
++	fReservedBuf = -1;
++	fPendingBuf = buf;
++	fPendingBlit = blit;
+ 	if (fDirty && !fPowerOff) {
+ 		__atomic_add_fetch(&fStatsDropped, 1, __ATOMIC_RELAXED);        /* the frame before was never shown */
+ 	}
+@@ -958,6 +978,9 @@ AppleCLCD::takePendingLocked(void)
+ 	memcpy(fPresentRec, fPending, SWEET_FB_SWAP_REC_SIZE);
+ 	fPresentFence = fPendingFence;
+ 	fPresentID = fPendingID;
++	fPresentBuf = fPendingBuf;      /* once only: the redraw at display on scales the surface again */
++	fPresentBlit = fPendingBlit;
++	fPendingBuf = -1;
+ 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+ 		fPresentSurf[i] = fPendingSurf[i];
+ 		if (fPresentSurf[i] != NULL) {
+@@ -982,6 +1005,7 @@ AppleCLCD::presentDone(void)
+ 	memcpy(old, fPresentSurf, sizeof(old));
+ 	bzero(fPresentSurf, sizeof(fPresentSurf));
+ 	fPresenting = false;
++	fPresentBuf = -1;
+ 	if (fSwapWaiters) {
+ 		IOLockWakeup(fLock, &fSwapWaiters, false);
+ 	}
+@@ -998,6 +1022,11 @@ AppleCLCD::swapBusyLocked(uint32_t id)
+ 	if (fPowerOff) {
+ 		return false;
+ 	}
++	/* 0120: CoreAnimation asks for the frame it has just handed in, before it draws the next one. That goes into
++	 * the surface of the frame before, so it is enough that nothing older than the newest frame is under way. */
++	if (fBufs == 3 && fFlip == 2 && (id == 0 || id == fPendingID)) {
++		return fDirty && fPresenting;
++	}
+ 	return (fDirty && (id == 0 || (int32_t)(id - fPendingID) >= 0)) ||
+ 	       (fPresenting && (id == 0 || (int32_t)(id - fPresentID) >= 0));
+ }
+@@ -1247,6 +1276,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		~PresentGate(){if(state>0)sweet_native_adreno_cpu_present_end(state);}
+ 	};
+ 	const uint64_t gate_began = mach_absolute_time();
++	if (presentEarly()) {
++		return;
++	}
+ 	/* The first page of every surface shown: the gate waits for the last GPU work that wrote them, not for
+ 	 * whatever the GPU was given since (CoreAnimation's next frame). */
+ 	uint64_t pages[SWEET_FB_LAYERS];
+@@ -1419,6 +1451,7 @@ AppleCLCD::present(const uint8_t *rec)
+ #define SWEET_MDP_LEN           0x30000
+ #define SWEET_FLIP_REGION       0x9c000000ULL
+ #define SWEET_FLIP_BUFFER       0xa00000ULL
++#define SWEET_FLIP_THIRD        0xb0400000ULL           /* 0120: RAM below 4 GiB that this kernel does not manage */
+ #define SWEET_FLIP_ROW          4352u
+ #define SWEET_SSPP_SRC_SIZE     0x00
+ #define SWEET_SSPP_SRC0_ADDR    0x14
+@@ -1443,7 +1476,7 @@ sweet_fb_shown(uint32_t *row)
+ 		return 0;
+ 	}
+ 	*row = fb->fRowBytes;
+-	return (uint32_t)(fb->fScan * SWEET_FLIP_BUFFER);
++	return (uint32_t)(fb->fScan * SWEET_FLIP_BUFFER);      /* buffer 2 lies elsewhere: SWEET_FLIP_THIRD */
+ }
+ 
+ /* Present thread, with the first frame of the GPU. Nothing is written before every check has passed. */
+@@ -1502,12 +1535,31 @@ AppleCLCD::flipSetup(void)
+ 			return false;
+ 		}
+ 	}
++	int depth = 2;
++	PE_parse_boot_argn("sweetfb_depth", &depth, sizeof(depth));
++	unsigned bufs = 2;
++	if (depth == 2 && fScaleLock != NULL) {
++		md = IOMemoryDescriptor::withPhysicalAddress(SWEET_FLIP_THIRD, SWEET_FLIP_BUFFER, kIODirectionInOut);
++		fThirdMap = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++		OSSafeReleaseNULL(md);
++		if (fThirdMap != NULL && fThirdMap->getVirtualAddress() != 0) {
++			fBufPhys[2] = SWEET_FLIP_THIRD;
++			fBufVA[2] = (uintptr_t)fThirdMap->getVirtualAddress();
++			fScanMap[2] = sweet_native_adreno_kmap(NULL, fBufVA[2], fBufPhys[2], SWEET_FLIP_BUFFER,
++			    SWEET_GPU_SCAN_IOVA + 2 * SWEET_FLIP_BUFFER, 1);
++			bufs = fScanMap[2] != NULL ? 3 : 2;
++		}
++		IOLog("SWEET FLIP: %u buffers\n", bufs);
++	}
+ 	fFirstPixels = fPixels;
+ 	fFirstRow = fRowBytes;
+ 	fScan = 0;
+ 	fFlipPending = false;
+ 	gSweetPanel = this;
++	IOLockLock(fLock);
++	fBufs = bufs;
+ 	fFlip = 2;
++	IOLockUnlock(fLock);
+ 	IOLog("SWEET FLIP: on, pipe %#x flush %#x\n", fPipe, fPipeFlush);
+ 	return true;
+ }
+@@ -1563,15 +1615,18 @@ AppleCLCD::flipTo(unsigned idx)
+ 		__atomic_add_fetch(&fStatsFlipGuards, 1, __ATOMIC_RELAXED);
+ 	}
+ 	const uint32_t stride = fMdp[(fPipe + SWEET_SSPP_YSTRIDE0) / 4];
++	IOLockLock(fLock);
+ 	fMdp[(fPipe + SWEET_SSPP_SRC0_ADDR) / 4] = (uint32_t)fBufPhys[idx];
+ 	fMdp[(fPipe + SWEET_SSPP_YSTRIDE0) / 4] = (stride & 0xffff0000u) | SWEET_FLIP_ROW;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fMdp[SWEET_CTL0_FLUSH / 4] = fPipeFlush;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++	fPrevScan = fScan;
+ 	fScan = idx;
+ 	fPixels = fBufVA[idx];          /* the CPU's writes (fade, small updates) go into what is shown */
+ 	fRowBytes = SWEET_FLIP_ROW;
+ 	fFlipPending = true;
++	IOLockUnlock(fLock);
+ 	__atomic_add_fetch(&fStatsFlips, 1, __ATOMIC_RELAXED);
+ }
+ 
+@@ -1599,6 +1654,8 @@ AppleCLCD::scaleSetup(void)
+ 	int on = 1;
+ 	PE_parse_boot_argn("sweetfb_scale", &on, sizeof(on));
+ 	fFlip = 0;
++	fBufs = 2;
++	fPendingBuf = fPresentBuf = fReservedBuf = -1;
+ 	if (!on || (fLogicalW == fWidth && fLogicalH == fHeight)) {
+ 		return;
+ 	}
+@@ -1613,6 +1670,7 @@ AppleCLCD::scaleSetup(void)
+ 	const size_t bytes = ((size_t)fScaledRow * fHeight + 16383) & ~(size_t)16383;
+ 	fScaled = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, 16384);
+ 	fScratch = IOMallocAligned(16384, 16384);
++	fScaleLock = IOLockAlloc();
+ 	if (fScaled == NULL || fScratch == NULL || fScaled->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+ 		fGpuBroken = true;      /* the CPU path needs neither */
+ 	} else {
+@@ -1639,8 +1697,12 @@ AppleCLCD::presentScaled(SweetSurface *s, bool drawnByGpu)
+ 	}
+ 	if (drawnByGpu && !fGpuBroken && fFlip != 0 && (fFlip == 2 || flipSetup()) && flipWait()) {
+ 		const uint64_t began = mach_absolute_time();
+-		const unsigned hidden = fScan ^ 1;
+-		if (gpuScale(s, SWEET_GPU_SCAN_IOVA + hidden * SWEET_FLIP_BUFFER, SWEET_FLIP_ROW)) {
++		IOLockLock(fLock);
++		const int unused = freeBufferLocked();
++		fPresentBuf = unused;           /* the next frame's early scaling keeps off it */
++		IOLockUnlock(fLock);
++		const unsigned hidden = (unsigned)unused;
++		if (unused >= 0 && gpuScale(s, SWEET_GPU_SCAN_IOVA + hidden * SWEET_FLIP_BUFFER, SWEET_FLIP_ROW)) {
+ 			uint64_t ns = 0;
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+ 			__atomic_add_fetch(&fStatsFlipGpuUs, ns / NSEC_PER_USEC, __ATOMIC_RELAXED);
+@@ -1751,10 +1813,105 @@ sweet_pm4_type7(uint32_t opcode, uint32_t count)
+ 	return 0x70000000u | count | (sweet_pm4_parity(count) << 15) | ((opcode & 0x7f) << 16) | (sweet_pm4_parity(opcode) << 23);
+ }
+ 
+-/* Present thread only. True: the whole frame of `s` is scaled to `dst` and the GPU finished. */
++/* fLock held: a panel buffer that is neither shown nor on its way to the panel, -1 if there is none. */
++int
++AppleCLCD::freeBufferLocked(void)
++{
++	const bool latching = fFlipPending && (fMdp[SWEET_CTL0_FLUSH / 4] & fPipeFlush) != 0;
++	for (unsigned i = 0; i < fBufs; i++) {
++		if (i != fScan && !(latching && i == fPrevScan) && !(fPresenting && (int)i == fPresentBuf) &&
++		    !(fDirty && (int)i == fPendingBuf) && (int)i != fReservedBuf) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++/* SwapEnd (CoreAnimation's thread): queue the scaling right behind the GPU work that draws this frame. Only for the
++ * normal case, one full-size surface the GPU has written; -1 leaves the frame to the present thread, as before. */
++int
++AppleCLCD::scaleEarly(const uint8_t *rec, SweetSurface **surf, uint32_t *fence)
++{
++	SweetSurface *s = NULL;
++	uint32_t layer = 0;
++	if (fBufs != 3 || fFlip != 2 || fGpuBroken || fPowerOff || !fConsolePaused) {
++		return -1;
++	}
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if (surf[i] != NULL && s != NULL) {
++			return -1;
++		}
++		if (surf[i] != NULL) {
++			s = surf[i];
++			layer = i;
++		}
++	}
++	if (s == NULL || s == fSurface || s->memory == NULL || s->kernelAddress() == 0 || s->bytesPerElement != 4 ||
++	    s->width < fLogicalW || s->height < fLogicalH) {
++		return -1;
++	}
++	const uint8_t *a = rec + 0x64 + 16 * layer, *b = rec + 0xc4 + 16 * layer;
++	const int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++	const bool whole = (w <= 0 || h <= 0) ? (s->width == fLogicalW && s->height == fLogicalH) :
++	    (w == (int32_t)fLogicalW && h == (int32_t)fLogicalH);
++	if (!whole || get32(a, 0) != 0 || get32(a, 4) != 0 || get32(b, 0) != 0 || get32(b, 4) != 0 ||
++	    (uint64_t)s->offset + (uint64_t)(fLogicalH - 1) * s->bytesPerRow + (uint64_t)fLogicalW * 4 > s->memory->getLength()) {
++		return -1;
++	}
++	IOByteCount span = 0;
++	if (sweet_native_adreno_written(s->memory->getPhysicalSegment(0, &span, kIOMemoryMapperNone)) == 0) {
++		return -1;
++	}
++	IOLockLock(fLock);
++	const int buf = fReservedBuf < 0 && fFlip == 2 ? freeBufferLocked() : -1;
++	if (buf >= 0) {
++		fReservedBuf = buf;
++	}
++	IOLockUnlock(fLock);
++	unsigned queued = 0;
++	if (buf < 0 || !gpuScale(s, SWEET_GPU_SCAN_IOVA + (uint64_t)buf * SWEET_FLIP_BUFFER, SWEET_FLIP_ROW, &queued)) {
++		return -1;
++	}
++	*fence = queued;
++	return buf;
++}
++
++/* Present thread: a frame whose scaling is queued already. False: take the normal way. */
++bool
++AppleCLCD::presentEarly(void)
++{
++	const int buf = fPresentBuf;
++	if (buf < 0 || fFlip != 2) {
++		return false;
++	}
++	const uint64_t began = mach_absolute_time();
++	uint64_t ns = 0;
++	const int error = sweet_native_adreno_fence_sleep(fPresentBlit, 1000000);
++	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++	__atomic_add_fetch(&fStatsGateUs, ns / NSEC_PER_USEC, __ATOMIC_RELAXED);
++	if (error != 0 || !flipWait()) {
++		static unsigned logged;
++		if (logged++ < 8) {
++			IOLog("SWEET FLIP: early frame not shown (%d); presented again\n", error);
++		}
++		return false;
++	}
++	flipTo((unsigned)buf);
++	__atomic_add_fetch(&fStatsEarly, 1, __ATOMIC_RELAXED);
++	return true;
++}
++
++/* True: the whole frame of `s` is scaled to `dst` and the GPU finished; with `queued` (0120) it is only queued, and
++ * that is the fence to wait for. */
+ bool
+-AppleCLCD::gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch)
++AppleCLCD::gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch, unsigned *queued)
+ {
++	struct Hold {
++		IOLock *lock;
++		Hold(IOLock *l): lock(l) { if (lock != NULL) { IOLockLock(lock); } }
++		void drop(void) { if (lock != NULL) { IOLockUnlock(lock); lock = NULL; } }
++		~Hold() { drop(); }
++	} hold(fScaleLock);
+ 	if (s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 || (s->bytesPerRow & 63) ||
+ 	    (s->offset & 63) || s->width == 0 || s->height == 0 || s->width > 0x7fff || s->height > 0x7fff) {
+ 		return false;
+@@ -1827,6 +1984,11 @@ AppleCLCD::gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch)
+ #undef REG
+ 	unsigned fence = 0;
+ 	int error = sweet_native_adreno_submit_async(w, n, &fence);
++	hold.drop();
++	if (error == 0 && queued != NULL) {
++		*queued = fence;
++		return true;
++	}
+ 	if (error == 0) {
+ 		error = sweet_native_adreno_fence_wait(fence, 200000);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 6adcce7..22df1d4 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -129,6 +129,31 @@ extern "C" void sweet_native_adreno_note_write(uint64_t physical,uint32_t fence)
+  for(auto &w:surface_writes)if(w.physical==physical) {w.fence=fence;return;}
+  surface_writes[surface_write_next++%64]={physical,fence};
+ }
++/* 0120: the newest submission that wrote the surface starting at `physical`, 0 if the GPU has not lately. */
++extern "C" uint32_t sweet_native_adreno_written(uint64_t physical)
++{
++ uint32_t fence=0;
++ if(!physical || !__atomic_load_n(&presentation_ready,__ATOMIC_ACQUIRE) || !backend.ring)return 0;
++ IOLockLock(backend.lock);
++ if(healthy())for(const auto &w:surface_writes)if(w.physical==physical) {fence=w.fence;break;}
++ IOLockUnlock(backend.lock);
++ return fence;
++}
++/* 0120: as sweet_native_adreno_fence_wait, but sleeps between the looks: a whole frame may be drawn first. */
++extern "C" int sweet_native_adreno_fence_sleep(unsigned fence,unsigned timeout_us)
++{
++ if(!fence || !__atomic_load_n(&presentation_ready,__ATOMIC_ACQUIRE))return EINVAL;
++ const uint64_t began=backend.clock.now_us(backend.clock.cookie);
++ for(;;) {
++  IOLockLock(backend.lock);
++  const IOReturn result=healthy()?backend.submit->observeFence(fence,&backend.clock,0):kIOReturnIOError;
++  IOLockUnlock(backend.lock);
++  if(result==kIOReturnSuccess)return 0;
++  if(result!=kIOReturnTimeout)return EIO;
++  if(backend.clock.now_us(backend.clock.cookie)-began>=timeout_us)return ETIMEDOUT;
++  sweet_nap_us(100);
++ }
++}
+ /* Newest fence handed out (0 before publication); read without the lock:
+  * a monotonic counter, used only to pick a wait target. */
+ extern "C" uint32_t sweet_native_adreno_last_fence(void)
