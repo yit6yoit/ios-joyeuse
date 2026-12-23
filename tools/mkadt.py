@@ -305,6 +305,10 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
     ])
 
     product_props = d22ap_product()
+    # The screen path is 8-bit BGRA. With the iPhone X's P3 gamut CoreAnimation draws into 10-bit 'b3a8' surfaces
+    # as soon as the GPU is on, which the framebuffer cannot show: black screen (found by ios-sweet).
+    product_props = [(k, cstr('sRGB') if k in ('artwork-display-gamut', 'display-gamut') else v)
+                     for k, v in product_props or []]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     miatoll_touch = []

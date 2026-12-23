@@ -1,0 +1,79 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: calendar from the PMIC's clock (sweetrtc=OFFSET)
+
+Every start began in 1970. The PM6150 RTC goes on while the battery is
+connected; the offset to the real time comes from the boot-args.
+RTC access after DC28088/ios-sweet 0166.
+
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -122,7 +122,8 @@
+ 	if (sid == 0) {
+ 		return peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
+ 		       peripheral == 0x13 || peripheral == 0x15 || peripheral == 0x16 ||
+-		       peripheral == 0x48 || peripheral == 0xb6;
++		       peripheral == 0x48 || peripheral == 0xb6 ||
++		       peripheral == 0x60;      /* RTC: read once for the calendar */
+ 	}
+ 	return sid == 5 && (peripheral == 0xd8 || peripheral == 0xd9);
+ }
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -455,6 +455,45 @@
+ 	}
+ }
+ 
++/*
++ * The calendar starts at the epoch: apps, TLS and the lock screen see 1970 until somebody sets it. The PM6150 RTC
++ * (Linux rtc-pm8xxx, pm8941 layout: control 0x6046 bit 7 enabled, seconds 0x6048-0x604b little endian) keeps counting
++ * while the battery is connected, but from an arbitrary start, and Linux keeps the difference to the real time in a
++ * file. sweetrtc=N is that difference in seconds; 0 or no argument leaves the calendar alone.
++ */
++static void
++sweetCalendarFromRtc(void)
++{
++	uint64_t offset = 0;
++	uint8_t control = 0, b[4], again = 0;
++	clock_sec_t now = 0;
++	clock_usec_t us = 0;
++
++	if (!PE_parse_boot_argn("sweetrtc", &offset, sizeof(offset)) || offset == 0) {
++		return;
++	}
++	clock_get_calendar_microtime(&now, &us);
++	if (now > 978307200 || sweet_spmi_read(0, 0x6046, &control) || !(control & 0x80u)) {
++		IOLog("SWEET RTC: calendar left at %lu, RTC control %#x\n", (unsigned long)now, control);
++		return;
++	}
++	for (int attempt = 0; attempt < 3; attempt++) {
++		for (unsigned i = 0; i < 4; i++) {
++			if (sweet_spmi_read(0, 0x6048 + i, &b[i])) {
++				IOLog("SWEET RTC: read failed\n");
++				return;
++			}
++		}
++		if (sweet_spmi_read(0, 0x6048, &again) == 0 && again == b[0]) {
++			const uint64_t seconds = (uint64_t)b[0] | ((uint64_t)b[1] << 8) | ((uint64_t)b[2] << 16) | ((uint64_t)b[3] << 24);
++			clock_set_calendar_microtime((clock_sec_t)(seconds + offset), 0);
++			IOLog("SWEET RTC: calendar set to %llu (RTC %llu + %llu)\n", seconds + offset, seconds, offset);
++			return;
++		}
++	}
++	IOLog("SWEET RTC: counter kept moving\n");
++}
++
+ bool
+ SweetBattery::start(IOService *provider)
+ {
+@@ -465,6 +504,9 @@
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
+ 	sweet_panic_reset_arm(sweet_pon_reason_prepare() == 0);
++	if (sweet_spmi_init() == 0) {
++		sweetCalendarFromRtc();
++	}
+ 	if (fReal) {
+ 		readSdam();
+ 		readQgAnchors();
