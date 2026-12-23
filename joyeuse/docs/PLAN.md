@@ -27,7 +27,7 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0113, 0119, 0121 | Pictures, brightness, this panel's calibration |
 | 0114, 0115, 0116 | Vibration, sound, motion sensors |
 | 0124 | APFS-only commands of the Files extension, answered on HFS+ |
-| 0125 | Slower CPU clocks from 90 °C, lowest from 97 °C: iOS finds no temperature sensors here. Measured: 51 °C in normal use, 79 °C after 95 s with all cores busy |
+| 0125 | Slower CPU clocks from 90 °C, lowest from 97 °C: iOS finds no temperature sensors here. Measured: 51 °C in normal use, 79 °C after 95 s with all cores busy. Tested with the limit at 60 °C (first step and return); the lowest step was not reached |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -36,7 +36,7 @@ Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they ar
 - `work/update/` holds files for the running system; `scripts/ios-install.sh` puts them there. `work/update/wifi` holds
   this phone's firmware and **copies** of its calibration partitions (the real ones are never opened) and is private.
 - The gfx firmware is this phone's own (`work/phone/firmware/gpu`), loaded at 0x93b15000 as in its stock DTB.
-- `work/phone/ios-backup/ios-2026-12-23-0655.img.zst` is a full copy of iOS from this phone. Private.
+- `scripts/backup-ios.py` makes a full copy of iOS from this phone in `work/phone/ios-backup/`. Private.
 
 **Rule for "iOS has nothing to show" problems:** Apple's programs assume APFS, this port runs on HFS+. Files (volume
 check, "sync root" question), copying and data containers all failed for that reason. Look there first.

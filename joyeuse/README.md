@@ -56,6 +56,12 @@ scripts/phone.sh boot work/out/ios.img
 scripts/ios-install.sh                                 # lists its parts: base, metal, wifi, sound, bluetooth ...
 python3 -I scripts/dsc-patch.py apply                  # two one-instruction fixes in Apple's library cache
 
+# Every start after that (phone in fastboot: Power + Volume Down)
+scripts/phone.sh boot work/out/ios.img
+
+# Full copy of iOS on this PC (phone in OrangeFox); how to put it back is in the script's first lines
+python3 scripts/backup-ios.py
+
 # Useful while it runs
 scripts/usb.py screen a.png                            # picture of the screen; also tap, swipe, key, put, get
 scripts/ios-ssh.sh                                     # shell on the phone
