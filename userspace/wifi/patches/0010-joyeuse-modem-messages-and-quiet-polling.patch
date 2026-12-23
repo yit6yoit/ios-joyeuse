@@ -1,15 +1,18 @@
-joyeuse: read the modem's own debug messages, and poll less when nothing happens
+joyeuse: the modem accepts our pd-mapper's answers; record its debug messages; poll less when nothing happens
 
-1. The modem starts, but never asks for its WLAN part (wlanmdsp.mbn). To see why, wland can now record the modem's
-   debug messages (DIAG over QRTR, as Linux msm-4.14 drivers/char/diag does it: service 0x1001, the apps side serves
-   control 0, data 2, DCI data 4) and all QRTR packets. Only with /var/local/diag.on. The recording
-   (/var/local/diag.bin) stays on the phone and the owner's PC: it can hold identifiers. While recording, the loader's
-   question to the service locator is answered once the messages flow (3 s at most).
-2. link_poll ran every ms for ever: 18 % of a core. After a quiet second it runs every 4 ms, after 10 s every 10 ms.
+1. The modem started but never asked for its WLAN part (wlanmdsp.mbn). Its own messages say why:
+   "servreg_locator.c:381: QMI send error: -45" (malformed) for every answer of our pd-mapper. The number of entries in
+   the domain list was only ever incremented, never set to 0: the answer to "kernel/elf_loader" said 4 entries and had
+   1. Now it starts at 0.
+2. How this was found, kept for the next problem: with /var/local/diag.on wland records the modem's debug messages
+   (DIAG over QRTR, as Linux msm-4.14 drivers/char/diag does it: service 0x1001, the apps side serves control 0,
+   data 2, DCI data 4) and all QRTR packets in /var/local/diag.bin. The recording can hold identifiers: it stays on the
+   phone and the owner's PC. While recording, the loader's question is answered once the messages flow (3 s at most).
+3. link_poll ran every ms for ever: 18 % of a core. After a quiet second it runs every 4 ms, after 10 s every 10 ms.
 
 diff -ruN a/phone/wifi/diag.c b/phone/wifi/diag.c
 --- a/phone/wifi/diag.c	1970-01-01 03:00:00.000000000 +0300
-+++ b/phone/wifi/diag.c	2026-12-23 05:13:48.465439911 +0200
++++ b/phone/wifi/diag.c	2026-12-23 05:19:08.887468119 +0200
 @@ -0,0 +1,188 @@
 +/*
 + * The modem's own debug messages (F3) over DIAG, and a capture of all QRTR packets, for finding out why the modem does
@@ -201,7 +204,7 @@ diff -ruN a/phone/wifi/diag.c b/phone/wifi/diag.c
 +}
 diff -ruN a/phone/wifi/diag.h b/phone/wifi/diag.h
 --- a/phone/wifi/diag.h	1970-01-01 03:00:00.000000000 +0300
-+++ b/phone/wifi/diag.h	2026-12-23 05:13:48.465454729 +0200
++++ b/phone/wifi/diag.h	2026-12-23 05:19:08.887482606 +0200
 @@ -0,0 +1,13 @@
 +#ifndef DIAG_H
 +#define DIAG_H
@@ -217,8 +220,8 @@ diff -ruN a/phone/wifi/diag.h b/phone/wifi/diag.h
 +void diag_capture(int dir, const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
 +#endif
 diff -ruN a/phone/wifi/link.c b/phone/wifi/link.c
---- a/phone/wifi/link.c	2026-12-23 05:13:48.463773819 +0200
-+++ b/phone/wifi/link.c	2026-12-23 05:13:48.465201528 +0200
+--- a/phone/wifi/link.c	2026-12-23 05:19:08.885884214 +0200
++++ b/phone/wifi/link.c	2026-12-23 05:19:08.887235367 +0200
 @@ -8,8 +8,10 @@
  #include <string.h>
  #include <time.h>
@@ -276,8 +279,8 @@ diff -ruN a/phone/wifi/link.c b/phone/wifi/link.c
  	if (b != small)
  		free(b);
 diff -ruN a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
---- a/phone/wifi/pdmapper.c	2026-12-23 05:13:48.463899618 +0200
-+++ b/phone/wifi/pdmapper.c	2026-12-23 05:13:48.465331585 +0200
+--- a/phone/wifi/pdmapper.c	2026-12-23 05:19:08.886007217 +0200
++++ b/phone/wifi/pdmapper.c	2026-12-23 05:19:08.887361306 +0200
 @@ -6,6 +6,7 @@
   */
  #include <stdio.h>
@@ -312,7 +315,7 @@ diff -ruN a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
  void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
  {
  	struct qmi_msg m;
-@@ -56,6 +76,14 @@
+@@ -56,9 +76,18 @@
  		if (p)
  			memcpy(name, p, l < 79 ? l : 79);
  		qmi_get_u32(&m, 0x10, &offset);
@@ -327,9 +330,13 @@ diff -ruN a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
  		/* domain_list[]: u8 count, then { u8 len + name, u32 instance, u8 valid, u32 data } */
  		uint8_t list[512];
  		size_t o = 1;
++		list[0] = 0;	/* only ever incremented: what the stack held made the modem reject the answer (-45, malformed) */
+ 		uint16_t total = 0;
+ 		for (unsigned i = 0; i < sizeof(db) / sizeof(db[0]); i++) {
+ 			if (strcmp(db[i].service, name))
 diff -ruN a/phone/wifi/pdmapper.h b/phone/wifi/pdmapper.h
---- a/phone/wifi/pdmapper.h	2026-12-23 05:13:48.463617312 +0200
-+++ b/phone/wifi/pdmapper.h	2026-12-23 05:13:48.465044050 +0200
+--- a/phone/wifi/pdmapper.h	2026-12-23 05:19:08.885731935 +0200
++++ b/phone/wifi/pdmapper.h	2026-12-23 05:19:08.887074983 +0200
 @@ -4,5 +4,6 @@
  #define PDMAPPER_SERVICE	0x40
  #define PDMAPPER_PORT		0x11
@@ -338,8 +345,8 @@ diff -ruN a/phone/wifi/pdmapper.h b/phone/wifi/pdmapper.h
  void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
  #endif
 diff -ruN a/phone/wifi/radio.c b/phone/wifi/radio.c
---- a/phone/wifi/radio.c	2026-12-23 05:13:48.463808695 +0200
-+++ b/phone/wifi/radio.c	2026-12-23 05:13:48.465242697 +0200
+--- a/phone/wifi/radio.c	2026-12-23 05:19:08.885919100 +0200
++++ b/phone/wifi/radio.c	2026-12-23 05:19:08.887271055 +0200
 @@ -2281,6 +2281,14 @@
  		next_scan_ms = t;
  }
@@ -356,8 +363,8 @@ diff -ruN a/phone/wifi/radio.c b/phone/wifi/radio.c
  {
  	return scans;
 diff -ruN a/phone/wifi/radio.h b/phone/wifi/radio.h
---- a/phone/wifi/radio.h	2026-12-23 05:13:48.463679891 +0200
-+++ b/phone/wifi/radio.h	2026-12-23 05:13:48.465108833 +0200
+--- a/phone/wifi/radio.h	2026-12-23 05:19:08.885796157 +0200
++++ b/phone/wifi/radio.h	2026-12-23 05:19:08.887139706 +0200
 @@ -8,6 +8,7 @@
  void radio_poll(void);		/* called from the link's idle loop */
  void radio_summary(void);	/* the networks heard so far */
@@ -367,8 +374,8 @@ diff -ruN a/phone/wifi/radio.h b/phone/wifi/radio.h
  void radio_scan_now(void);	/* a scan as soon as it can, also while joined (a background scan) */
  void radio_rescan(unsigned ms);	/* another passive scan in MS (while idle: not joining, not joined) */
 diff -ruN a/phone/wifi/wland.c b/phone/wifi/wland.c
---- a/phone/wifi/wland.c	2026-12-23 05:13:48.463956566 +0200
-+++ b/phone/wifi/wland.c	2026-12-23 05:13:48.465396338 +0200
+--- a/phone/wifi/wland.c	2026-12-23 05:19:08.886069896 +0200
++++ b/phone/wifi/wland.c	2026-12-23 05:19:08.887424526 +0200
 @@ -38,6 +38,7 @@
  #include "ipnet.h"
  #include "bridge.h"
