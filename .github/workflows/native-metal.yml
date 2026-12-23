@@ -12,12 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-14, macos-26]
+        runner: [macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      # bison and flex are quick on Apple silicon, but the download can fail: keep them between runs
+      # bison and flex are built from source on Intel machines, 9 minutes: keep them between runs
       - uses: actions/cache@v4
         id: brew
         with:
