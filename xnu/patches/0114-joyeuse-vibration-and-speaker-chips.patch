@@ -1,7 +1,8 @@
 From: ios-joyeuse
 Subject: [PATCH] joyeuse: vibration motor (AW8624) and speaker amplifier (TAS2562)
 
-Both chips are on QUP0 SE4 (GPIO 115/116). sweethaptic=1-3 drives the motor
+The motor is on QUP0 SE4 (GPIO 115/116), the amplifier there or on QUP1 SE9
+(GPIO 46/47), where nothing but its own address is ever sent. sweethaptic=1-3 drives the motor
 from CoreAudio's Actuator stream, sweetamp=1|2 offers /dev/sweet-amp to the
 audio service: one root owner, a 3 s heartbeat, faults polled every 50 ms.
 The speaker protection of the stock DSP firmware is not running, so the
@@ -23,15 +24,16 @@ index 18b69ae..37836a5 100644
  bsd/dev/sweet_adreno_clock.c		standard
 diff --git a/bsd/dev/joyeuse_sound.c b/bsd/dev/joyeuse_sound.c
 new file mode 100644
-index 0000000..a847306
+index 0000000..814ed1c
 --- /dev/null
 +++ b/bsd/dev/joyeuse_sound.c
-@@ -0,0 +1,1221 @@
+@@ -0,0 +1,1267 @@
 +/*
-+ * 0114: the two chips on this phone's QUP0 SE4 I2C bus (0x890000, GPIO 115/116):
-+ *   - the vibration motor driver, Awinic AW8624 at 0x5a (reset GPIO 52)
-+ *   - the speaker amplifier, TI TAS2562 at 0x4c (reset GPIO 51), fed by the audio DSP over the
-+ *     tertiary MI2S pins (GPIO 63 bit clock, 64 word clock, 65 data in, 66 data out)
++ * 0114: this phone's vibration motor and speaker amplifier, on two I2C buses:
++ *   - the motor driver, Awinic AW8624 at 0x5a (reset GPIO 52), on QUP0 SE4 (0x890000, GPIO 115/116)
++ *   - the amplifier, TI TAS2562 at 0x4c (reset GPIO 51), fed by the audio DSP over the tertiary MI2S
++ *     pins (GPIO 63 bit clock, 64 word clock, 65 data in, 66 data out). Xiaomi's overlay lists it on SE4
++ *     and on SE9 (0xa8c000, GPIO 46/47); the phone this was written on has nothing at 0x4c on SE4.
 + * Numbers: joyeuse overlay of LineageOS android_kernel_xiaomi_sm6250 (cust-atoll-idp.dtsi,
 + * cust-atoll-pinctrl-overlay.dtsi), gcc-atoll.c, pinctrl-atoll.c, aw8624.c, tas2562-codec.c.
 + * The I2C engine and the AW8624 code come from DC28088/ios-sweet 0157, 0159, 0160 and 0198
@@ -43,7 +45,8 @@ index 0000000..a847306
 + *   sweetamp=1     read the amplifier's ID and status, then back into reset
 + *   sweetamp=2     /dev/sweet-amp: one root owner, 3 s heartbeat, faults polled every 50 ms
 + *
-+ * The bus is polled. SE9, which carries the charger's chips, is never touched.
++ * The buses are polled. SE9 also carries the charge pump (SMB1396, 0x34-0x36): bus_msg() lets nothing
++ * but the amplifier's address out on it.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -67,13 +70,10 @@ index 0000000..a847306
 +extern void sweet_pcm_dev_init(void);
 +void joyeuse_sound_init(void);
 +
-+#define BUS_SE_PA        0x00890000u   /* QUP0 SE4 */
 +#define BUS_GCC_PA       0x00100000u
 +#define BUS_WEST_PA      0x03500000u   /* TLMM west tile: GPIO 51, 52, 115, 116 */
-+#define BUS_NORTH_PA     0x03900000u   /* TLMM north tile: GPIO 63-66 */
++#define BUS_NORTH_PA     0x03900000u   /* TLMM north tile: GPIO 46, 47, 63-66 */
 +#define BUS_GCC_VOTE     0x52008u
-+#define BUS_RCG          0x174f4u      /* gcc_qupv3_wrap0_s4_clk_src */
-+#define BUS_CBCR         0x174f0u      /* gcc_qupv3_wrap0_s4_clk, vote bit 14 */
 +#define GPIO_CFG(n)      ((uint32_t)(n) * 0x1000u)
 +#define GPIO_IO(n)       (GPIO_CFG(n) + 4u)
 +#define HAP_ADDR         0x5au
@@ -119,11 +119,28 @@ index 0000000..a847306
 +static LCK_GRP_DECLARE(bus_grp, "joyeuse_i2c");
 +static LCK_MTX_DECLARE(bus_lock, &bus_grp);     /* one transaction, or the bring-up */
 +static struct {
-+	vm_offset_t se, gcc, west, north;
++	vm_offset_t gcc, west, north;
++} io;
++static const struct bus_info {
++	const char *name;
++	uint32_t pa;
++	uint32_t votes;         /* wrapper clocks m_ahb/s_ahb/core/core2x and the engine's own */
++	uint32_t rcg;           /* gcc_qupv3_wrapN_sM_clk_src */
++	uint32_t branches[5];
++	unsigned pin;           /* data, clock = pin + 1; function 1 of both */
++	uint8_t only;           /* the only address allowed out, 0 = any */
++} bus_info[2] = {
++	{ "SE4", 0x00890000u, (0x0fu << 6) | (1u << 14), 0x174f4u, {0x17004, 0x17008, 0x1700c, 0x17014, 0x174f0}, 115, 0 },
++	{ "SE9", 0x00a8c000u, (0x0fu << 18) | (1u << 25), 0x183a8u, {0x18004, 0x18008, 0x1800c, 0x18010, 0x183a4}, 46, AMP_ADDR },
++};
++static struct joy_bus {
++	vm_offset_t se;
 +	bool tried, up, dead;
 +	uint32_t irq_status, irq_last;
 +	unsigned sent, got;
-+} bus;
++} buses[2], *cur = &buses[0];
++#define bus     (*cur)                          /* only with bus_lock held */
++#define info    (&bus_info[cur - buses])
 +static int bus_sleep_chan;
 +static struct {
 +	bool started, dead;
@@ -227,7 +244,7 @@ index 0000000..a847306
 +		return EIO;
 +	}
 +	if (!bus_wait_clear(bus.se, SE_STATUS, 1u)) {
-+		bus.dead = true; /* no other SE4 owner is supported */
++		bus.dead = true; /* no other owner of the engine is supported */
 +		return EBUSY;
 +	}
 +	bus_wr(bus.se, SE_IRQ_CLR, 0xffffffffu);
@@ -300,6 +317,9 @@ index 0000000..a847306
 +static int
 +bus_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, bool stretch)
 +{
++	if (info->only && addr != info->only) {
++		return EPERM;
++	}
 +	bus.irq_status = bus.irq_last = 0;
 +	bus.sent = bus.got = 0;
 +	return bus_msg_run(addr, tx, nt, rx, nr, stretch);
@@ -307,9 +327,10 @@ index 0000000..a847306
 +
 +/* Both chips: one register byte, then data; STOP_STRETCH keeps the bus for a repeated START. */
 +static int
-+bus_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len)
++bus_read(unsigned k, uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len)
 +{
 +	lck_mtx_lock(&bus_lock);
++	cur = &buses[k];
 +	int err = bus.up ? bus_msg(addr, &reg, 1, NULL, 0, true) : ENXIO;
 +	if (!err) {
 +		err = bus_msg(addr, NULL, 0, buf, len, false);
@@ -319,9 +340,10 @@ index 0000000..a847306
 +}
 +
 +static int
-+bus_write(uint8_t addr, const uint8_t *tx, unsigned n)
++bus_write(unsigned k, uint8_t addr, const uint8_t *tx, unsigned n)
 +{
 +	lck_mtx_lock(&bus_lock);
++	cur = &buses[k];
 +	int err = bus.up ? bus_msg(addr, tx, n, NULL, 0, false) : ENXIO;
 +	lck_mtx_unlock(&bus_lock);
 +	return err;
@@ -330,34 +352,33 @@ index 0000000..a847306
 +static bool
 +bus_clocks(void)
 +{
-+	/* wrapper0 m_ahb/s_ahb/core/core2x (bits 6-9) and wrap0 s4 (bit 14) */
-+	bus_wr(bus.gcc, BUS_GCC_VOTE, bus_rd(bus.gcc, BUS_GCC_VOTE) | (0x0fu << 6) | (1u << 14));
-+	uint32_t dfs = bus_rd(bus.gcc, BUS_RCG + 0x14u);
-+	uint32_t cfg = bus_rd(bus.gcc, BUS_RCG + 4u);
-+	printf("JOY I2C: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
-+	    bus_rd(bus.gcc, BUS_GCC_VOTE), bus_rd(bus.gcc, BUS_RCG), cfg, dfs);
++	bus_wr(io.gcc, BUS_GCC_VOTE, bus_rd(io.gcc, BUS_GCC_VOTE) | info->votes);
++	uint32_t dfs = bus_rd(io.gcc, info->rcg + 0x14u);
++	uint32_t cfg = bus_rd(io.gcc, info->rcg + 4u);
++	printf("JOY I2C: %s gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
++	    info->name, bus_rd(io.gcc, BUS_GCC_VOTE), bus_rd(io.gcc, info->rcg), cfg, dfs);
 +	if (dfs & 1u) {
-+		cfg = bus_rd(bus.gcc, BUS_RCG + 0x1cu);
++		cfg = bus_rd(io.gcc, info->rcg + 0x1cu);
 +		if ((cfg & 0x371fu) != 1u) {
 +			printf("JOY I2C: DFS level0=%#x is not XO/1; stop\n", cfg);
 +			return false;
 +		}
 +	} else {
 +		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;   /* XO, divider 1: 19.2 MHz */
-+		bus_wr(bus.gcc, BUS_RCG + 4u, cfg);
-+		bus_wr(bus.gcc, BUS_RCG, bus_rd(bus.gcc, BUS_RCG) | 1u);
-+		if (!bus_wait_clear(bus.gcc, BUS_RCG, 1u)) {
++		bus_wr(io.gcc, info->rcg + 4u, cfg);
++		bus_wr(io.gcc, info->rcg, bus_rd(io.gcc, info->rcg) | 1u);
++		if (!bus_wait_clear(io.gcc, info->rcg, 1u)) {
 +			printf("JOY I2C: RCG update timeout\n");
 +			return false;
 +		}
 +	}
-+	const uint32_t branches[] = {0x17004, 0x17008, 0x1700c, 0x17014, BUS_CBCR};
-+	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
-+		if (bus_rd(bus.gcc, branches[i]) & 2u) {
++	const uint32_t *branches = info->branches;
++	for (unsigned i = 0; i < 5; ++i) {
++		if (bus_rd(io.gcc, branches[i]) & 2u) {
 +			continue;       /* hardware clock gating: "off" only means idle (Linux skips the check too) */
 +		}
-+		if (!bus_wait_clear(bus.gcc, branches[i], 1u << 31)) {
-+			printf("JOY I2C: GCC branch %#x halted (%#x)\n", branches[i], bus_rd(bus.gcc, branches[i]));
++		if (!bus_wait_clear(io.gcc, branches[i], 1u << 31)) {
++			printf("JOY I2C: GCC branch %#x halted (%#x)\n", branches[i], bus_rd(io.gcc, branches[i]));
 +			return false;
 +		}
 +	}
@@ -369,16 +390,16 @@ index 0000000..a847306
 +{
 +	uint32_t fw = bus_rd(bus.se, SE_FW);
 +	uint32_t tx = bus_rd(bus.se, SE_HW_TX), rx = bus_rd(bus.se, SE_HW_RX);
-+	printf("JOY I2C: se4 fw=%#x proto=%u status=%#x tx=%#x rx=%#x\n",
-+	    fw, (fw >> 8) & 0xffu, bus_rd(bus.se, SE_STATUS), tx, rx);
++	printf("JOY I2C: %s fw=%#x proto=%u status=%#x tx=%#x rx=%#x\n",
++	    info->name, fw, (fw >> 8) & 0xffu, bus_rd(bus.se, SE_STATUS), tx, rx);
 +	if (((fw >> 8) & 0xffu) != 3u || (bus_rd(bus.se, 0x64) & 1u) ||
 +	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
 +	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
-+		printf("JOY I2C: SE4 has no ABL-loaded I2C firmware / 32-bit FIFOs; stop\n");
++		printf("JOY I2C: %s has no ABL-loaded I2C firmware / 32-bit FIFOs; stop\n", info->name);
 +		return false;
 +	}
 +	if (bus_rd(bus.se, SE_STATUS) & 0x1001u) {
-+		printf("JOY I2C: SE4 already busy; stop\n");
++		printf("JOY I2C: %s already busy; stop\n", info->name);
 +		return false;
 +	}
 +	bus_wr(bus.se, 0xe18, 0);
@@ -405,33 +426,38 @@ index 0000000..a847306
 +	bus_wr(bus.se, SE_IRQ_EN, SE_EVENTS);
 +	if (bus_rd(bus.se, 0x260) != SE_PACK0 || bus_rd(bus.se, 0x264) != SE_PACK1 ||
 +	    (bus_rd(bus.se, SE_TX_COUNT) & 0xfffffffu) || (bus_rd(bus.se, SE_RX_COUNT) & 0x1ffffffu)) {
-+		printf("JOY I2C: SE4 setup readback mismatch / inherited FIFO data; stop\n");
++		printf("JOY I2C: %s setup readback mismatch / inherited FIFO data; stop\n", info->name);
 +		return false;
 +	}
 +	return true;
 +}
 +
-+/* Once per boot, by whichever chip comes first. */
++/* Once per boot and bus, by whichever chip comes first. */
 +static bool
-+bus_start(void)
++bus_start(unsigned k)
 +{
 +	lck_mtx_lock(&bus_lock);
++	cur = &buses[k];
 +	if (!bus.tried) {
 +		bus.tried = true;
-+		bus.gcc = ml_io_map(BUS_GCC_PA, 0x90000);
-+		bus.west = ml_io_map(BUS_WEST_PA, 0x80000);
-+		bus.north = ml_io_map(BUS_NORTH_PA, 0x80000);
-+		bus.se = ml_io_map(BUS_SE_PA, 0x4000);
-+		if (bus.gcc && bus.west && bus.north && bus.se && bus_clocks()) {
-+			/* function qup04 (mux 1), no pull (board pull-ups), 2 mA */
-+			bus_gpio(bus.west, 115, 1, 0, 0, false, false);
-+			bus_gpio(bus.west, 116, 1, 0, 0, false, false);
++		if (!io.gcc) {
++			io.gcc = ml_io_map(BUS_GCC_PA, 0x90000);
++			io.west = ml_io_map(BUS_WEST_PA, 0x80000);
++			io.north = ml_io_map(BUS_NORTH_PA, 0x80000);
++		}
++		bus.se = ml_io_map(info->pa, 0x4000);
++		if (io.gcc && io.west && io.north && bus.se && bus_clocks()) {
++			/* no pull (board pull-ups), 2 mA */
++			const vm_offset_t tile = info->pin >= 115 ? io.west : io.north;
++			bus_gpio(tile, info->pin, 1, 0, 0, false, false);
++			bus_gpio(tile, info->pin + 1, 1, 0, 0, false, false);
 +			bus.up = bus_se_init();
 +		}
-+		printf("JOY I2C: SE4 %s\n", bus.up ? "up" : "NOT up");
++		printf("JOY I2C: %s %s\n", info->name, bus.up ? "up" : "NOT up");
 +	}
++	const bool up = bus.up;
 +	lck_mtx_unlock(&bus_lock);
-+	return bus.up;
++	return up;
 +}
 +
 +/* ---------------------------------------------------------------- AW8624 */
@@ -439,14 +465,14 @@ index 0000000..a847306
 +static int
 +aw_rd(uint8_t reg, uint8_t *val)
 +{
-+	return bus_read(HAP_ADDR, reg, val, 1);
++	return bus_read(0, HAP_ADDR, reg, val, 1);
 +}
 +
 +static int
 +aw_wr_raw(uint8_t reg, uint8_t val)
 +{
 +	uint8_t tx[2] = {reg, val};
-+	return bus_write(HAP_ADDR, tx, 2);
++	return bus_write(0, HAP_ADDR, tx, 2);
 +}
 +
 +/* a write that must read back (registers that hold their value) */
@@ -482,7 +508,7 @@ index 0000000..a847306
 +static void
 +hap_reset(bool run)
 +{
-+	bus_gpio(bus.west, HAP_RESET_GPIO, 0, 0, 0, true, run);    /* low holds the chip in reset */
++	bus_gpio(io.west, HAP_RESET_GPIO, 0, 0, 0, true, run);    /* low holds the chip in reset */
 +}
 +
 +static bool
@@ -779,7 +805,7 @@ index 0000000..a847306
 +hap_thread(void *arg __unused, wait_result_t wr __unused)
 +{
 +	bus_wait(20000);
-+	if (!bus_start()) {
++	if (!bus_start(0)) {
 +		goto out;
 +	}
 +	hap_reset(false);
@@ -837,6 +863,7 @@ index 0000000..a847306
 +static struct {
 +	bool opened, claimed, awake;
 +	int owner, book, page;
++	unsigned at;            /* index in buses[] */
 +	uint32_t prepared, active, expired, latched;
 +	uint64_t deadline;
 +	uint32_t saved_cfg[4], saved_io[4];
@@ -848,7 +875,7 @@ index 0000000..a847306
 +amp_wr1(uint8_t reg, uint8_t val)
 +{
 +	uint8_t tx[2] = {reg, val};
-+	return bus_write(AMP_ADDR, tx, 2);
++	return bus_write(amp.at, AMP_ADDR, tx, 2);
 +}
 +
 +static int
@@ -893,7 +920,7 @@ index 0000000..a847306
 +static int
 +amp_get(uint8_t reg, uint8_t *val)
 +{
-+	return amp_select(0, 0) ?: bus_read(AMP_ADDR, reg, val, 1);
++	return amp_select(0, 0) ?: bus_read(amp.at, AMP_ADDR, reg, val, 1);
 +}
 +
 +/* 2^30 * 10^(-att/160), att in eighths of a dB */
@@ -916,7 +943,7 @@ index 0000000..a847306
 +static void
 +amp_reset(bool run)
 +{
-+	bus_gpio(bus.west, AMP_RESET_GPIO, 0, 0, 0, true, run);
++	bus_gpio(io.west, AMP_RESET_GPIO, 0, 0, 0, true, run);
 +	amp.book = amp.page = -1;
 +	amp.awake = run;
 +}
@@ -932,13 +959,13 @@ index 0000000..a847306
 +		(void)amp_set(0, 0, 0x02, 0x0e);                /* shutdown, no current/voltage sense */
 +		bus_wait(2);
 +	}
-+	if (bus.up) {
++	if (io.west) {
 +		amp_reset(false);
 +	}
 +	if (amp.claimed) {
 +		for (unsigned i = 0; i < 4; i++) {
-+			bus_wr(bus.north, GPIO_IO(amp_pins[i]), amp.saved_io[i]);
-+			bus_wr(bus.north, GPIO_CFG(amp_pins[i]), amp.saved_cfg[i]);
++			bus_wr(io.north, GPIO_IO(amp_pins[i]), amp.saved_io[i]);
++			bus_wr(io.north, GPIO_CFG(amp_pins[i]), amp.saved_cfg[i]);
 +		}
 +		amp.claimed = false;
 +	}
@@ -976,7 +1003,7 @@ index 0000000..a847306
 +	bus_wait(20);
 +	int err = amp_set(0, 0, 0x01, 0x01);            /* software reset */
 +	if (err) {
-+		printf("SWEET AMP: TAS2562 does not answer (%d)\n", err);
++		printf("SWEET AMP: no TAS2562 on %s (%d)\n", bus_info[amp.at].name, err);
 +		return err;
 +	}
 +	bus_wait(5);
@@ -994,21 +1021,41 @@ index 0000000..a847306
 +	return err;
 +}
 +
++/* Find the amplifier (motor bus first, then SE9), set it up. */
++static int
++amp_find(void)
++{
++	static bool found;
++	int err = ENXIO;
++	for (unsigned k = found ? amp.at : 0; k < 2; k++) {
++		if (!bus_start(k)) {
++			continue;
++		}
++		amp.at = k;
++		err = amp_setup();
++		if (!err || found) {
++			found = true;
++			break;
++		}
++	}
++	return err;
++}
++
 +static int
 +amp_prepare(void)
 +{
-+	if (!bus_start()) {
++	if (!bus_start(0) && !bus_start(1)) {
 +		return ENXIO;
 +	}
 +	for (unsigned i = 0; i < 4; i++) {
-+		amp.saved_cfg[i] = bus_rd(bus.north, GPIO_CFG(amp_pins[i]));
-+		amp.saved_io[i] = bus_rd(bus.north, GPIO_IO(amp_pins[i]));
++		amp.saved_cfg[i] = bus_rd(io.north, GPIO_CFG(amp_pins[i]));
++		amp.saved_io[i] = bus_rd(io.north, GPIO_IO(amp_pins[i]));
 +	}
 +	amp.claimed = true;
 +	for (unsigned i = 0; i < 4; i++) {              /* no pull, 8 mA; 65 is the amplifier's data output */
-+		bus_gpio(bus.north, amp_pins[i], amp_mux[i], 0, 3, amp_pins[i] != 65, amp_pins[i] != 65);
++		bus_gpio(io.north, amp_pins[i], amp_mux[i], 0, 3, amp_pins[i] != 65, amp_pins[i] != 65);
 +	}
-+	int err = amp_setup();
++	int err = amp_find();
 +	if (err) {
 +		amp_off();
 +	}
@@ -1201,9 +1248,9 @@ index 0000000..a847306
 +{
 +	bus_wait(25000);
 +	lck_mtx_lock(&amp_lock);
-+	if (bus_start()) {
++	if (bus_start(0) || bus_start(1)) {
 +		uint8_t v[3] = {0, 0, 0};
-+		int err = amp_setup();
++		int err = amp_find();
 +		if (!err) {
 +			(void)amp_get(0x02, &v[0]);
 +			(void)amp_get(0x24, &v[1]);
