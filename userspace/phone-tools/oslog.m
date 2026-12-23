@@ -38,7 +38,7 @@ main(int argc, char **argv)
 	[[NSClassFromString(@"OSLogEventLiveStore") liveLocalStore] prepareWithCompletionHandler:^(id source, NSError *error) {
 		if (!source) { printf("oslog: no live source: %s\n", error.description.UTF8String); exit(1); }
 		id stream = [[NSClassFromString(@"OSLogEventLiveStream") alloc] initWithLiveSource:source];
-		if (debug) [stream setFlags:0x300];     /* info 0x100, debug 0x200 */
+		if (debug) [stream setFlags:3];         /* 1 info, 2 debug (0x100 and 0x200 would leave out whole kinds) */
 		[stream setInvalidationHandler:^(id s, int code) { printf("oslog: stream ended (%d)\n", code); exit(1); }];
 		[stream setEventHandler:^(id<JoyLogEvent> e) {
 			@autoreleasepool {
