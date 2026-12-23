@@ -11,13 +11,42 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <xpc/xpc.h>
+
+/* sys/kern_control.h, sys/sys_domain.h: not in the iOS SDK */
+struct ctl_info { uint32_t ctl_id; char ctl_name[96]; };
+#define CTLIOCGINFO _IOWR('N', 3, struct ctl_info)
+#define SYSPROTO_CONTROL 2
+
+/*
+ * The kernel starts the chip some seconds after the system (sweetwlandelay); bluetoothd asks earlier, found no
+ * transport and ended itself ("Bluetooth fatal error", reason 1201) once in every start. So the first answer waits
+ * until the kernel has registered the transport, at most 20 s.
+ */
+static void
+wait_for_chip(void)
+{
+	static int there;
+	int s = there ? -1 : socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+	if (s < 0) return;
+	for (int i = 0; i < 200 && !there; i++) {
+		struct ctl_info c = { 0 };
+		strlcpy(c.ctl_name, "com.apple.uart.bluetooth", sizeof(c.ctl_name));
+		there = ioctl(s, CTLIOCGINFO, &c) == 0;
+		if (!there) usleep(100000);
+	}
+	close(s);
+}
 
 static void
 answer(xpc_connection_t peer, xpc_object_t request)
 {
 	xpc_object_t reply = xpc_get_type(request) == XPC_TYPE_DICTIONARY ? xpc_dictionary_create_reply(request) : NULL;
 	if (reply == NULL) return;
+	wait_for_chip();
 	xpc_dictionary_set_int64(reply, "result", 0);
 	xpc_dictionary_set_string(reply, "output", "");
 	xpc_dictionary_set_string(reply, "firmware", "WCN3990");
