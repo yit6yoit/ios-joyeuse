@@ -1,0 +1,30 @@
+From: ios-joyeuse
+Subject: [PATCH] bsd/apple80211: the signal's range and the auto-join threshold
+
+wifid takes the threshold for joining a known network from APPLE80211_IOC_RSSI_BOUNDS. Refused, it stayed 0,
+so every network was "below minimum" and a lost link never came back by itself.
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index e2674ee..a55989f 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -324,6 +324,19 @@ get(struct apple80211req *request)
+ 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
+ 		request->req_val = 1;
+ 		return 0;
++	case 106: {
++		/*
++		 * The signal's range and the weakest one to join by itself, in dBm. wifid asks once, when it opens the
++		 * interface; refused, its threshold stays 0 and no network is ever strong enough for auto-join
++		 * ("Below minimum RSSI threshold").
++		 */
++		struct {
++			uint32_t version;
++			int32_t minimum, maximum, threshold;
++		} answer = { .version = 1, .minimum = -100, .maximum = -30, .threshold = -80 };
++
++		return give(request, &answer, sizeof(answer));
++	}
+ 	case 27:
+ 	case 254: {                             /* the channels the radio may tune to */
+ 		struct apple80211_channels *answer;

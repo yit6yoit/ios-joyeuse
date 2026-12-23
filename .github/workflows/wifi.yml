@@ -14,7 +14,12 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
+    # whichever machine GitHub has first delivers
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -43,5 +48,5 @@ jobs:
           cd "$out" && shasum -a 256 wland netsvc | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: wifi-joyeuse-ios16
+          name: wifi-joyeuse-ios16-${{ matrix.runner }}
           path: out/
