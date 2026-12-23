@@ -10,15 +10,16 @@ copy. The first 40 unusual rows are logged with their properties.
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -351,9 +351,30 @@
+@@ -351,9 +351,31 @@
       * be imported as backboardd render targets (usage 0x5): App Library background
       * and the search status bar went black. 4/8-byte surfaces are rendered by the
       * GPU, as before 0182; CPU-written glyph masks (LA08/A8) keep their rows. */
 +    /* ios-joyeuse 0113: that rounding sheared 4-byte pictures an app decodes on the CPU (logos in Mail, icons on
 +     * Maps' first page): the app writes them with the rows it asked for. Such a surface has only the basic
-+     * properties; the ones CoreAnimation renders into come with a memory region, a name and more (10-12 keys). */
++     * properties; the ones CoreAnimation renders into come with a memory region, a name and more (10-12 keys), and
++     * UIKit's buffers for snapshots (App Library background) with their total size. */
 +    const bool cpu_picture = s->bytesPerElement == 4 && props->getCount() <= 7 &&
-+        props->getObject("IOSurfaceMemoryRegion") == NULL;
++        props->getObject("IOSurfaceMemoryRegion") == NULL && props->getObject("IOSurfaceAllocSize") == NULL;
      const bool keep_asked = asked != 0 && !roundall && strcmp(creator, "backboardd") != 0 &&
 -        s->bytesPerElement < 4;
 -    if (keep_asked && (asked & 63)) {
