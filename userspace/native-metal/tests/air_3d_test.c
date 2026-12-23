@@ -399,10 +399,35 @@ static void t_unset(void)
    struct D y = { .vb = { full(0), uni(1, 1, 1, 1) }, .ft = { z } }; DRAW(q, y, t, 3, 3); is4(t, 8, 8, 20, 20, 3, "the size of a depth texture");
 }
 
+static void t_pvrtc(void)
+{  /* blocks of chance bits: the checksums are of what an independent decoder (texture2ddecoder 1.0.6) makes of them */
+   static const struct { unsigned format, bytes, sum; } k[] = { { 162, 512, 0x6ea6530d }, { 166, 512, 0x1235f411 }, { 160, 256, 0x31a75552 }, { 164, 256, 0x96a6408a } };
+   uint8_t data[512], out[32 * 32 * 4]; uint32_t x = 12345; for (unsigned i = 0; i < sizeof data; i++) { x = x * 1103515245u + 12345u; data[i] = x >> 16; }
+   for (unsigned i = 0; i < 8; i++) {
+      struct rwa_texture *t = tex(k[i & 3].format, T2D, 32, 0, 0, 0); NEED(t);
+      if (i < 4) NEED(rwa_texture_write(t, 0, 0, NULL, NULL, data, 0, why, sizeof why) == 0);
+      else { struct rwa_buffer *b = buf(NULL, 1024); NEED(b); memcpy((char *)rwa_buffer_map(b) + 64, data, k[i & 3].bytes);
+         NEED(rwa_copy_buffer_image(dev, &(struct rwa_buffer_image){ .buffer = b, .offset = 64, .texture = t, .size = { 32, 32, 1 } }, true, why, sizeof why) == 0); }
+      struct rwa_texture *v = rwa_texture_view_as(t, RGBA8, 0, false, 0, 1, 0, 1, NULL, why, sizeof why); NEED(v);
+      NEED(rwa_finish(dev, why, sizeof why) == 0 && rwa_texture_read(v, 0, 0, NULL, NULL, out, 0, why, sizeof why) == 0);
+      unsigned a = 1, c = 0; for (unsigned n = 0; n < sizeof out; n++) { a = (a + out[n]) % 65521; c = (c + a) % 65521; }
+      if ((c << 16 | a) != k[i & 3].sum) bad("format %u%s: %08x, wanted %08x", k[i & 3].format, i < 4 ? "" : " from a buffer", c << 16 | a, k[i & 3].sum);
+   }
+   struct rwa_texture *t = tex(166, T2D, 32, 0, 0, 0); NEED(t); const unsigned o[3] = { 0, 0, 0 }, s[3] = { 16, 16, 1 };
+   if (rwa_texture_write(t, 0, 0, o, s, data, 0, why, sizeof why) == 0) bad("a quarter of a level was taken");
+}
+static void t_gather_compare(void)
+{  /* four comparisons at once: the texels around the middle, two of them nearer than the value */
+   struct rwa_texture *t = tex(RGBA8, T2D, W, 0, 0, 0), *z = tex(D32, T2D, 2, 0, 0, 0); struct rwa_render *p = pipe1("v_buffer", "f_gather_compare"); NEED(t && z && p);
+   const float d[4] = { .2f, .8f, .9f, .1f }, r[4] = { .5f }; NEED(rwa_texture_write(z, 0, 0, NULL, NULL, d, 0, why, sizeof why) == 0); NEED(clear(t, 0, 0, 0, NULL, 0, 0));
+   struct D x = { .vb = { full(0), uni(1, 1, 1, 1) }, .fb = { buf(r, sizeof r) }, .ft = { z }, .fs = { smp(0, 0, 3, 0) } }; DRAW(p, x, t, 3, 3);
+   /* order of a gather: (0,1), (1,1), (1,0), (0,0); LessEqual: the value against the texel */
+   is4(t, 8, 8, 255, 0, 255, "0.5 <= .9, .1, .8, .2");
+}
 static const struct { const char *name; void (*run)(void); } tests[] = {
    { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
    { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
-   { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset },
+   { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset }, { "pvrtc", t_pvrtc }, { "gather-compare", t_gather_compare },
 };
 int main(int n, char **a)
 {

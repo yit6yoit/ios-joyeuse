@@ -4,6 +4,8 @@
  * compiled from the text below, as WebGL and many games do it. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mach/mach.h>
+#include <unistd.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
@@ -183,6 +185,33 @@ static void t_reflection(void)
 }
 
 /* every method Metal's protocols (the private ones too) ask of an object: the ones without an answer would stop the caller */
+static void copy(id<MTLBuffer> a, NSUInteger ao, id<MTLBuffer> b, NSUInteger bo, NSUInteger n)
+{
+    @autoreleasepool { id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromBuffer:a sourceOffset:ao toBuffer:b destinationOffset:bo size:n]; [e endEncoding]; end(cb); }
+}
+static void t_memory(void)
+{   /* a buffer over memory of our own, and a texture made of a buffer's bytes: each side has to see what the other writes */
+    const size_t n = 4 * (size_t)getpagesize(); id<MTLBuffer> o = [[dev newBufferWithLength:n options:0] autorelease]; NEED(o);
+    for (unsigned round = 0; round < 2; round++) {   /* with a deallocator and without */
+        vm_address_t at = 0; if (vm_allocate(mach_task_self(), &at, n, VM_FLAGS_ANYWHERE)) { bad("no memory"); return; }
+        uint8_t *m = (uint8_t *)at; for (size_t i = 0; i < n; i++) m[i] = (uint8_t)(i * 7 + i / 256); __block int gone = 0, last = 0;
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:m length:n options:0 deallocator:round ? nil : ^(void *p, NSUInteger l) { gone = p == m && l == n; last = m[4100]; }]; NEED(b); if (b.contents != m || b.length != n) bad("contents %p, not %p", b.contents, m);
+        m[3] = 99; m[n - 1] = 77; copy(b, 0, o, 0, n); if (memcmp(o.contents, m, n) || m[3] != 99) bad("the GPU does not see what the app writes");
+        memset(o.contents, 0x5a, n); copy(o, 0, b, 4096, 4096); if (m[4095] == 0x5a || m[4096] != 0x5a || m[8191] != 0x5a) bad("the app does not see what the GPU writes: %02x %02x", m[4096], m[8191]);
+        [b release]; if (!round && (!gone || last != 0x5a)) bad("the deallocator: %d, byte %02x", gone, last);
+        copy(o, 0, o, 8192, 16); m[4097] = 1; if (m[4096] != 0x5a || m[3] != 99) bad("the memory lost its contents with the buffer"); vm_deallocate(mach_task_self(), at, n);
+    }
+    @autoreleasepool {
+        id<MTLBuffer> c = [[dev newBufferWithLength:4096 options:0] autorelease]; NEED(c); uint8_t *m = c.contents; for (unsigned i = 0; i < 4096; i++) m[i] = (uint8_t)(i * 5 + i / 100);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:12 height:16 mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> t = [[c newTextureWithDescriptor:d offset:256 bytesPerRow:64] autorelease]; NEED(t); if (t.buffer != c || t.bufferOffset != 256 || t.bufferBytesPerRow != 64) bad("the texture does not name its buffer");
+        for (unsigned round = 0; round < 2; round++) { m[256 + 5 * 64 + 9] ^= 0xff;
+            id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(12, 16, 1) toBuffer:o destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:0]; [e endEncoding]; end(cb);
+            for (unsigned y = 0; y < 16; y++) if (memcmp((uint8_t *)o.contents + y * 64, m + 256 + y * 64, 48)) { bad("round %u: row %u of the texture is not the buffer's", round, y); break; } }
+        const uint8_t beside = m[256 + 48]; id<MTLCommandBuffer> cb = [queue commandBuffer]; [[cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 1, 0, 1))] endEncoding]; end(cb);
+        if (m[256] != 0 || m[257] != 255 || m[256 + 15 * 64 + 45] != 255) bad("the buffer does not have what was drawn: %u %u %u", m[256], m[257], m[256 + 15 * 64 + 45]); if (m[256 + 48] != beside) printf("     (drawing also writes beside the rows)\n");
+    }
+}
 static unsigned audit_methods(id o, Protocol *p, NSMutableSet *seen)
 {
     unsigned n = 0, missing = 0, np = 0; if (!p || [seen containsObject:@(protocol_getName(p))] || !strcmp(protocol_getName(p), "NSObject")) return 0; [seen addObject:@(protocol_getName(p))];
@@ -198,7 +227,7 @@ static void t_methods(void)
     printf("     %u required methods have no answer\n", missing);
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "scene", t_scene }, { "methods", t_methods } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

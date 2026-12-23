@@ -75,6 +75,11 @@ int rwa_visibility_begin(struct rwa_device *, char *, size_t);
 int rwa_visibility_end(struct rwa_device *, struct rwa_buffer *, size_t offset, char *, size_t);
 /* The contents of a buffer at this point of the commands (indirect dispatch arguments). */
 int rwa_buffer_peek(struct rwa_device *, struct rwa_buffer *, size_t offset, size_t size, void *, char *, size_t);
+/* A buffer that shares its pages with nothing else, for memory an app brings itself. */
+struct rwa_buffer *rwa_buffer_create_alone(struct rwa_device *, size_t size, char *, size_t);
+/* A texture made of a buffer's bytes; offset and row_bytes go by 64. The caller keeps the buffer alive. */
+struct rwa_texture *rwa_texture_over_buffer(struct rwa_device *, const struct rwa_texture_shape *, struct rwa_buffer *,
+                                            size_t offset, unsigned row_bytes, char *, size_t);
 bool rwa_pixel_format_usable(struct rwa_device *, unsigned pixel_format, unsigned samples, bool render, bool write);
 unsigned rwa_texture_levels(const struct rwa_texture *);
 /* What a function takes, as JSON text (air_reflect.inc); rwa_reflect_free it. */

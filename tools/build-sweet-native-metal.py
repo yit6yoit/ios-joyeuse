@@ -275,6 +275,52 @@ def adapt_conversion_folding(mesa):
       return false;
 """))
 
+def adapt_buffer_images(mesa):
+    # -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a linear image in memory a buffer already has. Like
+    # fd_resource_from_handle(), but the memory is the buffer's, and so is the record of who writes it, so that a pass that
+    # reads the image waits for the one that wrote the buffer.
+    p=mesa/'src/gallium/drivers/freedreno/freedreno_resource.c'
+    p.write_text(exact(p.read_text(),"""static struct pipe_resource *
+fd_resource_from_handle(struct pipe_screen *pscreen,
+""","""struct pipe_resource *
+fd_resource_over_buffer(struct pipe_screen *pscreen, const struct pipe_resource *tmpl,
+                        struct pipe_resource *buffer, unsigned offset, unsigned stride);
+struct pipe_resource *
+fd_resource_over_buffer(struct pipe_screen *pscreen, const struct pipe_resource *tmpl,
+                        struct pipe_resource *buffer, unsigned offset, unsigned stride)
+{
+   struct fd_resource *from = fd_resource(buffer);
+   struct fd_resource *rsc = alloc_resource_struct(pscreen, tmpl);
+
+   if (!rsc)
+      return NULL;
+
+   struct pipe_resource *prsc = &rsc->b.b;
+   struct fdl_slice *slice = fd_resource_slice(rsc, 0);
+
+   rsc->b.is_shared = true;
+   fd_resource_layout_init(prsc);
+   fd_resource_set_bo(rsc, fd_bo_ref(from->bo));
+   fd_resource_tracking_reference(&rsc->track, from->track);
+   rsc->internal_format = tmpl->format;
+   rsc->layout.layer_first = true;
+   rsc->layout.pitch0 = stride;
+   rsc->layout.pitchalign = 6;
+   slice->offset = offset;
+   slice->size0 = stride * prsc->height0;
+
+   if (fd_screen(pscreen)->layout_resource_for_modifier(rsc, DRM_FORMAT_MOD_LINEAR) < 0) {
+      fd_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+   rsc->valid = true;
+   return prsc;
+}
+
+static struct pipe_resource *
+fd_resource_from_handle(struct pipe_screen *pscreen,
+"""))
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -295,6 +341,7 @@ def prepare_mesa(donor,archive):
     adapt_disk_cache(mesa)
     adapt_unused_targets(mesa)
     adapt_conversion_folding(mesa)
+    adapt_buffer_images(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()

@@ -52,6 +52,9 @@ fragment float4 f_volume(VOut in [[stage_in]], texture3d<float> t [[texture(0)]]
 fragment float4 f_shadow(VOut in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float &r [[buffer(0)]]) {
     return float4(float3(t.sample_compare(s, in.uv, r)), 1);
 }
+fragment float4 f_gather_compare(VOut in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float &r [[buffer(0)]]) {
+    return float4(t.gather_compare(s, float2(0.5), r).xyz, 1);
+}
 fragment float4 f_depth_read(VOut in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return float4(float3(t.sample(s, in.uv)), 1); }
 fragment float4 f_stencil_read(VOut in [[stage_in]], texture2d<uint> t [[texture(0)]]) { return float4(float3(float(t.read(uint2(in.pos.xy)).r) / 255.0), 1); }
 fragment uint4 f_uint(VOut in [[stage_in]]) { return uint4(in.pos.x, in.pos.y, 7, 9); }

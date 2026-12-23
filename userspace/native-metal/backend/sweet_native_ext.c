@@ -448,6 +448,27 @@ int rwa_copy_buffer_image(struct rwa_device *d,const struct rwa_buffer_image *c,
    w=MIN2(w,lw-c->origin[0]);h=MIN2(h,lh-c->origin[1]);
    native_box(&box,c->origin[0],line?slice:c->origin[1],volume?c->origin[2]:line?0:slice,w,h,c->size[2]);
    const enum pipe_format f=res->format;
+   if(is_pvrtc(c->texture)) {
+      const size_t each=pvr_bytes(lw,lh,pvrtc_two(c->texture)),step=c->image_bytes?c->image_bytes:each;
+      if(!to_texture){say(why,n,"blit: the blocks of a %s are gone once it is unpacked",c->texture->format_name);return -1;}
+      if(c->offset>c->buffer->size || each>c->buffer->size-c->offset || (c->size[2]-1)*step>c->buffer->size-c->offset-each) {
+         say(why,n,"blit: a level of a %s at %zu of a buffer of %zu",c->texture->format_name,c->offset,c->buffer->size);return -1;
+      }
+      struct pipe_box from;native_box(&from,(int)c->offset,0,0,(int)((c->size[2]-1)*step+each),1,1);
+      struct pipe_transfer *x=NULL;
+      const uint8_t *blocks=d->pipe->buffer_map(d->pipe,c->buffer->res,0,PIPE_MAP_READ,&from,&x);
+      if(!blocks){say(why,n,"blit: the buffer would not map");return -1;}
+      int rc=0;
+      for(unsigned z=0;z<c->size[2] && !rc;z++) {
+         struct pipe_box one=box;one.z=box.z+z;one.depth=1;
+         uint8_t *texels=pvrtc_level(c->texture,level,&one,blocks+z*step,each,why,n);
+         if(!texels)rc=-1;
+         else d->pipe->texture_subdata(d->pipe,res,level,PIPE_MAP_WRITE,&one,texels,w*4,(uintptr_t)w*4*h);
+         free(texels);
+      }
+      d->pipe->buffer_unmap(d->pipe,x);
+      return rc || d->in_command?rc:finish_or_say_why(d,true,"buffer/texture copy",why,n);
+   }
    const bool combined=format_has_depth(f)&&format_has_stencil(f);
    const unsigned texel=combined?(c->aspect==2?1:4):util_format_get_blocksize(f);
    const size_t line_bytes=combined?(size_t)w*texel:util_format_get_stride(f,w);
