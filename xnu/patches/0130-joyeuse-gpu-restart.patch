@@ -1,0 +1,422 @@
+From: ios-joyeuse
+Subject: [PATCH] a hung GPU is started again (joyeuse 0130)
+
+A shader that never ends, or a command the GPU cannot do, took the GPU away from the
+whole phone: a black screen until the next start.
+
+When a job has run for 3 s (kern.sweet_gpu_stuck_ms) or the command processor reports
+an error, the core is reset and started again as Linux's a6xx_recover does, without the
+power cycle: the GMU keeps running, page tables and buffers stay. The frames in the
+ring are lost, everything else goes on. The program whose job hung is named in the log
+and gets no more GPU after its third hang.
+
+diff --git a/bsd/dev/sweet_adreno_cp.c b/bsd/dev/sweet_adreno_cp.c
+index 3f7ae1e..f1a9216 100644
+--- a/bsd/dev/sweet_adreno_cp.c
++++ b/bsd/dev/sweet_adreno_cp.c
+@@ -197,6 +197,10 @@ a618_gmu_dcvs(const struct a618_io *gmu, unsigned index)
+  if (gmu->read(gmu->cookie, 0x8ffc)) return EIO; /* DCVS_RETURN */
+  return 0;
+ }
++static int
++cp_run(const struct a618_io *gpu, const struct a618_io *gmu,
++ const struct a618_dma_region *memory, void (*barrier)(void *), void *cookie,
++ int (*secure_prepare)(void *), void *secure_cookie, struct a618_cp_result *result);
+ int
+ a618_cp_start(const struct a618_io *gpu, const struct a618_io *gmu,
+  const struct a618_dma_region *memory, const unsigned char *firmware,
+@@ -243,6 +247,41 @@ a618_cp_start(const struct a618_io *gpu, const struct a618_io *gmu,
+  if (us == 10000) { result->poisoned = 1; return ETIMEDOUT; }
+  gmu->write(gmu->cookie, GMU_HOST_CLEAR, 1u << 24);
+  result->phase = 2;
++ return cp_run(gpu, gmu, memory, barrier, cookie, secure_prepare, secure_cookie, result);
++failed:
++ result->poisoned = 1;
++ return EIO;
++}
++/* joyeuse: the GPU hangs (a shader that never ends, a command it cannot do): put the core into reset and run it again, as Linux's
++ * a6xx_recover does. The GMU keeps running and GX stays on (GPU_SET is still held), so this is Linux's a6xx_gpu_sw_reset without the
++ * power cycle. The signed ZAP and the aperture of the first start stay valid. Everything in the ring and in the core is gone. */
++int
++a618_cp_restart(const struct a618_io *gpu, const struct a618_io *gmu,
++ const struct a618_dma_region *memory, void (*barrier)(void *), void *cookie, struct a618_cp_result *result)
++{
++ if (!valid_io(gpu) || !valid_io(gmu) || !memory || !memory->cpu || !barrier || !result) return EINVAL;
++ *result = (struct a618_cp_result){0};
++ result->phase = 2;
++ gpu->write(gpu->cookie, CP_SQE_CNTL, 3);
++ /* no new memory accesses of the core, and wait for the running ones (a hung core may never answer) */
++ gpu->write(gpu->cookie, 0x58, 1); /* RBBM_GBIF_HALT */
++ unsigned us;
++ for (us = 0; us < 2000 && !(gpu->read(gpu->cookie, 0x5c) & 1); us += 10) gpu->delay_us(gpu->cookie, 10);
++ result->bootstrap_wait_us = us;
++ gpu->write(gpu->cookie, 0x10c, 1); /* RBBM_SW_RESET_CMD, for at least 100 us */
++ (void)gpu->read(gpu->cookie, 0x10c);
++ gpu->delay_us(gpu->cookie, 200);
++ gpu->write(gpu->cookie, 0x10c, 0);
++ (void)gpu->read(gpu->cookie, 0x10c);
++ gpu->delay_us(gpu->cookie, 100);
++ gpu->write(gpu->cookie, 0xdc, 0xffffffffu); /* RBBM_INT_CLEAR_CMD */
++ return cp_run(gpu, gmu, memory, barrier, cookie, (void *)0, (void *)0, result);
++}
++static int
++cp_run(const struct a618_io *gpu, const struct a618_io *gmu,
++ const struct a618_dma_region *memory, void (*barrier)(void *), void *cookie,
++ int (*secure_prepare)(void *), void *secure_cookie, struct a618_cp_result *result)
++{
+  result->irq_after_power = gpu->read(gpu->cookie, CP_INTERRUPT_STATUS);
+  result->initial_sqectl = gpu->read(gpu->cookie, CP_SQE_CNTL);
+  result->initial_instr_lo = gpu->read(gpu->cookie, CP_SQE_INSTR_BASE);
+@@ -342,13 +381,15 @@ a618_cp_start(const struct a618_io *gpu, const struct a618_io *gmu,
+  cp_snapshot(gpu, result, "protect");
+  /* Match the optional firmware-owned CP SMMU aperture setup before SQE
+   * can access context-bank state. GX is held by GPU_SET at this point. */
+- struct a618_pas_result aperture;
+- int aperture_error = a618_cp_configure_aperture(&aperture);
+- result->aperture_phase = aperture.phase;
+- result->aperture_error = aperture_error;
+- result->aperture_status = aperture.status;
+- result->aperture_response = aperture.response;
+- if (aperture_error) { result->poisoned = 1; return aperture_error; }
++ if (secure_prepare) {
++  struct a618_pas_result aperture;
++  int aperture_error = a618_cp_configure_aperture(&aperture);
++  result->aperture_phase = aperture.phase;
++  result->aperture_error = aperture_error;
++  result->aperture_status = aperture.status;
++  result->aperture_response = aperture.response;
++  if (aperture_error) { result->poisoned = 1; return aperture_error; }
++ }
+  cp_snapshot(gpu, result, "aperture");
+  write_address(gpu, CP_SQE_INSTR_BASE, A618_CP_IOVA);
+  cp_snapshot(gpu, result, "instr_base");
+@@ -369,8 +410,8 @@ a618_cp_start(const struct a618_io *gpu, const struct a618_io *gmu,
+   * resources and leaves SQE halted. */
+  result->irq_before_auth = gpu->read(gpu->cookie, CP_INTERRUPT_STATUS);
+  cp_snapshot(gpu, result, "preauth");
+- result->secure_prepare_attempted = 1;
+- result->secure_prepare_error = secure_prepare(secure_cookie);
++ result->secure_prepare_attempted = secure_prepare ? 1 : 0;
++ result->secure_prepare_error = secure_prepare ? secure_prepare(secure_cookie) : 0;
+  if (result->secure_prepare_error) {
+   result->poisoned = 1;
+   return result->secure_prepare_error;
+diff --git a/bsd/dev/sweet_adreno_cp.h b/bsd/dev/sweet_adreno_cp.h
+index 06092b7..ef6196d 100644
+--- a/bsd/dev/sweet_adreno_cp.h
++++ b/bsd/dev/sweet_adreno_cp.h
+@@ -51,6 +51,9 @@ int a618_cp_stage(const struct a618_dma_region *, const unsigned char *,
+ int a618_cp_start(const struct a618_io *, const struct a618_io *,
+  const struct a618_dma_region *, const unsigned char *, unsigned,
+  void (*)(void *), void *, int (*)(void *), void *, struct a618_cp_result *);
++/* After a618_cp_start() and a618_cp_leave_secure() once succeeded: reset a hung core and start it again. leave_secure() must follow. */
++int a618_cp_restart(const struct a618_io *, const struct a618_io *,
++ const struct a618_dma_region *, void (*)(void *), void *, struct a618_cp_result *);
+ struct a618_pas_result { unsigned phase; int64_t status; uint64_t response; };
+ /* Optional SCM MP/CP aperture setup, fixed to the driver-owned CB0. */
+ int a618_cp_configure_aperture(struct a618_pas_result *);
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 5f4cd31..27229fd 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -468,6 +468,28 @@ sweet_gpu_raise_clock(vm_offset_t core, vm_offset_t gmu)
+ 	}
+ }
+ 
++/* joyeuse: what a restart of the command processor needs; set when the first start succeeded. */
++static struct {
++ struct a618_io gpu, gmu;
++ const struct a618_dma_region *memory;
++} sweet_gpu_again;
++
++/* Called with the GPU's lock held. *wptr: where the ring goes on. */
++int
++sweet_gpu_restart(unsigned *wptr)
++{
++ static struct a618_cp_result cp;
++ if (!wptr || !sweet_gpu_again.memory) return ENXIO;
++ int error = a618_cp_restart(&sweet_gpu_again.gpu, &sweet_gpu_again.gmu, sweet_gpu_again.memory, sweet_adreno_barrier, NULL, &cp);
++ const unsigned waited = cp.bootstrap_wait_us;
++ if (!error) error = a618_cp_leave_secure(&sweet_gpu_again.gpu, &sweet_gpu_again.gmu, sweet_gpu_again.memory, sweet_adreno_barrier, NULL, &cp);
++ printf("SWEET ADRENO: restart errno=%d phase=%u submitted=%u completed=%u RPTR=%#x WPTR=%#x status=%#x IRQ=%#x cp=%#x fault=%#x wait=%u first=%s fence=%#x\n",
++     error, cp.phase, cp.submitted, cp.completed, cp.rptr, cp.wptr, cp.status, cp.interrupt, cp.cp_interrupt, cp.hw_fault, waited,
++     cp.first_fault ? cp.first_fault : "none", cp.fence);
++ *wptr = cp.wptr;
++ return error;
++}
++
+ static int
+ sweet_gpu_cp_start(vm_offset_t gmu, vm_offset_t smmu)
+ {
+@@ -627,6 +649,9 @@ sweet_gpu_cp_start(vm_offset_t gmu, vm_offset_t smmu)
+      cp.hw_fault, cp.fence, cp.value);
+  printf("SWEET ADRENO: CP bootstrap complete errno=%d; iOS rendering ABI unavailable\n", error);
+  if (!error) {
++  sweet_gpu_again.gpu = gpu_io;
++  sweet_gpu_again.gmu = gmu_io;
++  sweet_gpu_again.memory = &memory;
+   sweet_gpu_raise_clock(core, gmu);
+   extern int sweet_native_adreno_adopt(const struct a618_dma_region *, uintptr_t, uintptr_t, uintptr_t, unsigned);
+   error = sweet_native_adreno_adopt(&memory, core, gmu, smmu, cp.fence);
+diff --git a/iokit/Kernel/arm/SweetNativeAdreno.cpp b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+index c3372d1..0998947 100644
+--- a/iokit/Kernel/arm/SweetNativeAdreno.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+@@ -9,6 +9,7 @@
+ #include <mach/mach_time.h>
+ #include "../../../bsd/dev/sweet_adreno_cp.h"
+ #include "unixnu/NativeAdrenoRing.h"
++#include "unixnu/NativeAdrenoABI.h"
+ 
+ extern "C" int sweet_native_adreno_connect_vm(NativeAdrenoRing *,IOLock *,const NativeAdrenoRingClock *,
+     uintptr_t,int (*)(void *),int (*)(void *,uint32_t,uint32_t *));
+@@ -99,6 +100,21 @@ static int io_write(void *,uint32_t index,uint32_t value)
+  }
+  return 1;
+ }
++extern "C" int sweet_gpu_restart(unsigned *wptr);   /* bsd/dev/sweet_gpu.c */
++extern "C" int sweet_native_adreno_render_profile(uintptr_t,NativeAdrenoAbiDeviceInfo *);
++/* joyeuse: the core hangs. Reset it, start it again and let the ring go on. Called with the lock held; 0 when the GPU works again. */
++extern "C" int sweet_native_adreno_restart(void)
++{
++ if(!board.mounted)return ENXIO;
++ *reinterpret_cast<volatile uint32_t *>(board.smmu+0x8058)=reg_read(board.smmu,0x8058);
++ unsigned wptr=0;
++ NativeAdrenoAbiDeviceInfo info{};
++ int error=sweet_gpu_restart(&wptr);
++ if(!error && sweet_native_adreno_render_profile(reinterpret_cast<uintptr_t>(board.core),&info))error=EIO;
++ if(!error && native_ring.restarted(wptr))error=EIO;
++ if(!error && faulted())error=EIO;
++ return error;
++}
+ static int publish(void *,const volatile uint32_t *words,size_t bytes)
+ {
+  if(reinterpret_cast<uintptr_t>(words)!=reinterpret_cast<uintptr_t>(board.memory.cpu+A618_CP_RING_OFFSET) ||
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 68554f9..bedeb9f 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -29,6 +29,7 @@ extern "C" uint64_t native_adreno_publish_stats[3];
+ extern "C" volatile uint32_t native_adreno_import_sync;
+ extern "C" volatile uint64_t native_adreno_import_sync_below;
+ extern "C" void sweet_native_adreno_fault_report(const char *why);
++extern "C" int sweet_native_adreno_restart(void);
+ extern "C" volatile uint32_t native_adreno_pool_stats[8];
+ extern "C" int sweet_panic_restart_armed(void);   // SweetPower.cpp
+ extern "C" vnode_t proc_getexecutablevnode(proc_t);
+@@ -43,12 +44,16 @@ extern "C" int get_task_userstop(task_t);
+  * kern.sweet_gpu_app_jobs: jobs one of them may have waiting, so that the screen waits for at most that many. */
+ extern "C" {
+ int sweet_gpu_apps=1,sweet_gpu_app_jobs=3,sweet_gpu_bad_accesses=0;
++/* kern.sweet_gpu_stuck_ms: a job that runs longer counts as hung, and the GPU is started again (0: never). */
++int sweet_gpu_stuck_ms=3000,sweet_gpu_restarts=0;
+ char sweet_gpu_names[512]="AegirPoster,com.apple.WebKit.GPU,PridePosterExtension,ExtragalacticPoster,mtltest,air_3d_test";
+ }
+ SYSCTL_DECL(_kern);
+ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_apps, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_apps, 0, "who gets the GPU");
+ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_app_jobs, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_app_jobs, 0, "GPU jobs an app may have waiting");
+ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_bad_accesses, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gpu_bad_accesses, 0, "GPU accesses to unmapped addresses");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_stuck_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_stuck_ms, 0, "when a GPU job counts as hung");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_restarts, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gpu_restarts, 0, "restarts of a hung GPU");
+ SYSCTL_STRING(_kern, OID_AUTO, sweet_gpu_names, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_gpu_names, sizeof(sweet_gpu_names), "programs with a GPU");
+ class AGXDeviceUserClient;
+ namespace {
+@@ -119,10 +124,29 @@ GpuUse gpu_use(const char *name)
+ // Release/acquire publishes the completed backend to the framebuffer workloop.
+ static bool presentation_ready=false;
+ char last_submitter[32];   // process of the newest successful submit (diagnostics)
++void blame(uint32_t queue);
++/* joyeuse: the GPU reported an error or hangs: start it again. What was in the ring is lost; the buffers and page tables stay. The
++ * program whose job ran gets the blame. False: it cannot go on. Lock held. */
++bool restart(const char *why)
++{
++ if(sweet_gpu_stuck_ms<=0 || backend.lost || backend.vm->poisoned() || sweet_gpu_restarts>=100)return false;
++ uint32_t queue=0;
++ const uint32_t fence=backend.submit->oldest(&queue);
++ const uint64_t began=backend.clock.now_us(backend.clock.cookie);
++ sweet_native_adreno_fault_report(why);
++ if(sweet_native_adreno_restart() || backend.submit->restarted()!=kIOReturnSuccess)return false;
++ ++sweet_gpu_restarts;
++ IOLog("SWEET RENDER: GPU restarted (%d) after job %u of queue %u, last submit %s, in %llu us\n",sweet_gpu_restarts,fence,queue,last_submitter,
++   backend.clock.now_us(backend.clock.cookie)-began);
++ if(fence)blame(queue);
++ return true;
++}
+ bool healthy()
+ {
+  if(backend.lost)return false;
+- const bool fault=!backend.health || backend.health(nullptr);
++ bool fault=!backend.health || backend.health(nullptr);
++ if((fault || backend.submit->poisoned() || backend.ring->poisoned()) && restart(fault?"error, restarting":"stopped ring, restarting"))
++  fault=backend.health(nullptr);
+  if(fault || backend.vm->poisoned() || backend.submit->poisoned() || backend.ring->poisoned()) {
+   backend.lost=true;backend.status.noteFault();
+   char why[96];
+@@ -134,6 +158,21 @@ bool healthy()
+  }
+  return true;
+ }
++/* Is the oldest job stuck? Every caller that has the lock looks; the compositor's driver gives up on a frame after 5 s. */
++void watch()
++{
++ static uint32_t watched;
++ static uint64_t since;
++ const uint32_t fence=backend.submit && !backend.lost?backend.submit->oldest(nullptr):0;
++ if(!fence || backend.submit->observeFence(fence,&backend.clock,0)==kIOReturnSuccess) {watched=0;return;}
++ const uint64_t now=backend.clock.now_us(backend.clock.cookie);
++ if(fence!=watched) {watched=fence;since=now;return;}
++ if(sweet_gpu_stuck_ms<=0 || now-since<(uint64_t)sweet_gpu_stuck_ms*1000)return;
++ since=now;
++ char why[64];
++ snprintf(why,sizeof why,"job %u hangs, restarting",fence);
++ if(!restart(why)) {backend.lost=true;backend.status.noteFault();sweet_native_adreno_fault_report("restart failed");}
++}
+ IOReturn quiesce()
+ {
+  if(!healthy())return kIOReturnIOError;
+@@ -144,6 +183,7 @@ IOReturn quiesce()
+  for(;;) {
+   result=backend.submit->waitAll(&backend.clock,250000);
+   if(result!=kIOReturnTimeout)break;
++  watch();
+   if(!healthy())return kIOReturnIOError;
+   const uint64_t now=backend.clock.now_us(backend.clock.cookie);
+   if(backend.submit->stats().completed!=done) {done=backend.submit->stats().completed;since=now;}
+@@ -383,6 +423,7 @@ class AGXDeviceUserClient : public IOUserClient {
+  void ended();
+ public:
+  bool app_=false,ending_=false;
++ unsigned hangs_=0;   // of its own jobs; after three it draws no more
+  int pid_=0;
+  uint64_t used_us_=0;
+  const char *name() const {return name_;}
+@@ -409,6 +450,16 @@ public:
+      IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+ };
+ OSDefineMetaClassAndStructors(AGXAccelerator,IOAcceleratorES)
++namespace {
++void blame(uint32_t queue)
++{
++ AGXDeviceUserClient *c=queue/NativeAdrenoAbiMaxQueues<MaxSlots?backend.slot[queue/NativeAdrenoAbiMaxQueues]:nullptr;
++ if(!c)return;
++ ++c->hangs_;
++ IOLog("SWEET RENDER: it was a job of %s[%d], its hang number %u%s\n",c->name(),c->pid_,c->hangs_,
++   c->hangs_==3 && queue>=NativeAdrenoAbiMaxQueues?"; it gets no more":"");
++}
++}
+ /* The client is gone: its slot and window are free again. Lock held. */
+ void AGXDeviceUserClient::ended()
+ {
+@@ -605,6 +656,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+    const uint64_t began=backend.clock.now_us(backend.clock.cookie);
+    for(;;) {
+     lock_timed();
++    watch();
+     if(!mounted_ || closed_ || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
+     const IOReturn result=core_->dispatch(selector,&poll,sizeof poll,args->structureOutput,output,&backend.clock);
+     ++wait_polls;
+@@ -622,6 +674,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+   }
+  }
+  lock_timed();
++ watch();
+  if(!mounted_ || closed_ || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
+  const uint64_t began=backend.clock.now_us(backend.clock.cookie);
+  used_us_=began;
+@@ -629,6 +682,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+   /* joyeuse: the compositor must not wait behind a long queue of an app's pictures, nor run out of records: the driver waits for
+    * its own oldest job when it hears "busy". */
+   if(selector==NativeAdrenoMethodSubmitResources || selector==NativeAdrenoMethodSubmit) {
++   if(hangs_>=3) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
+    const unsigned most=sweet_gpu_app_jobs<1?1u:sweet_gpu_app_jobs>12?12u:(unsigned)sweet_gpu_app_jobs;
+    if(backend.submit->retireCompleted()==kIOReturnSuccess &&
+       backend.submit->rangeCount(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues)>=most) {IOLockUnlock(backend.lock);return kIOReturnBusy;}
+@@ -657,6 +711,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+    IOLockUnlock(backend.lock);
+    sweet_nap_us(200);
+    IOLockLock(backend.lock);
++   watch();
+    if(!mounted_ || closed_ || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
+   }
+  }
+@@ -740,6 +795,7 @@ IOReturn AGXDeviceUserClient::clientClose()
+   uint64_t since=backend.clock.now_us(backend.clock.cookie);
+   while(healthy() && backend.submit->retireCompleted()==kIOReturnSuccess &&
+         backend.submit->rangeOutstanding(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues)) {
++   watch();
+    const uint64_t now=backend.clock.now_us(backend.clock.cookie);
+    if(backend.submit->stats().completed!=done) {done=backend.submit->stats().completed;since=now;}
+    else if(now-since>=8000000) {error=kIOReturnTimeout;break;}
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoRing.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoRing.cpp
+index 9bd17ad..957a7ea 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoRing.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoRing.cpp
+@@ -260,6 +260,15 @@ IOReturn NativeAdrenoRing::adoptA6xx(const NativeAdrenoRingIo *io,const NativeAd
+     next_=rptr_shadow_=wptr;seqno_=completed_=seed;submissions_=0;attached_=true;
+     return kIOReturnSuccess;
+ }
++IOReturn NativeAdrenoRing::restarted(uint32_t wptr)
++{
++    if(!attached_ || !a6xx_)return kIOReturnNotReady;
++    if(wptr>=ring_bytes_/4 || *a6xx_shadow_!=wptr)return kIOReturnBadArgument;
++    fence_[fence_word_]=seqno_;
++    if(io_.barrier(io_.cookie))return kIOReturnIOError;
++    next_=rptr_shadow_=wptr;completed_=seqno_;poisoned_=false;reset_pending_=true;
++    return kIOReturnSuccess;
++}
+ IOReturn NativeAdrenoRing::detach()
+ {
+     if(poisoned_)return kIOReturnBusy;
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoRing.h b/iokit/Kernel/arm/unixnu/NativeAdrenoRing.h
+index 80e8b00..3e5c0dc 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoRing.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoRing.h
+@@ -107,6 +107,9 @@ public:
+     /* A618 VM-update barrier: actual memory RPTR must reach WPTR and the
+      * render engine must be idle after its timestamp fence. Caller holds gate. */
+     IOReturn drainA6xx(const NativeAdrenoRingClock *,uint32_t timeout_us);
++    /* joyeuse: the core was reset and runs again with an idle ring at wptr. Every fence handed out before counts as passed: what
++     * those submissions should have drawn is lost, but nothing waits for them any more. Caller holds the gate. */
++    IOReturn restarted(uint32_t wptr);
+     bool poisoned() const {return poisoned_;}
+     uint32_t outstanding() const {return seqno_-completed_;}
+     uint32_t lastSubmitted() const {return seqno_;}      /* the newest fence number handed out */
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
+index d2ef824..f476fff 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
+@@ -82,6 +82,19 @@ bool NativeAdrenoSubmit::rangeOutstanding(uint32_t first,uint32_t count) const
+     for(const auto &job:jobs_)if(job.active && job.queue-first<count)return true;
+     return false;
+ }
++uint32_t NativeAdrenoSubmit::oldest(uint32_t *queue) const
++{
++    const Job *first=nullptr;
++    for(const auto &job:jobs_)if(job.active && (!first || job.fence-first->fence>0x80000000u))first=&job;
++    if(queue)*queue=first?first->queue:0;
++    return first?first->fence:0;
++}
++IOReturn NativeAdrenoSubmit::restarted()
++{
++    if(!attached_ || ring_->poisoned())return kIOReturnNotReady;
++    poisoned_=false;
++    return retireCompleted();
++}
+ size_t NativeAdrenoSubmit::rangeCount(uint32_t first,uint32_t count) const
+ {
+     size_t n=0;for(const auto &job:jobs_)if(job.active && job.queue-first<count)++n;return n;
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
+index 87f6058..4cac5c3 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
+@@ -72,6 +72,10 @@ public:
+     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
+      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. */
+     bool rangeOutstanding(uint32_t first,uint32_t count) const;
++    /* joyeuse: the job that has waited longest: its fence (0: none) and queue */
++    uint32_t oldest(uint32_t *queue) const;
++    /* After the ring restarted: the jobs of the core that is gone end here, their buffers are free again. */
++    IOReturn restarted();
+     size_t rangeCount(uint32_t first,uint32_t count) const;   /* how many jobs of those queues are outstanding */
+     IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+     /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or
