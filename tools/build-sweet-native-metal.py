@@ -310,6 +310,11 @@ libsweetnative = shared_library(
 ''')
     return mesa,header
 
+def try_tool(*args):
+    """A test tool that does not build is an error to read, not a reason to deliver no driver."""
+    try:run(*args)
+    except subprocess.CalledProcessError:print(f'::error::{Path(str(args[-1])).name} did not build',flush=True)
+
 def main():
     global WORK
     parser=argparse.ArgumentParser(description=__doc__)
@@ -378,7 +383,7 @@ cpp_std = 'c++17'
     run(clang,*common,'-c',ROOT/'userspace/native-metal/frontend/SweetMTLArchitecture.m','-o',archobj)
     tests=ROOT/'userspace/out/native-metal-tests';tests.mkdir(parents=True)
     for name in ('mtltest',):   # the Metal side's test tool: loads a bundle from a path, see its head
-        run(clang,*common,'-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface',
+        try_tool(clang,*common,'-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface',
             NATIVE/'tests'/(name+'.m'),'-o',tests/name)
     logged(WORK/'ninja.log',venv/'bin/ninja','-j','4','-C',build,'src/gallium/libSweetNativeBackend.dylib',env=env)
     out=ROOT/'userspace/out';out.mkdir(parents=True,exist_ok=True)
@@ -387,7 +392,7 @@ cpp_std = 'c++17'
     bundle.mkdir();backend=bundle/'libSweetNativeBackend.dylib'
     shutil.copy2(build/'src/gallium/libSweetNativeBackend.dylib',backend)
     run('install_name_tool','-id','@loader_path/libSweetNativeBackend.dylib',backend)
-    run(clang,*flags,'-I'+str(air),NATIVE/'tests/air_3d_test.c',backend,'-o',tests/'air_3d_test')
+    try_tool(clang,*flags,'-I'+str(air),NATIVE/'tests/air_3d_test.c',backend,'-o',tests/'air_3d_test')
     for tool in tests.iterdir():
         run('codesign','--force','--sign','-','--pagesize','4096','--entitlements',ROOT/'userspace/phone-tools/shell-ents.plist',tool)
     executable=bundle/'SweetNativeMetal'
