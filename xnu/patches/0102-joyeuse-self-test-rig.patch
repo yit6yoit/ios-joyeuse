@@ -1,0 +1,333 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: self-test rig (off unless rigsecs=N)
+
+Runs a build with nobody at the phone: scripted input, screenshots to unused
+blocks behind the root volume, then a restart into fastboot. The hardware
+watchdog covers hangs. See bsd/dev/joyeuse_rig.c.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,4 +117,5 @@
+ bsd/dev/sweet_dark.c			standard
+ bsd/dev/curtana_touch.c			standard
++bsd/dev/joyeuse_rig.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_pmem.c		standard
+diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/joyeuse_rig.c
+@@ -0,0 +1,253 @@
++/*
++ * JOYEUSE self-test rig: lets a PC test a build with nobody at the phone. Off unless rigsecs=N.
++ *
++ *   rigsecs=N   after N seconds: screenshot, sync, save the log, restart into fastboot
++ *   rigshots=S  a screenshot every S seconds (default 30, 0 = only the scripted ones)
++ *   rigid=N     written into every screenshot, to tell one run from another
++ *   rigwdt=0    leave the hardware watchdog alone
++ *
++ * As soon as it starts it makes "bootloader" the restart reason (PM6150 PON spare and IMEM), so a panic
++ * or a hang (APSS watchdog, 30 s without a pet) also ends in fastboot.
++ *
++ * Screenshots go to raw blocks of the root partition, from 20 GiB on: past the 16 GiB HFS volume, before
++ * the log ring (sweet_ufs_rig_write checks both). Slot n: block 0 header, then 1080 x 2400 XRGB.
++ * Input comes from the ADT node /joyeuse-rig, property "script": u32 { at_ms, op, a, b }, sorted.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc_internal.h>
++#include <sys/sysproto.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern kern_return_t thread_terminate(thread_t);
++extern int sweet_pon_reason_prepare(void);
++extern int sweet_pon_reason_bootloader(void);
++extern int sweet_ufs_rig_write(uint64_t block, const volatile uint64_t *src, uint32_t bytes);
++extern int sweet_log_flush_now(void);
++extern void sweet_hid_key(int key, int down);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern int (*PE_halt_restart)(unsigned int type);
++void joyeuse_rig_init(void);
++
++#define RIG_FB_PA       0x9c000000UL
++#define RIG_FB_BYTES    (1080u * 2400u * 4u)
++#define RIG_CHUNK       (1u << 20)              /* the UFS bounce buffer */
++#define RIG_BLOCK       4096u
++#define RIG_FIRST       (20ull << 30 >> 12)     /* 20 GiB, in blocks */
++#define RIG_SLOT        2560u                   /* blocks per screenshot */
++#define RIG_SLOTS       64u
++
++#define RIG_WDT_PA      0x17c10000UL            /* qcom,wdt@17c10000 (stock DTB), 32765 Hz, 20 bits */
++#define RIG_WDT_RST     (0x04 / 4)
++#define RIG_WDT_EN      (0x08 / 4)
++#define RIG_WDT_BARK    (0x10 / 4)
++#define RIG_WDT_BITE    (0x14 / 4)
++#define RIG_WDT_TICKS   (32765u * 30u)
++
++#define RIG_IMEM_PA     0x146aa000UL            /* qcom,msm-imem; restart_reason at 0x65c */
++#define RIG_FASTBOOT    0x77665500u
++
++enum { RIG_TOUCH = 1, RIG_LIFT, RIG_KEYDOWN, RIG_KEYUP, RIG_SHOT, RIG_END };
++struct rig_step { uint32_t at_ms, op, a, b; };
++
++struct rig_header {
++	char     magic[8];              /* JRIGSHOT */
++	uint32_t version, id, seq, ms, width, height, row, bytes;
++};
++
++static uint32_t rig_secs, rig_shots = 30, rig_id, rig_seq;
++static uint64_t rig_start;
++static volatile uint32_t *rig_wdt, *rig_imem;
++static const volatile uint64_t *rig_fb;
++static uint64_t rig_page[RIG_BLOCK / 8];
++static const struct rig_step *rig_script;
++static unsigned rig_steps;
++
++static uint32_t
++rig_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - rig_start, &ns);
++	return (uint32_t)(ns / NSEC_PER_MSEC);
++}
++
++static void
++rig_shot(void)
++{
++	const uint64_t first = RIG_FIRST + (uint64_t)(rig_seq % RIG_SLOTS) * RIG_SLOT;
++	struct rig_header h = {
++		.magic = { 'J', 'R', 'I', 'G', 'S', 'H', 'O', 'T' }, .version = 1, .id = rig_id, .seq = rig_seq,
++		.ms = rig_ms(), .width = 1080, .height = 2400, .row = 4320, .bytes = RIG_FB_BYTES,
++	};
++	int error = 0;
++
++	if (rig_fb == NULL) {
++		return;
++	}
++	for (uint32_t off = 0; off < RIG_FB_BYTES && !error; off += RIG_CHUNK) {
++		error = sweet_ufs_rig_write(first + 1 + off / RIG_BLOCK, rig_fb + off / 8, MIN(RIG_CHUNK, RIG_FB_BYTES - off));
++	}
++	if (!error) {
++		bzero(rig_page, sizeof(rig_page));
++		memcpy(rig_page, &h, sizeof(h));
++		error = sweet_ufs_rig_write(first, rig_page, RIG_BLOCK);
++	}
++	printf("JOYEUSE RIG: shot %u at %u ms%s\n", rig_seq, h.ms, error ? " FAILED" : "");
++	rig_seq++;
++}
++
++static void
++rig_reason(void)
++{
++	const int pon = sweet_pon_reason_bootloader();
++	if (rig_imem != NULL) {
++		rig_imem[0x65c / 4] = RIG_FASTBOOT;
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	printf("JOYEUSE RIG: restart reason bootloader: pmic %s, imem %s\n", pon ? "FAILED" : "set",
++	    rig_imem != NULL ? "set" : "FAILED");
++}
++
++static void
++rig_finish(const char *why)
++{
++	int32_t unused = 0;
++
++	printf("JOYEUSE RIG: %s at %u ms, restarting into fastboot\n", why, rig_ms());
++	rig_shot();
++	(void)sync(kernproc, NULL, &unused);
++	delay_for_interval(3, NSEC_PER_SEC);
++	rig_reason();
++	printf("JOYEUSE RIG: end\n");
++	(void)sweet_log_flush_now();
++	(void)PE_halt_restart(1);       /* kPERestartCPU: PSCI SYSTEM_RESET (SweetPower.cpp) */
++}
++
++static void
++rig_wdt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		rig_wdt[RIG_WDT_RST] = 1;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay_for_interval(3, NSEC_PER_SEC);
++	}
++}
++
++static void
++rig_wdt_arm(void)
++{
++	thread_t thread;
++
++	rig_wdt = (volatile uint32_t *)ml_io_map(RIG_WDT_PA, 0x1000);
++	if (rig_wdt == NULL) {
++		return;
++	}
++	const uint32_t was = rig_wdt[RIG_WDT_EN];
++	rig_wdt[RIG_WDT_EN] = 0;
++	rig_wdt[RIG_WDT_BARK] = RIG_WDT_TICKS;
++	rig_wdt[RIG_WDT_BITE] = RIG_WDT_TICKS;
++	rig_wdt[RIG_WDT_RST] = 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (kernel_thread_start(rig_wdt_thread, NULL, &thread) != KERN_SUCCESS) {
++		return;                 /* nobody would pet it: leave it off */
++	}
++	thread_deallocate(thread);
++	rig_wdt[RIG_WDT_EN] = 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("JOYEUSE RIG: watchdog on, 30 s (enable was %#x, now %#x)\n", was, rig_wdt[RIG_WDT_EN]);
++}
++
++static void
++rig_step(const struct rig_step *s)
++{
++	switch (s->op) {
++	case RIG_TOUCH:
++		sweet_hid_touch(0, 1, (int)s->a, (int)s->b);
++		break;
++	case RIG_LIFT:
++		sweet_hid_touch(0, 0, (int)s->a, (int)s->b);
++		break;
++	case RIG_KEYDOWN:
++	case RIG_KEYUP:
++		sweet_hid_key((int)s->a, s->op == RIG_KEYDOWN);
++		break;
++	case RIG_SHOT:
++		rig_shot();
++		break;
++	case RIG_END:
++		rig_finish("script end");
++		break;
++	default:
++		break;
++	}
++}
++
++static void
++rig_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t next_shot = rig_shots * 1000, next_beat = 10000;
++	unsigned step = 0;
++
++	rig_imem = (volatile uint32_t *)ml_io_map(RIG_IMEM_PA, 0x1000);
++	if (sweet_pon_reason_prepare() != 0) {
++		printf("JOYEUSE RIG: the PMIC restart reason is not writable\n");
++	}
++	rig_reason();
++	rig_fb = (const volatile uint64_t *)ml_io_map_wcomb(RIG_FB_PA, RIG_FB_BYTES);
++	printf("JOYEUSE RIG: run %u, %u s, shots every %u s, %u script steps\n", rig_id, rig_secs, rig_shots, rig_steps);
++	for (;;) {
++		const uint32_t now = rig_ms();
++		while (step < rig_steps && rig_script[step].at_ms <= now) {
++			rig_step(&rig_script[step++]);
++		}
++		if (now >= rig_secs * 1000) {
++			rig_finish("time is up");
++		}
++		if (rig_shots && now >= next_shot) {
++			rig_shot();
++			next_shot = now + rig_shots * 1000;
++		}
++		if (now >= next_beat) {
++			printf("JOYEUSE RIG: %u s\n", now / 1000);
++			next_beat += 10000;
++		}
++		delay_for_interval(5, NSEC_PER_MSEC);
++	}
++}
++
++void
++joyeuse_rig_init(void)
++{
++	uint32_t wdt = 1;
++	unsigned int size = 0;
++	const void *script = NULL;
++	DTEntry node;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("rigsecs", &rig_secs, sizeof(rig_secs)) || rig_secs == 0) {
++		return;
++	}
++	rig_secs = MIN(rig_secs, 24u * 3600u);
++	PE_parse_boot_argn("rigshots", &rig_shots, sizeof(rig_shots));
++	PE_parse_boot_argn("rigid", &rig_id, sizeof(rig_id));
++	PE_parse_boot_argn("rigwdt", &wdt, sizeof(wdt));
++	rig_start = mach_absolute_time();
++	if (SecureDTLookupEntry(NULL, "/joyeuse-rig", &node) == kSuccess &&
++	    SecureDTGetProperty(node, "script", &script, &size) == kSuccess && ((uintptr_t)script & 3) == 0) {
++		rig_script = (const struct rig_step *)script;
++		rig_steps = size / sizeof(struct rig_step);
++	}
++	if (wdt) {
++		rig_wdt_arm();
++	}
++	if (kernel_thread_start(rig_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -59,4 +59,5 @@
+ extern void sweet_touch_init(void);
+ extern void curtana_touch_init(void);
++extern void joyeuse_rig_init(void);
+ extern void sweet_gpu_probe(void);
+ extern int sweet_native_adreno_reserve_pool(void);
+@@ -668,4 +669,5 @@
+ 	sweet_log_start();
+ 	sweet_sample_start();
++	joyeuse_rig_init();         /* rigsecs=N: before anything that can hang */
+ 	(void)sweet_native_adreno_reserve_pool();   /* owned-BO pool while memory is unfragmented (0147) */
+ 	sweet_pmem_init();       /* /dev/pmem (sweetpmem=1): bsd/dev/sweet_pmem.c */
+@@ -843,6 +845,43 @@
+ 	return sweet_log_flush_locked();
+ }
+ 
++/* Self-test rig (bsd/dev/joyeuse_rig.c): raw blocks between 18 GiB and the log ring, nothing else. */
++int sweet_ufs_rig_write(uint64_t block, const volatile uint64_t *src, uint32_t bytes);
++int sweet_log_flush_now(void);
++
++int
++sweet_ufs_rig_write(uint64_t block, const volatile uint64_t *src, uint32_t bytes)
++{
++	const uint32_t n = (bytes + UFS_BLOCK - 1) / UFS_BLOCK;
++	uint64_t *bounce = (uint64_t *)(su.dma + DMA_BOUNCE);
++
++	if (!su.ready || !su.writable || bytes == 0 || bytes > BOUNCE_SIZE || (bytes & 7) ||
++	    su.nblocks < 2 * SWEET_LOG_BLOCKS || block < (18ull << 30) / UFS_BLOCK ||
++	    block + n > su.nblocks - SWEET_LOG_BLOCKS) {
++		return EPERM;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (uint32_t i = 0; i < bytes / 8; i++) {
++		bounce[i] = src[i];
++	}
++	bzero((uint8_t *)bounce + bytes, (uint64_t)n * UFS_BLOCK - bytes);
++	int error = ufs_write_blocks(su.first_block + block, n);
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
++int
++sweet_log_flush_now(void)
++{
++	if (!su.ready || !su.writable || !sweet_log_running) {
++		return -1;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	int error = sweet_log_flush_locked();
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
+ static void
+ sweet_log_start(void)
+ {

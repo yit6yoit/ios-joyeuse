@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main]
+    branches: [main, gpu]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -34,8 +34,8 @@ env:
 
 jobs:
   build:
-    # maxexcloo/ios-miatoll built this same kernel series here on 2026-11-27, using the oldest Xcode.
-    runs-on: macos-15-intel
+    # As xolizervlad-ctrl/ios16-joyeuse builds it: Apple silicon, the default Xcode 16 (patch 0091).
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -55,30 +55,14 @@ jobs:
       - name: Deps
         timeout-minutes: 15
         env:
-          # Newer formulae may have no Intel bottles and compile from source:
-          # use the runner image's own formula versions and never upgrade.
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_INSTALL_UPGRADE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
           set -euo pipefail
-          need=()
-          for t in jq cmake ninja; do command -v $t || need+=($t); done
-          echo "installing: ${need[*]:-nothing}"
-          [ ${#need[@]} = 0 ] || brew install "${need[@]}"
-          # build.sh uses gum only for its version menu, which MACOS_VERSION
-          # skips. Homebrew would compile Go from source to provide it.
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
-          sudo chmod +x /usr/local/bin/gum
-          # build.sh only checks that xcodes exists (Xcode is preinstalled)
-          XCODE_BIN="$(dirname "$(xcode-select -p)")"
-          printf '#!/bin/sh\nexit 0\n' | sudo tee "$XCODE_BIN/xcodes" >/dev/null
-          sudo chmod +x "$XCODE_BIN/xcodes"
+          brew install jq gum bash cmake ninja xcodes
           sw_vers
-          ls -d /Applications/Xcode*.app
-          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
-          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          sudo xcode-select -s "$XC/Contents/Developer"
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --find iig
 
