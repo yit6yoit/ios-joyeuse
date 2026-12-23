@@ -110,7 +110,7 @@ index 109fa6f..c3372d1 100644
   return global==UINT32_MAX || (global&errors) || irq==UINT32_MAX || (irq&0xf7u) || hw || fsr==UINT32_MAX ||
       (fsr&0xc00001feu) || gmu==UINT32_MAX || (gmu&(1u<<23));
 diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
-index 8a6e7bc..ae7b7d5 100644
+index 8a6e7bc..68554f9 100644
 --- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
 +++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
 @@ -17,6 +17,8 @@
@@ -122,12 +122,13 @@ index 8a6e7bc..ae7b7d5 100644
  #include "unixnu/NativeAdrenoUserClient.h"
  extern "C" int sweet_gpu_missed;       /* IOUserClient.cpp */
  extern "C" void proc_selfname(char *,int);
-@@ -29,7 +31,27 @@ extern "C" volatile uint64_t native_adreno_import_sync_below;
+@@ -29,7 +31,28 @@ extern "C" volatile uint64_t native_adreno_import_sync_below;
  extern "C" void sweet_native_adreno_fault_report(const char *why);
  extern "C" volatile uint32_t native_adreno_pool_stats[8];
  extern "C" int sweet_panic_restart_armed(void);   // SweetPower.cpp
 +extern "C" vnode_t proc_getexecutablevnode(proc_t);
 +extern "C" boolean_t task_is_app_suspended(task_t);
++extern "C" int get_task_userstop(task_t);
 +/* joyeuse: who gets the GPU besides backboardd (that was AegirPoster alone, so no app, no WebGL and no 3D wallpaper had one).
 + * kern.sweet_gpu_apps (boot-arg sweetgpuapps): 0 only the names of the list, 1 also apps, 2 every program.
 + * kern.sweet_gpu_names (boot-arg sweetgpunames): program names with commas between them; -NAME keeps a program without a GPU.
@@ -150,7 +151,7 @@ index 8a6e7bc..ae7b7d5 100644
  struct Backend {
   NativeAdrenoVm *vm=nullptr;
   NativeAdrenoSubmit *submit=nullptr;
-@@ -47,21 +69,51 @@ struct Backend {
+@@ -47,21 +70,51 @@ struct Backend {
   bool free_drains=false;   // sweetfreedrain=1: freeing any object waits for the whole GPU, as before v26
   bool legacy_jobs=false;   // a job that holds only its IBs was submitted: frees must drain
   bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
@@ -215,27 +216,27 @@ index 8a6e7bc..ae7b7d5 100644
  }
  // Release/acquire publishes the completed backend to the framebuffer workloop.
  static bool presentation_ready=false;
-@@ -84,7 +136,18 @@ bool healthy()
+@@ -84,7 +137,18 @@ bool healthy()
  IOReturn quiesce()
  {
   if(!healthy())return kIOReturnIOError;
 - IOReturn result=backend.submit->waitAll(&backend.clock,1000000);
 + /* joyeuse: an app's picture may take the GPU long. It is stuck only when no job has ended for 8 s (this was 1 s for all). */
 + IOReturn result;
-+ uint32_t done=backend.ring->completedFence();
++ uint32_t done=backend.submit->stats().completed;
 + uint64_t since=backend.clock.now_us(backend.clock.cookie);
 + for(;;) {
 +  result=backend.submit->waitAll(&backend.clock,250000);
 +  if(result!=kIOReturnTimeout)break;
 +  if(!healthy())return kIOReturnIOError;
 +  const uint64_t now=backend.clock.now_us(backend.clock.cookie);
-+  if(backend.ring->completedFence()!=done) {done=backend.ring->completedFence();since=now;}
++  if(backend.submit->stats().completed!=done) {done=backend.submit->stats().completed;since=now;}
 +  else if(now-since>=8000000)break;
 + }
   if(!result)result=backend.ring->drainA6xx(&backend.clock,1000000);
   if(result) {
    // 0130 hardware: the backend was lost here (no faulted() term) right after
-@@ -98,6 +161,14 @@ IOReturn quiesce()
+@@ -98,6 +162,14 @@ IOReturn quiesce()
   return result;
  }
  }
@@ -250,7 +251,7 @@ index 8a6e7bc..ae7b7d5 100644
  /* The panel is CPU-copied, unlike a display engine that consumes a GPU fence.
   * Hold the shared submission/VM gate across quiescence and the source copy so
   * another submit cannot overwrite its source during the CPU read. This waits
-@@ -304,10 +375,18 @@ class AGXDeviceUserClient : public IOUserClient {
+@@ -304,10 +376,18 @@ class AGXDeviceUserClient : public IOUserClient {
   task_t task_=TASK_NULL;
   bool mounted_=false,closed_=false;
   unsigned slot_=0;
@@ -265,12 +266,12 @@ index 8a6e7bc..ae7b7d5 100644
 + int pid_=0;
 + uint64_t used_us_=0;
 + const char *name() const {return name_;}
-+ bool suspended() const {return task_is_app_suspended(task_);}
++ bool suspended() const {return task_is_app_suspended(task_) || get_task_userstop(task_)>0;}
 + bool mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot,unsigned first,unsigned count);
   IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
       IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;
   IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
-@@ -329,14 +408,24 @@ public:
+@@ -329,14 +409,24 @@ public:
       IOUserClient **handler) APPLE_KEXT_OVERRIDE;
  };
  OSDefineMetaClassAndStructors(AGXAccelerator,IOAcceleratorES)
@@ -300,7 +301,7 @@ index 8a6e7bc..ae7b7d5 100644
   }
   core_=new NativeAdrenoUserClient;
   if(!core_)return false;
-@@ -351,7 +440,10 @@ bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDicti
+@@ -351,7 +441,10 @@ bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDicti
    if(closed!=kIOReturnSuccess)backend.lost=true;
    return false;
   }
@@ -312,7 +313,7 @@ index 8a6e7bc..ae7b7d5 100644
  }
  IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
      OSDictionary *properties,IOUserClient **handler)
-@@ -359,32 +451,62 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+@@ -359,32 +452,62 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
   if(!handler)return kIOReturnBadArgument;
   *handler=nullptr;
   if(type!=0x4147 || task!=current_task())return kIOReturnUnsupported;
@@ -345,13 +346,13 @@ index 8a6e7bc..ae7b7d5 100644
 +   first=64;
 +   if(slot<=backend.extra_slots)for(count=wanted;count;count/=2)if((first=window_find(count))<64)break;
 +   if(first<64 && (count>=wanted/2 || round>=2))break;
-+   /* No room, or little: the app that has not drawn for longest is in the background (one that draws nothing for 10 s and is
-+    * not suspended only goes when there is no room at all). End it as iOS does when memory runs out. */
++   /* No room, or little: end the suspended (background) app that has not drawn for longest, as iOS does when memory runs out.
++    * One that still runs goes only when there is no room at all and it has drawn nothing for 10 s. */
 +   AGXDeviceUserClient *oldest=nullptr;
 +   const uint64_t now=backend.clock.now_us(backend.clock.cookie);
 +   for(unsigned i=1;round<2 && i<MaxSlots;++i) {
 +    AGXDeviceUserClient *c=backend.slot[i];
-+    if(!c || !c->app_ || c->ending_ || now-c->used_us_<10000000 || (first<64 && !c->suspended()))continue;
++    if(!c || !c->app_ || c->ending_ || (!c->suspended() && (first<64 || now-c->used_us_<10000000)))continue;
 +    if(!oldest || c->used_us_<oldest->used_us_)oldest=c;
 +   }
 +   if(!oldest) {
@@ -386,7 +387,7 @@ index 8a6e7bc..ae7b7d5 100644
   IOLockUnlock(backend.lock);return kIOReturnSuccess;
  }
  IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory)
-@@ -428,7 +550,8 @@ extern "C" bool sweet_bind_current_thread(int cpu)
+@@ -428,7 +551,8 @@ extern "C" bool sweet_bind_current_thread(int cpu)
  IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *args,
      IOExternalMethodDispatch *,OSObject *,void *)
  {
@@ -396,7 +397,7 @@ index 8a6e7bc..ae7b7d5 100644
   if(!args || args->scalarInputCount || args->scalarOutputCount || args->structureOutputDescriptor)return kIOReturnBadArgument;
   // Large residency lists arrive via IOKit's out-of-line descriptor. Snapshot
   // once before validation; never dispatch directly from mutable task memory.
-@@ -500,6 +623,18 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -500,6 +624,18 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
   lock_timed();
   if(!mounted_ || closed_ || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
   const uint64_t began=backend.clock.now_us(backend.clock.cookie);
@@ -415,7 +416,7 @@ index 8a6e7bc..ae7b7d5 100644
   uint64_t quiesce_us=0;
   IOReturn result=kIOReturnSuccess;
   // BoFree must not unmap while legacy jobs (which hold only their IBs) may
-@@ -543,7 +678,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -543,7 +679,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
   if(selector==NativeAdrenoMethodBoMap) {
    static unsigned maps=0;
    if(++maps<=4 || maps%256==0 || result)
@@ -424,7 +425,7 @@ index 8a6e7bc..ae7b7d5 100644
      (unsigned long)backend.vm->objectCount(),(unsigned long)backend.vm->spanCount(),
      (unsigned long)backend.vm->spanCapacity(),backend.clock.now_us(backend.clock.cookie)-began,result);
   }
-@@ -595,8 +730,28 @@ IOReturn AGXDeviceUserClient::clientClose()
+@@ -595,8 +731,28 @@ IOReturn AGXDeviceUserClient::clientClose()
   IOLockLock(backend.lock);
   if(closed_) {IOLockUnlock(backend.lock);return kIOReturnSuccess;}
   closed_=true;
@@ -435,27 +436,27 @@ index 8a6e7bc..ae7b7d5 100644
 +  /* joyeuse: with the lock free between the steps, or the screen stands still while an app ends: first its own jobs (stuck when none
 +   * ended for 8 s), then its objects, a few at a time. What is left after that is little. */
 +  retain();
-+  uint32_t done=backend.ring->completedFence();
++  uint32_t done=backend.submit->stats().completed;
 +  uint64_t since=backend.clock.now_us(backend.clock.cookie);
 +  while(healthy() && backend.submit->retireCompleted()==kIOReturnSuccess &&
 +        backend.submit->rangeOutstanding(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues)) {
 +   const uint64_t now=backend.clock.now_us(backend.clock.cookie);
-+   if(backend.ring->completedFence()!=done) {done=backend.ring->completedFence();since=now;}
-+   else if(now-since>=8000000)break;
++   if(backend.submit->stats().completed!=done) {done=backend.submit->stats().completed;since=now;}
++   else if(now-since>=8000000) {error=kIOReturnTimeout;break;}
 +   IOLockUnlock(backend.lock);sweet_nap_us(500);IOLockLock(backend.lock);
 +  }
-+  if(healthy() && !backend.submit->rangeOutstanding(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues))
++  if(!error && healthy() && !backend.submit->rangeOutstanding(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues))
 +   for(size_t at=0;at<core_->objectLimit() && core_->releaseSome(8,&at)==kIOReturnSuccess && at<core_->objectLimit() && healthy();) {
 +    IOLockUnlock(backend.lock);sweet_nap_us(200);IOLockLock(backend.lock);
 +   }
-+  error=quiesce();
++  if(!error)error=quiesce();
 +  if(!error)error=core_->releaseAll(&backend.clock,1000000);
 +  release();
 + }
   if(error) {
    backend.lost=true;
    char why[64];snprintf(why,sizeof why,"client close %#x slot=%u",error,slot_);
-@@ -604,9 +759,8 @@ IOReturn AGXDeviceUserClient::clientClose()
+@@ -604,9 +760,8 @@ IOReturn AGXDeviceUserClient::clientClose()
    // Keep uncertain GPU resources and their bookkeeping alive for this boot.
    retain();
   } else {
@@ -467,7 +468,7 @@ index 8a6e7bc..ae7b7d5 100644
   }
   IOLockUnlock(backend.lock);
   terminate();return error;
-@@ -618,6 +772,7 @@ void AGXDeviceUserClient::free()
+@@ -618,6 +773,7 @@ void AGXDeviceUserClient::free()
     // Partial open/start failure: no GPU job was submitted, but do not discard
     // an object that still owns resources on a failed close.
     if(core_->close()!=kIOReturnSuccess) {backend.lost=true;core_=nullptr;}
@@ -475,7 +476,7 @@ index 8a6e7bc..ae7b7d5 100644
    }
    if(core_) {delete core_;core_=nullptr;}
   }
-@@ -694,8 +849,12 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -694,8 +850,12 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
   } else IOLog("SWEET GLES: native A618 transport published; Metal discovery disabled for GLES boot\n");
   provider->setProperty("model","Adreno 618");
   provider->setProperty("NativeAdrenoABI",NativeAdrenoAbiVersion,32);
