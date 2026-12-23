@@ -5,7 +5,8 @@ Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT.
 
 Usage:  mkadt.py OUT.adt [--device sweet|miatoll] [--dump] [--qemu] [--highmem]
-                      [--phys 0xBASE] [--mem 0xSIZE]
+                      [--phys 0xBASE] [--mem 0xSIZE] [--novatek-fw FILE]
+                      [--adreno-fw DIR] [--rig-script FILE]
 
 Device profiles: sweet = Redmi Note 10 Pro (SM7150), miatoll = Redmi Note 9
 Pro (SM7125). Both are the same Atoll platform and the stock miatoll boot.img
@@ -16,7 +17,7 @@ window are per-device. The shipped DTB's memory node is zeroed (ABL fills it
 at load); --phys/--mem override the upper-bank window when the live FDT says
 something else (the shim prints it as MEM0.. lines on a diagnostic boot).
 """
-import hashlib, os, struct, sys
+import hashlib, os, struct, sys, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
@@ -98,7 +99,54 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None, novatek_fw=None):
+def adreno_node(directory):
+    """Adreno 618 firmware for bsd/dev/sweet_gpu.c, from the phone's own vendor and modem partitions."""
+    props = [('compatible', cstr('sweet,adreno618'))]
+    for prop, name, size, crc in (
+            ('gmu-firmware', 'a618_gmu.bin', 0x8000, 'gmu-crc32'),
+            ('sqe-firmware', 'a630_sqe.fw', 32136, 'sqe-firmware-crc32'),
+            ('zap-metadata', 'a615_zap.mdt', 0x1acc, 'zap-metadata-crc32'),
+            ('zap-code', 'a615_zap.b02', 0x7c0, 'zap-code-crc32')):
+        blob = open(os.path.join(directory, name), 'rb').read()
+        if len(blob) != size:
+            raise SystemExit(f'{name}: {len(blob)} bytes, the driver expects {size}')
+        props += [(prop, blob), (crc, u32(zlib.crc32(blob)))]
+        if prop == 'gmu-firmware':
+            props.append(('gmu-sha256', hashlib.sha256(blob).digest()))
+    # gpu_region@93b15000 of the SM7125 device tree (sweet's SM7150 has 0x97f15000)
+    props += [('zap-reserved-base', u64(0x93b15000)), ('zap-reserved-size', u32(0x2000))]
+    return node('sweet-adreno', props)
+
+
+RIG_OPS = {'touch': 1, 'lift': 2, 'keydown': 3, 'keyup': 4, 'shot': 5, 'end': 6}
+
+
+def rig_node(path):
+    """Self-test script (bsd/dev/joyeuse_rig.c). Lines "SECONDS touch|lift X Y", "SECONDS keydown|keyup N",
+    "SECONDS shot|end", and "SECONDS swipe X1 Y1 X2 Y2 MS"; # starts a comment."""
+    steps = []
+    for number, line in enumerate(open(path), 1):
+        words = line.split('#')[0].split()
+        if not words:
+            continue
+        try:
+            at, op, values = round(float(words[0]) * 1000), words[1], [int(w) for w in words[2:]]
+            if op == 'swipe':
+                x1, y1, x2, y2, ms = values
+                n = max(ms // 8, 1)
+                steps += [(at + ms * i // n, 1, x1 + (x2 - x1) * i // n, y1 + (y2 - y1) * i // n)
+                          for i in range(n + 1)] + [(at + ms + 8, 2, x2, y2)]
+            else:
+                a, b = (values + [0, 0])[:2]
+                steps.append((at, RIG_OPS[op], a, b))
+        except (ValueError, KeyError, IndexError):
+            raise SystemExit(f'{path}:{number}: cannot read {line.strip()!r}')
+    steps.sort(key=lambda s: s[0])
+    return node('joyeuse-rig', [('script', b''.join(struct.pack('<4I', *s) for s in steps))])
+
+
+def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None, novatek_fw=None,
+          adreno_fw=None, rig_script=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     device: key of DEVICES (sweet or miatoll). phys/mem: override the single
     highmem window (hex); read the shim's MEM0.. lines at boot to see the live
@@ -263,6 +311,12 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         ])]
         print(f'novatek-firmware: {len(fw)} bytes from {novatek_fw}', file=sys.stderr)
 
+    extra = []
+    if adreno_fw is not None:
+        extra.append(adreno_node(adreno_fw))
+    if rig_script is not None:
+        extra.append(rig_node(rig_script))
+
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching;
@@ -276,7 +330,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]) + miatoll_touch)
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]) + miatoll_touch + extra)
 
 
 if __name__ == '__main__':
@@ -300,9 +354,11 @@ if __name__ == '__main__':
     phys = int(phys_s, 0) if phys_s else None
     mem = int(mem_s, 0) if mem_s else None
     novatek_fw = flag_value('--novatek-fw')
+    adreno_fw, rig_script = flag_value('--adreno-fw'), flag_value('--rig-script')
     if (phys_s or mem_s) and not highmem:
         print('warning: --phys/--mem only apply with --highmem', file=sys.stderr)
-    root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem, novatek_fw=novatek_fw)
+    root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem, novatek_fw=novatek_fw,
+                 adreno_fw=adreno_fw, rig_script=rig_script)
     blob = adt.serialize(root)
     open(out, 'wb').write(blob)
     if dump:
