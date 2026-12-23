@@ -150,7 +150,8 @@ sound)
 wifi)
 	tree "$W/update/wifi"; "$U" chmod /private/var/local/fw/rmtfs 700
 	job org.joyeuse.wland '{"ProgramArguments": ["/var/local/bin/wland", "auto"], "RunAtLoad": true, "UserName": "root",
-		"EnvironmentVariables": {"PATH": "/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}}' ;;
+		"EnvironmentVariables": {"PATH": "/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}}'
+	echo "after the next start, once: scripts/wifi-service.py (without it iOS never asks for an address)" ;;
 *) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
 "$U" sync; echo "$1: installed"

@@ -14,10 +14,10 @@ branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
 | --- | --- |
 | Graphics on the phone's GPU: lists 57 fps, Notification Centre 50, Control Centre 45 | Calls, SMS, mobile data (the modem starts, iOS has no phone service) |
 | Touch, gestures, buttons, screenshots, rotation, haptics, brightness, auto-lock | Camera, flashlight, Face ID, fingerprint, GPS, NFC |
-| Wi-Fi finds networks (joining needs the password: untested), Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
+| Wi-Fi with internet: joins by itself, about 20 Mbit/s down and 16 up; Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
 | Speaker, sound engine, motion sensors | Headphones, microphone: untested |
 | Battery level, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
-| About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store and Apple ID: untested without internet |
+| About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store opens; installing apps and Apple ID: untested |
 | Video, H.264 and HEVC at full speed; Safari with fast JavaScript and video, scrolling at 48-59 fps | WebGL in Safari, games that compile their shaders while running |
 
 Apple's security is mostly off, so keep nothing personal on it, and it is not a phone to rely on for emergency calls.
@@ -54,6 +54,7 @@ scripts/phone.sh boot work/out/ios-boot-8core.img      # run this for every iOS 
 scripts/build-boot.sh 8 KERNEL --gpu --wifi --sound --bt --usb --name ios
 scripts/phone.sh boot work/out/ios.img
 scripts/ios-install.sh                                 # lists its parts: base, metal, wifi, sound, bluetooth ...
+scripts/wifi-service.py                                # once, after "wifi" and a restart: iOS gets its Wi-Fi network service
 python3 -I scripts/dsc-patch.py apply                  # two one-instruction fixes in Apple's library cache
 
 # Every start after that (phone in fastboot: Power + Volume Down)

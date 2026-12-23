@@ -28,6 +28,7 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0114, 0115, 0116 | Vibration, sound, motion sensors |
 | 0124 | APFS-only commands of the Files extension, answered on HFS+ |
 | 0125 | Slower CPU clocks from 90 °C, lowest from 97 °C: iOS finds no temperature sensors here. Measured: 51 °C in normal use, 79 °C after 95 s with all cores busy. Tested with the limit at 60 °C (first step and return); the lowest step was not reached |
+| 0126 | The signal limits wifid asks the driver for (`RSSI_BOUNDS`). Refused, its threshold stayed 0 and iOS joined no known network by itself |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -41,11 +42,16 @@ Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they ar
 **Rule for "iOS has nothing to show" problems:** Apple's programs assume APFS, this port runs on HFS+. Files (volume
 check, "sync root" question), copying and data containers all failed for that reason. Look there first.
 
+**Wi-Fi, 2026-12-23.** Joined but no internet had three causes: no network service for en0 in `preferences.plist` (iOS wrote it
+before `wland` had brought up en0; `scripts/wifi-service.py`), the router's key renewal every 5 minutes went unanswered
+(`userspace/wifi` 0012), and auto-join refused every network (kernel patch 0126).
+
 ## Next steps
 
 | Step | Needs |
 | --- | --- |
-| Join a Wi-Fi network, then test Safari, App Store, time | You: the password |
+| Install an app from the App Store, Apple ID | You: your Apple account, Apple's terms |
+| Faster Wi-Fi: `wland` joins as 802.11g (54 Mbit/s on paper, 16-20 measured) | 802.11n/ac rates and frame aggregation in `wland` |
 | Headphones, turning the phone, proximity | You: hands |
 | Start without a PC: `scripts/boot-partition.sh install IMAGE` | Your decision: it writes the `boot` partition |
 | More speed: compressed (UBWC) screen buffers | Work in the kernel's display driver and the graphics plug-in |
