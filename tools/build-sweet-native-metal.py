@@ -259,6 +259,22 @@ def adapt_unused_targets(mesa):
                       BIT(FD6_GROUP_PROG_FB_RAST));""")
     p.write_text(text)
 
+def adapt_conversion_folding(mesa):
+    # The pass that lets an instruction write the other register width by itself (so the conversion after it can go) also
+    # took 16 to 8 bit conversions, which stay within the half registers. With a 16 to 32 bit one on the same value the
+    # value moved to a full register and the 8 bit reader read the wrong place: RenderBox's stroke_lines_vertex,
+    # uber_vertex and uber_fragment (line ends and flags of SwiftUI drawings).
+    p=mesa/'src/freedreno/ir3/ir3_cf.c'
+    p.write_text(exact(p.read_text(),"""       full_type(instr->cat1.src_type) != full_type(instr->cat1.dst_type))
+      return false;
+""","""       full_type(instr->cat1.src_type) != full_type(instr->cat1.dst_type))
+      return false;
+
+   /* 8 and 16 bit values both live in half registers: nothing to fold */
+   if ((type_size(instr->cat1.src_type) <= 16) == (type_size(instr->cat1.dst_type) <= 16))
+      return false;
+"""))
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -278,6 +294,7 @@ def prepare_mesa(donor,archive):
     adapt_tex_prefetch(mesa)
     adapt_disk_cache(mesa)
     adapt_unused_targets(mesa)
+    adapt_conversion_folding(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()

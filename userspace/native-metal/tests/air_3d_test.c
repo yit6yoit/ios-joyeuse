@@ -329,9 +329,80 @@ static void t_levels(void)
    struct D y = { .vb = { full(0), uni(1, 1, 1, 1) }, .ft = { s }, .fs = { smp(0, 0, 0, 0) } }; DRAW(q, y, t, 3, 3); is4(t, 8, 8, 128, 191, 0, "the level asked for");
 }
 
+/* one row of threads over buffers and threadgroup memory; the threads per group fit every kernel here */
+static bool run1(struct rwa_compute *k, struct rwa_buffer **b, unsigned nb, unsigned threads, unsigned per)
+{
+   const unsigned groups[3] = { threads / per, 1, 1 }, size[3] = { per, 1, 1 };
+   return rwa_dispatch(k, &(struct rwa_bindings){ .buffers = b, .buffer_count = nb }, groups, size, why, sizeof why) == 0 && rwa_finish(dev, why, sizeof why) == 0;
+}
+static void near(const char *what, float x, float got, float want, float eps)
+{
+   if (!(fabsf(got - want) <= eps * fmaxf(1, fabsf(want))) && !(isinf(want) && got == want)) bad("%s(%g) = %.7g, wanted %.7g", what, x, got, want);
+}
+static uint32_t norm(float v, float top, bool sign) { v = fminf(fmaxf(v, sign ? -1 : 0), 1) * top; return (uint32_t)(int32_t)rintf(v); }
+static const float some[32] = { 0.5f, -0.5f, 1, -1, 2, -2, 3.7f, -3.7f, 0.001f, -0.001f, 7.25f, -7.25f, 0.125f, 0.3f, -0.3f, 10, -10, 31.5f, -31.5f, 5, 6, 0.75f, -0.75f, 1.5f, -1.5f, 0.1f, 0.9f, 4.4f, -4.4f, 12.3f, 20.2f, -20.2f };
+static void t_math(void)
+{
+   struct rwa_compute *k = kernel("k_math"); struct rwa_buffer *b[3] = { buf(some, sizeof some), buf(NULL, 32 * 24 * 4), buf(NULL, 32 * 16 * 4) }; NEED(k && b[0] && b[1] && b[2]); NEED(run1(k, b, 3, 32, 8));
+   for (unsigned i = 0; i < 32; i++) {
+      const float x = some[i], *o = (const float *)rwa_buffer_map(b[1]) + i * 24, e = 2e-3f; const uint32_t *w = (const uint32_t *)rwa_buffer_map(b[2]) + i * 16; int ex; const float m = frexpf(x, &ex);
+      near("sin", x, o[0], sinf(x), e); near("cos", x, o[1], cosf(x), e); near("frexp", x, o[2], m, 0); near("exponent", x, o[3], ex, 0); near("asinh", x, o[4], asinhf(x), e); near("acosh", 1 + fabsf(x), o[5], acoshf(1 + fabsf(x)), 5e-3f);
+      near("atanh", x / 64, o[6], atanhf(x / 64), e); near("sinpi", x, o[7], (float)sin(M_PI * x), 4e-3f); near("cospi", x, o[8], (float)cos(M_PI * x), 4e-3f); if (fabs(cos(M_PI * x / 8)) > .1) near("tanpi", x / 8, o[9], (float)tan(M_PI * x / 8), 1e-2f);
+      near("ilogb", x, o[10], ilogbf(x), 0); near("modf", x, o[11], x - truncf(x), 1e-6f); near("whole", x, o[12], truncf(x), 0); near("sinh", x / 8, o[13], sinhf(x / 8), e); if (fabsf(cosf(x)) > .1f) near("tan", x, o[14], tanf(x), 1e-2f); near("ldexp", x, o[15], x * 8, 0);
+      const float v[4] = { x / 4, -x / 4, .25f, .6f }; uint32_t want[12] = { 0 };
+      for (unsigned c = 0; c < 4; c++) { want[0] |= norm(v[c], 255, 0) << 8 * c; want[1] |= (norm(v[c], 127, 1) & 255) << 8 * c; want[4] |= norm(v[c], c == 3 ? 3 : 1023, 0) << 10 * c; }
+      want[2] = norm(.25f, 65535, 0) | norm(.6f, 65535, 0) << 16; want[3] = (norm(v[0], 32767, 1) & 65535) | norm(v[1], 32767, 1) << 16; want[5] = (i * 77 + 9) / 2; want[6] = (i * 77 + 8 + 1) / 2;
+      const int64_t sat = (int64_t)(int32_t)(i << 24) * ((int)i + 100) + 5; want[7] = (uint32_t)(sat > INT32_MAX ? INT32_MAX : sat < INT32_MIN ? INT32_MIN : (int32_t)sat); want[8] = (uint32_t)(((uint64_t)(i << 28) * 0x12345u) >> 32);
+      want[9] = (uint32_t)((int)i * -3 + 7); want[10] = (uint32_t)((-(int)i + 2 + 1) >> 1); want[11] = i > 3 ? i - 3 : 0;
+      static const char *const n[12] = { "unorm4x8", "snorm4x8", "unorm2x16", "snorm2x16", "unorm10a2", "hadd", "rhadd", "madsat", "mulhi", "mad24", "rhadd signed", "subsat" };
+      for (unsigned c = 0; c < 12; c++) { uint32_t d = w[c] ^ want[c]; if (c < 5 && d) { d = 0; for (unsigned s = 0; s < 32; s += 8) d |= abs((int)(w[c] >> s & 255) - (int)(want[c] >> s & 255)) > 1; } if (d) bad("%s of %g (%u): %08x, wanted %08x", n[c], x, i, w[c], want[c]); }
+      near("from 10a2", x, o[16], fminf(fmaxf(v[0], 0), 1), 2e-3f); near("from 10a2 alpha", x, o[17], 2 / 3.f, 1e-3f); near("from unorm2x16", x, o[18], .6f, 1e-3f); near("from snorm4x8", x, o[19], fminf(fmaxf(v[1], -1), 1), 6e-3f);
+      near("from snorm2x16", x, o[20], fminf(fmaxf(v[0], -1), 1), 1e-3f); near("from unorm4x8", x, o[21], .25f, 3e-3f);
+   }
+   if (soft) return;   /* the software renderer has no 16-bit numbers */
+   struct rwa_compute *h = kernel("k_math16"); struct rwa_buffer *hb[3] = { b[0], buf(NULL, 32 * 8 * 4), buf(NULL, 64 * 4) }; NEED(h && hb[1] && hb[2]); for (unsigned i = 0; i < 32; i++) ((uint32_t *)rwa_buffer_map(hb[2]))[32 + i] = i << 16; NEED(run1(h, hb, 3, 32, 8));
+   for (unsigned i = 0; i < 32; i++) { const float x = some[i], *o = (const float *)rwa_buffer_map(hb[1]) + i * 8; int ex; const float m = frexpf(x, &ex), e = 2e-2f; const uint32_t w = ((const uint32_t *)rwa_buffer_map(hb[2]))[i], want = (i | (i + 1) << 8 | (i + 2) << 16 | (i + 3) << 24) + i;
+      near("half sin", x, o[0], sinf(x), e); near("half cos", x, o[1], cosf(x), e); near("half frexp", x, o[2], m, 2e-3f); near("half exponent", x, o[3], ex, 0); near("half asinh", x, o[4], asinhf(x), e); near("half sinpi", x, o[5], (float)sin(M_PI * x), 4e-2f);
+      near("half 10a2", x, o[6], fminf(fmaxf(x / 4, 0), 1), 3e-3f); if (w != want) bad("bytes %u: %08x, wanted %08x", i, w, want); }
+}
+static void t_pointers(void)
+{
+   uint32_t a[256] = { 0 }, c[256] = { 0 }, n = 40; for (unsigned i = 0; i < 40; i++) a[i] = i % 13 ? i : 0; for (unsigned i = 0; i < 32; i++) c[i] = 1000 * i;
+   struct rwa_compute *k = kernel("k_walk"); struct rwa_buffer *b[4] = { buf(a, sizeof a), buf(c, sizeof c), buf(NULL, 256), buf(&n, 256 > sizeof n ? sizeof n : 256) }; NEED(k && b[0] && b[1] && b[2] && b[3]); NEED(run1(k, b, 4, 32, 8));
+   for (unsigned i = 0; i < 32; i++) { uint32_t s = 0; for (unsigned p = i; p != n && p < 256 && a[p]; p += 2) s = s * 3 + a[p]; const uint32_t g = ((uint32_t *)rwa_buffer_map(b[2]))[i]; if (g != s + c[i]) bad("walk from %u: %u, wanted %u", i, g, s + c[i]); }
+   float f[256]; for (unsigned i = 0; i < 256; i++) f[i] = (float)(i % 17) + .25f; struct rwa_compute *q = kernel("k_calls"); struct rwa_buffer *d[3] = { buf(f, sizeof f), buf(f, sizeof f), buf(NULL, 32 * 8 * 4) }; NEED(q && d[0] && d[1] && d[2]); NEED(run1(q, d, 3, 32, 8));
+   for (unsigned i = 0; i < 32; i++) { uint32_t s = i; float w[8]; for (unsigned j = 0; j < 3; j++) { s = s * 5 + 1; w[j] = s & 255; } w[3] = i + .5f; w[4] = s; w[5] = i + 1.5f; w[6] = 0; for (unsigned j = 0; j < 3; j++) w[6] += f[2 * i + j] * f[i + j]; w[7] = s;
+      for (unsigned j = 0; j < 8; j++) near("call", i * 8 + j, ((float *)rwa_buffer_map(d[2]))[i * 8 + j], w[j], 1e-5f); }
+   struct rwa_compute *x = kernel("k_exchange"); struct rwa_buffer *e = buf(NULL, 256); NEED(x && e); const unsigned g[3] = { 4, 1, 1 }, s[3] = { 16, 1, 1 };
+   NEED(rwa_dispatch(x, &(struct rwa_bindings){ .buffers = &e, .buffer_count = 1, .threadgroup_bytes = 16 }, g, s, why, sizeof why) == 0 && rwa_finish(dev, why, sizeof why) == 0);
+   const uint32_t *r = rwa_buffer_map(e); if (r[0] != 64 * 65 / 2 || r[1] != 4 * 16 * 17 / 2) bad("exchange: %u and %u, wanted %u and %u", r[0], r[1], 64 * 65 / 2, 4 * 16 * 17 / 2);
+}
+static void t_lanes(void)
+{
+   if (soft) { printf("SKIP %s: not in the software renderer\n", test); skipped++; return; }
+   struct rwa_compute *k = kernel("k_lanes"); struct rwa_buffer *b = buf(NULL, 64 * 12 * 4); NEED(k && b); NEED(run1(k, &b, 1, 64, 64)); const uint32_t *o = rwa_buffer_map(b); const uint32_t n = o[1]; unsigned firsts = 0; (void)firsts;
+   if (n != 32 && n != 64 && n != 128) { bad("a SIMD group of %u", n); return; } const uint32_t w = n < 64 ? n : 64;
+   for (unsigned i = 0; i < 64; i++, o += 12) { const uint32_t l = i % w, base = i - l, max = base + w - 1; uint32_t sum = 0; for (uint32_t j = base; j < i; j++) sum += j; firsts += o[7];
+      const uint32_t want[12] = { l, n, i + 1, i - 2, max, base, sum, l == 0, base + 3, w, 0xffff, l + 1 }; static const char *const nm[12] = { "lane", "size", "shuffle down", "shuffle up", "max", "min", "sum before", "first", "broadcast", "sum", "or", "sum up to" };
+      for (unsigned c = 0; c < 12; c++) { if ((c == 2 && l == w - 1) || (c == 3 && l < 2)) continue; if (o[c] != want[c]) bad("%s of %u: %u, wanted %u", nm[c], i, o[c], want[c]); } }
+}
+static void t_clip(void)
+{  /* the right half of a full picture, without its lowest quarter */
+   struct rwa_texture *t = tex(RGBA8, T2D, W, 0, 0, 0); struct rwa_render *p = pipe1("v_clip", "f_clip"); NEED(t && p); struct D x = { .vb = { full(0), uni(1, 1, 0, 1) } }; DRAW(p, x, t, 3, 3);
+   is4(t, 12, 4, 255, 255, 0, "inside both planes"); is4(t, 3, 4, 0, 0, 0, "left of the first plane"); is4(t, 12, 14, 0, 0, 0, "under the second plane"); is4(t, 9, 10, 255, 255, 0, "close to the corner");
+}
+static void t_unset(void)
+{
+   struct rwa_texture *t = tex(RGBA8, T2D, W, 0, 0, 0), *s = tex(RGBA8, T2D, 1, 0, 0, 0), *z = rwa_texture_create(dev, &(struct rwa_texture_shape){ .pixel_format = D32, .type = T2D, .width = 40, .height = 20, .depth = 1, .array_length = 1, .mip_levels = 3, .sample_count = 1, .usage = 5 }, why, sizeof why);
+   struct rwa_render *p = pipe1("v_buffer", "f_unset"), *q = pipe1("v_buffer", "f_depth_size"); NEED(t && s && z && p && q); const uint8_t red[4] = { 255, 0, 0, 255 }; NEED(rwa_texture_write(s, 0, 0, NULL, NULL, red, 4, why, sizeof why) == 0);
+   struct D x = { .vb = { full(0), uni(1, 1, 1, 1) }, .fs = { smp(0, 0, 0, 0) } }; DRAW(p, x, t, 3, 3); is4(t, 8, 8, 0, 255, 0, "no texture"); x.ft[0] = s; DRAW(p, x, t, 3, 3); is4(t, 8, 8, 255, 0, 0, "a texture");
+   struct D y = { .vb = { full(0), uni(1, 1, 1, 1) }, .ft = { z } }; DRAW(q, y, t, 3, 3); is4(t, 8, 8, 20, 20, 3, "the size of a depth texture");
+}
+
 static const struct { const char *name; void (*run)(void); } tests[] = {
    { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
    { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
+   { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset },
 };
 int main(int n, char **a)
 {

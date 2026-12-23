@@ -28,6 +28,7 @@ native_rasterizer(struct rwa_device *d, const struct rwa_render *render, const s
    key.clamp = draw->native_depth_clamp == 1;
    key.samples = samples > 1;
    key.psize = render->native_writes_psize;
+   key.clip = render->native_clip_planes;
    key.discard = render->shape.native_raster_off != 0;
    for (unsigned i = 0; i < 3; i++)
       key.bias[i] = isfinite(draw->native_depth_bias[i]) ? draw->native_depth_bias[i] + 0.0f : 0.0f;
@@ -46,6 +47,7 @@ native_rasterizer(struct rwa_device *d, const struct rwa_render *render, const s
       .offset_tri = bias, .offset_line = bias, .offset_point = bias,
       .offset_units = key.bias[0], .offset_scale = key.bias[1], .offset_clamp = key.bias[2],
       .depth_clip_near = !key.clamp, .depth_clip_far = !key.clamp, .depth_clamp = key.clamp,
+      .clip_plane_enable = key.clip,
       .clip_halfz = 1, .scissor = 1, .multisample = key.samples, .rasterizer_discard = key.discard });
    if (!cso)
       return render->rast;
@@ -140,7 +142,9 @@ native_null_texture(struct rwa_device *d, const struct rwa_slot *s)
       return *slot;
    const bool ms = type == RWA_TYPE_2D_MULTISAMPLE || type == RWA_TYPE_2D_MULTISAMPLE_ARRAY;
    const struct rwa_texture_shape shape = {
-      .pixel_format = format, .type = type, .width = 1, .height = 1, .depth = 1, .array_length = 1, .mip_levels = 1,
+      .pixel_format = format, .type = type, .width = AIR_NULL_TEXTURE_WIDTH,
+      .height = type == RWA_TYPE_1D || type == RWA_TYPE_1D_ARRAY ? 1 : type == RWA_TYPE_CUBE || type == RWA_TYPE_CUBE_ARRAY ?
+                AIR_NULL_TEXTURE_WIDTH : AIR_NULL_TEXTURE_HEIGHT, .depth = 1, .array_length = 1, .mip_levels = 1,
       .sample_count = ms ? 4 : 1,
       .usage = RWA_USAGE_SHADER_READ | (ms || el == 3 ? RWA_USAGE_RENDER_TARGET : RWA_USAGE_SHADER_WRITE),
    };
@@ -153,9 +157,9 @@ native_null_texture(struct rwa_device *d, const struct rwa_slot *s)
       return NULL;
    }
    if (!ms && el != 3) {
-      static const uint8_t zero[16];
+      static const uint8_t zero[AIR_NULL_TEXTURE_WIDTH * AIR_NULL_TEXTURE_WIDTH * 4];
       for (unsigned layer = 0; layer < (*slot)->layers; layer++)
-         rwa_texture_write(*slot, 0, layer, NULL, NULL, zero, 0, why, sizeof why);
+         rwa_texture_write(*slot, 0, layer, NULL, NULL, zero, AIR_NULL_TEXTURE_WIDTH * 4, why, sizeof why);
    }
    return *slot;
 }
