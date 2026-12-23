@@ -1,0 +1,63 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: apps load a compatibility library
+
+Only backboardd has a Metal device. CoreImage then takes its OpenGL path and
+dies in it, PosterBoard dies without a command queue. /usr/lib/joycompat.dylib
+(userspace/compat) replaces those spots; exec adds it to the environment of
+everything inside an .app or .appex except SpringBoard. sweetcompat=0: off.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index e1a5620..6486d91 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -496,6 +496,41 @@ sweet_native_exec_env(struct image_params *imgp, int ptr_size)
+     imgp->ip_envc++;
+     return 0;
+ }
++
++/*
++ * joyeuse 0118: apps and extensions load /usr/lib/joycompat.dylib if it is installed (userspace/compat): what they need to
++ * live without a Metal device. Not SpringBoard, which the system cannot do without. sweetcompat=0 turns it off.
++ */
++static int
++joyeuse_compat_exec_env(struct image_params *imgp, int ptr_size)
++{
++	static const char lib[] = "/usr/lib/joycompat.dylib", env[] = "DYLD_INSERT_LIBRARIES=/usr/lib/joycompat.dylib";
++	const char *path = imgp->ip_strings + strlen("executable_path=");
++	int on = 1;
++	if ((strnstr(path, ".app/", MAXPATHLEN) == NULL && strnstr(path, ".appex/", MAXPATHLEN) == NULL) ||
++	    strnstr(path, "/SpringBoard.app/", MAXPATHLEN) != NULL ||
++	    (PE_parse_boot_argn("sweetcompat", &on, sizeof(on)) && on == 0)) {
++		return 0;
++	}
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(lib, 0, &vp, vfs_context_kernel()) != 0) {
++		return 0;
++	}
++	vnode_put(vp);
++	if (imgp->ip_argspace < ptr_size) {
++		return E2BIG;
++	}
++	int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
++	if (error) {
++		return error;
++	}
++	if (imgp->ip_argspace < ptr_size) {
++		return E2BIG;
++	}
++	imgp->ip_argspace -= ptr_size;
++	imgp->ip_envc++;
++	return 0;
++}
+ #endif
+ 
+ /*
+@@ -5799,6 +5834,8 @@ exec_extract_strings(struct image_params *imgp)
+     if (error) goto bad;
+     error=sweet_native_exec_env(imgp,new_ptr_size);
+     if (error) goto bad;
++    error=joyeuse_compat_exec_env(imgp,new_ptr_size);
++    if (error) goto bad;
+ #endif
+ 
+ 	/* Save space for envv[] NULL terminator */

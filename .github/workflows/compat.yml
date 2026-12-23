@@ -1,0 +1,28 @@
+name: compat
+# joycompat.dylib: what apps need to live without a Metal device (loaded by xnu/patches/0118)
+on:
+  workflow_dispatch:
+  push:
+    branches: [gpu, gpu-next]
+    paths: ['userspace/compat/**', '.github/workflows/compat.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir out
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O2 \
+            -Wall -Wno-deprecated-declarations -Wno-objc-method-access -fno-objc-arc -dynamiclib -install_name /usr/lib/joycompat.dylib \
+            -framework Foundation -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework QuartzCore \
+            -framework IOSurface -framework Accelerate -o out/joycompat.dylib userspace/compat/joycompat.m
+          codesign -f -s - out/joycompat.dylib
+          otool -L out/joycompat.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joycompat
+          path: out/
