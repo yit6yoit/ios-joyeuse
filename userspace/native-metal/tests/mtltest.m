@@ -123,6 +123,34 @@ static void t_slots(void)
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb); char w[60]; snprintf(w, sizeof w, "%u pixels, %u samples%s", (unsigned)n, (unsigned)s, z ? ", depth" : ""); is(t, 2, 2, 215, 32, 101, w); is(t, n - 3, n - 3, 215, 32, 101, w);
     }
 }
+/* What WebKit's WebGL shaders have and Apple's own do not: outputs in front of the position, a sample mask and a depth that a function constant
+ * switches off (never written, so undefined), a fragment shader that reads the point position and nothing else. Small pictures and ones drawn in tiles. */
+static void t_webgl(void)
+{
+    static NSString *const text = @"#include <metal_stdlib>\nusing namespace metal; constant bool off [[function_constant(0)]]; constant bool on [[function_constant(1)]]; constant bool both = on && off;\n"
+        "struct O { float3 c; float2 d; float4 p [[position]]; }; struct P { float4 p [[position]]; float s [[point_size]]; };\n"
+        "struct F { uint m [[sample_mask, function_constant(off)]]; float4 c [[color(0)]]; float z [[depth(any), function_constant(both)]]; }; struct G { float4 c [[color(0)]]; uint m [[sample_mask, function_constant(on)]]; };\n"
+        "vertex O v(uint i [[vertex_id]]) { O o; o.p = float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, .5, 1); o.c = float3(.2, .4, .6); o.d = .5; return o; }\n"
+        "fragment F f(O i [[stage_in]], constant uint &m [[buffer(17)]]) { F o; o.c = float4(i.c, i.d.x * 2); if (off) o.m = m; if (both) o.z = float(m); return o; }\n"
+        "fragment G g(O i [[stage_in]], constant uint &m [[buffer(17)]]) { G o; o.c = float4(i.c, 1); if (on) o.m = m; return o; }\n"
+        "vertex P pv() { P o; o.p = float4(0, 0, 0, 1); o.s = 20; return o; } fragment float4 pf(float2 c [[point_coord]]) { return float4(c, 0, 1); }\n";
+    NSError *e = nil; id<MTLLibrary> l = [[dev newLibraryWithSource:text options:nil error:&e] autorelease]; if (!l) { bad("%s", e.localizedDescription.UTF8String); return; }
+    MTLFunctionConstantValues *k = [[[MTLFunctionConstantValues alloc] init] autorelease]; const bool val[2] = { false, true }; [k setConstantValues:val type:MTLDataTypeBool withRange:NSMakeRange(0, 2)];
+    static NSString *const names[3][2] = { { @"v", @"f" }, { @"v", @"g" }, { @"pv", @"pf" } }; static const char *const what[3] = { "outputs switched off", "sample mask switched on", "point position alone" };
+    for (unsigned m = 0; m < 24; m++) {
+        const unsigned kind = m / 8, n = m & 1 ? 1024 : 64, s = m & 2 ? 4 : 1; const bool z = m & 4; if (kind == 1 && s == 1) continue; char w[90]; snprintf(w, sizeof w, "%s, %u pixels, %u samples%s", what[kind], n, s, z ? ", depth" : "");
+        id<MTLFunction> vf = [[l newFunctionWithName:names[kind][0] constantValues:k error:&e] autorelease], ff = [[l newFunctionWithName:names[kind][1] constantValues:k error:&e] autorelease]; if (!vf || !ff) { bad("%s", e.localizedDescription.UTF8String); return; }
+        id<MTLTexture> ms = s > 1 ? tex(MTLPixelFormatRGBA8Unorm, n, s, 1) : nil, t = tex(MTLPixelFormatRGBA8Unorm, n, 1, 1), zt = z ? tex(MTLPixelFormatDepth32Float, n, s, 1) : nil; NEED(t);
+        MTLRenderPipelineDescriptor *pd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease]; pd.vertexFunction = vf; pd.fragmentFunction = ff; pd.sampleCount = s; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; if (z) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; if (kind == 2) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
+        id<MTLRenderPipelineState> p = [[dev newRenderPipelineStateWithDescriptor:pd error:&e] autorelease]; if (!p) { bad("%s: %s", w, e.localizedDescription.UTF8String); return; }
+        MTLRenderPassDescriptor *d = pass(ms ?: t, MTLClearColorMake(0, 0, 0, 1)); if (ms) { d.colorAttachments[0].resolveTexture = t; d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; } if (z) { d.depthAttachment.texture = zt; d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = 1; }
+        const uint32_t mask[4] = { kind == 1 ? 3 : 0 }; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> c = [cb renderCommandEncoderWithDescriptor:d]; [c setRenderPipelineState:p]; [c setFragmentBytes:mask length:sizeof mask atIndex:17];
+        if (z) { MTLDepthStencilDescriptor *dd = [[[MTLDepthStencilDescriptor alloc] init] autorelease]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES; [c setDepthStencilState:[[dev newDepthStencilStateWithDescriptor:dd] autorelease]]; }
+        [c drawPrimitives:kind == 2 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:kind == 2 ? 1 : 3]; [c endEncoding]; end(cb);
+        if (kind == 2) { is(t, n / 2 - 8, n / 2 + 7, 32, 223, 0, w); is(t, n / 2 + 5, n / 2 - 5, 198, 70, 0, w); is(t, n / 2 + 14, n / 2, 0, 0, 0, w); }
+        else for (unsigned a = 0; a < 3; a++) is(t, a * (n - 1) / 2, n - 1 - a * (n - 1) / 2, kind ? 26 : 51, kind ? 51 : 102, kind ? 77 : 153, w);
+    }
+}
 /* Shader text from the file in MTLTEST_TEXT (functions v and f), drawn the way WebGL draws: attribute 0 = float3 in buffer 0, its own numbers
  * at 17, the page's at 19, all function constants false. MTLTEST_17 and MTLTEST_19 are numbers in hexadecimal, words or floats as they are. */
 static NSData *words(const char *name) { NSMutableData *d = [NSMutableData dataWithLength:256]; const char *s = getenv(name); uint32_t *w = d.mutableBytes; for (unsigned i = 0; s && *s && i < 64; i++) { char *e; w[i] = (uint32_t)strtoul(s, &e, 16); if (e == s) break; s = e + strspn(e, " ,"); } return d; }
@@ -348,7 +376,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
