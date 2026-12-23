@@ -1440,7 +1440,7 @@
     return nir_imm_intN_t(&c->b, bits, MAX2(n, 1));
  }
  
-@@ -866,7 +952,14 @@
+@@ -866,7 +952,16 @@
     case AIR_SV_FRONT_FACING: return nir_load_front_face(&c->b, 1);
     case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
     case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
@@ -1451,12 +1451,14 @@
 +         pntc = nir_variable_create(c->nir, nir_var_shader_in, glsl_vec2_type(), "point_coord");
 +         pntc->data.location = VARYING_SLOT_PNTC;
 +      }
-+      return nir_load_var(&c->b, pntc);
++      nir_def *at = nir_load_var(&c->b, pntc);
++      /* freedreno hands y over upside down and says so: the caller is to turn it back. Metal counts from the top. */
++      return c->nir->options->lower_wpos_pntc ? nir_vec2(&c->b, nir_channel(&c->b, at, 0), nir_fsub_imm(&c->b, 1.0, nir_channel(&c->b, at, 1))) : at;
 +   }
     case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
     case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
     case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
-@@ -986,6 +1079,21 @@
+@@ -986,6 +1081,21 @@
     return var;
  }
  
@@ -1478,7 +1480,7 @@
  /* fragment inputs and vertex outputs take the slots in the order they appear;
   * the runtime links the two sides by name (docs/air.md section 7.5)
   */
-@@ -1678,6 +1786,9 @@
+@@ -1678,6 +1788,9 @@
     /* resources */
     if (md_key(node, "air.buffer") >= 0) {
        uint64_t as = 0, index = 0, size = 0;
@@ -1488,7 +1490,7 @@
        md_key_int(node, "air.address_space", &as);
        md_key_int(node, "air.location_index", &index);
        md_key_int(node, "air.buffer_size", &size);
-@@ -1959,7 +2070,7 @@
+@@ -1959,7 +2072,7 @@
        var->data.sample = md_key(node, "air.sample") >= 0;
        if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
           add_varying(c, md_key_str(node, "air.fragment_input"), slot, air_nir_components(t), node);
@@ -1497,7 +1499,7 @@
        return true;
     }
  
-@@ -1970,6 +2081,13 @@
+@@ -1970,6 +2083,13 @@
        return true;
     }
  
@@ -1511,7 +1513,7 @@
     for (unsigned i = 0; i < node->num_ops; i++) {
        const char *s = md_str(node, i);
        if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-@@ -2052,6 +2170,25 @@
+@@ -2052,6 +2172,25 @@
      * asked for, and nothing in this tree can check a vertex clip distance
      * numerically.
      */
@@ -1537,7 +1539,7 @@
     if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
        const char *tn = md_key_str(node, "air.arg_type_name");
        if (t->kind == AIR_TYPE_ARRAY)
-@@ -2107,6 +2244,23 @@
+@@ -2107,6 +2246,23 @@
     return nir_bcsel(&c->b, v->def, a, b);
  }
  
@@ -1561,7 +1563,7 @@
  static bool
  gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
           struct air_val **out)
-@@ -2144,7 +2298,7 @@
+@@ -2144,7 +2300,7 @@
        nir_def *first = air_get_ssa(c, in->operands[1]);
        if (!first)
           return false;
@@ -1570,7 +1572,7 @@
     }
  
     for (unsigned i = 2; i < in->num_operands; i++) {
-@@ -2165,7 +2319,7 @@
+@@ -2165,7 +2321,7 @@
        } else if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_VECTOR) {
           uint64_t es = t->kind == AIR_TYPE_ARRAY ? air_type_alloc_size(c->m, t->elem)
                                                   : MAX2(air_type_bit_size(t->elem) / 8, 1);
@@ -1579,7 +1581,7 @@
           t = t->elem;
        } else {
           return air_error(c, "instruction: getelementptr into a scalar");
-@@ -2198,6 +2352,12 @@
+@@ -2198,6 +2354,12 @@
        return false;
     bool is_float = air_type_is_float(air_type_scalar(in->base.type));
     nir_def *res;
@@ -1592,7 +1594,7 @@
  
     /* Metal compiles with fast math on, and the modules say so per
      * instruction. Without the flags the arithmetic must not be reassociated,
-@@ -2226,10 +2386,54 @@
+@@ -2226,10 +2388,54 @@
        return air_error(c, "instruction: binary operator %u", in->sub);
     }
     c->b.exact = was_exact;
@@ -1647,7 +1649,7 @@
  static bool
  translate_cast(struct air_ctx *c, const struct air_inst *in)
  {
-@@ -2264,6 +2468,9 @@
+@@ -2264,6 +2470,9 @@
        return false;
     unsigned bits = air_nir_bit_size(c, dt);
     nir_def *res;
@@ -1657,7 +1659,7 @@
     switch (in->sub) {
     case AIR_CAST_TRUNC:
        res = bits == 1 ? nir_i2b(&c->b, nir_iand_imm(&c->b, x, 1)) : nir_u2uN(&c->b, x, bits);
-@@ -2339,13 +2546,18 @@
+@@ -2339,13 +2548,18 @@
     case AIR_CAST_BITCAST: {
        unsigned dn = air_nir_components(dt), sn = air_nir_components(st);
        unsigned db = bits, sb = air_nir_bit_size(c, st);
@@ -1678,7 +1680,7 @@
           return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits, "
                               "which is a repacking this frontend does not do",
                            sn, sb, dn, db);
-@@ -2354,13 +2566,51 @@
+@@ -2354,13 +2568,51 @@
     default:
        return air_error(c, "instruction: cast %u", in->sub);
     }
@@ -1730,7 +1732,7 @@
     nir_def *x = air_get_ssa(c, in->operands[0]);
     nir_def *y = air_get_ssa(c, in->operands[1]);
     if (!x || !y)
-@@ -2471,6 +2721,154 @@
+@@ -2471,6 +2723,154 @@
     return "a constant of an unknown kind";
  }
  
@@ -1885,7 +1887,7 @@
  static bool
  translate_instruction(struct air_ctx *c, const struct air_inst *in)
  {
-@@ -2555,7 +2953,7 @@
+@@ -2555,7 +2955,7 @@
        nir_def *i = air_get_ssa(c, in->operands[1]);
        if (!v || !i)
           return false;
@@ -1894,7 +1896,7 @@
        return true;
     }
     case AIR_OP_INSERTELT: {
-@@ -2564,10 +2962,12 @@
+@@ -2564,10 +2964,12 @@
        nir_def *i = air_get_ssa(c, in->operands[2]);
        if (!v || !x || !i)
           return false;
@@ -1908,7 +1910,7 @@
           return true;
        }
        air_set(c, &in->base,
-@@ -2703,6 +3103,8 @@
+@@ -2703,6 +3105,8 @@
        }
        if (p->kind == AIR_VAL_PTR)
           note_unfolded_scratch_load(c, in, p->ptr);
@@ -1917,7 +1919,7 @@
        if (p->kind == AIR_VAL_PTR_CELL ||
            (p->kind == AIR_VAL_PTR_SELECT && in->base.type->kind == AIR_TYPE_POINTER)) {
           if (in->base.type->kind != AIR_TYPE_POINTER)
-@@ -2733,6 +3135,15 @@
+@@ -2733,6 +3137,15 @@
           air_set(c, &in->base, res);
           return true;
        }
@@ -1933,7 +1935,7 @@
        nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
        if (!res)
           return false;
-@@ -2764,15 +3175,18 @@
+@@ -2764,15 +3177,18 @@
           p->elems[0] = sv;
           return true;
        }
@@ -1956,7 +1958,7 @@
        if (p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a store to something that is not a pointer");
        shadow_store(c, in, p->ptr, v);
-@@ -2810,6 +3224,47 @@
+@@ -2810,6 +3226,47 @@
     return n;
  }
  
@@ -2004,7 +2006,7 @@
  static bool
  emit_return(struct air_ctx *c, const struct air_inst *in)
  {
-@@ -2832,20 +3287,8 @@
+@@ -2832,20 +3289,8 @@
         * their padding field exactly that way, so this is the normal case and
         * not a defect.
         */
@@ -2027,7 +2029,7 @@
     }
     if (c->ret_deref) {
        nir_def *d = air_get_ssa(c, in->operands[0]);
-@@ -2863,9 +3306,18 @@
+@@ -2863,9 +3308,18 @@
        for (unsigned i = 0; i < v->num_elems; i++) {
           if (!c->outputs[i].var)
              return air_error(c, "interface: field %u of the result has no output", i);
@@ -2047,7 +2049,7 @@
                         BITFIELD_MASK(v->elems[i]->def->num_components));
        }
        return true;
-@@ -2874,7 +3326,8 @@
+@@ -2874,7 +3328,8 @@
        return air_error(c, "instruction: a returned value that is not a number");
     if (!c->num_outputs || !c->outputs[0].var)
        return air_error(c, "interface: a returned value with no output");
@@ -2057,7 +2059,7 @@
     return true;
  }
  
-@@ -2957,50 +3410,53 @@
+@@ -2957,50 +3412,53 @@
  
  /* Sweet: an array/struct argument passed with values, one NIR parameter per
   * SSA leaf (translate_callee decided it is no parameter of its own). */
@@ -2134,7 +2136,7 @@
  static struct air_val *
  load_leaves(struct air_ctx *c, struct air_val *v, unsigned *pidx)
  {
-@@ -3008,6 +3464,24 @@
+@@ -3008,6 +3466,24 @@
        return NULL;
     if (v->kind == AIR_VAL_SSA)
        return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
@@ -2159,7 +2161,7 @@
     if (v->kind != AIR_VAL_AGG)
        return v;   /* NONE: no def of the caller in it */
     struct air_val *r = air_val_agg(c, v->num_elems);
-@@ -3017,18 +3491,17 @@
+@@ -3017,18 +3493,17 @@
  }
  
  static void
@@ -2185,7 +2187,7 @@
  }
  
  /* A function of the module, translated as a nir_function so that
-@@ -3073,22 +3546,7 @@
+@@ -3073,22 +3548,7 @@
         */
        bool ptr = argv && argv[i] && (argv[i]->kind == AIR_VAL_PTR ||
                                       val_holds_ptr(argv[i]));
@@ -2209,7 +2211,7 @@
        const struct air_type *at = f->args[i].type;
        if (!ptr && at && (at->kind == AIR_TYPE_ARRAY || at->kind == AIR_TYPE_STRUCT)) {
           if (!argv || !argv[i] ||
-@@ -3125,18 +3583,22 @@
+@@ -3125,18 +3585,22 @@
      * a number belongs", which was emit_return inside the callee asking for the
      * returned struct as a register.
      */
@@ -2237,7 +2239,7 @@
     nir_function *fn = nir_function_create(c->nir, f->base.name ? f->base.name : "callee");
     fn->num_params = nparams;
     fn->params = rzalloc_array(c->nir, nir_parameter, MAX2(nparams, 1));
-@@ -3145,14 +3607,12 @@
+@@ -3145,14 +3609,12 @@
     unsigned idx = 0;
     const struct glsl_type *ret_glsl = NULL;
     if (ret_struct) {
@@ -2254,7 +2256,7 @@
           };
        }
     } else if (has_ret) {
-@@ -3166,8 +3626,8 @@
+@@ -3166,8 +3628,8 @@
     }
     for (unsigned i = 0; i < f->num_args; i++) {
        if (!is_param[i]) {
@@ -2265,7 +2267,7 @@
           continue;
        }
        const struct air_type *at = f->args[i].type;
-@@ -3188,7 +3648,7 @@
+@@ -3188,7 +3650,7 @@
     nir_builder saved_b = c->b;
     const struct air_function *saved_fn = c->fn;
     struct hash_table *sv = c->values, *sb = c->blocks,
@@ -2274,7 +2276,7 @@
     nir_deref_instr *saved_ret = c->ret_deref;
     nir_deref_instr **saved_ret_fields = c->ret_fields;
     unsigned saved_num_ret_fields = c->num_ret_fields;
-@@ -3203,6 +3663,7 @@
+@@ -3203,6 +3665,7 @@
     c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
     c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
     c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
@@ -2282,7 +2284,7 @@
     c->b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
     /* as for the entry point: this translator emits an unstructured CFG with
      * nir_goto, and nir_goto_if asserts on a structured impl. A new impl is
-@@ -3223,18 +3684,13 @@
+@@ -3223,18 +3686,13 @@
      * call's source at inline time and nir_opt_deref removes the cast afterwards.
      */
     if (ret_struct) {
@@ -2306,7 +2308,7 @@
     } else if (has_ret) {
        c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
                                            nir_var_function_temp, ret_glsl, 0);
-@@ -3242,20 +3698,7 @@
+@@ -3242,20 +3700,7 @@
     unsigned pidx = nret;
     for (unsigned i = 0; i < f->num_args && ok; i++) {
        if (!is_param[i]) {
@@ -2328,7 +2330,7 @@
           continue;
        }
        air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
-@@ -3269,6 +3712,7 @@
+@@ -3269,6 +3714,7 @@
     c->blocks = sb;
     c->phi_cursors = sp;
     c->phi_regs = sr;
@@ -2336,7 +2338,7 @@
     c->const_cursor = saved_consts;
     c->edges = saved_edges;
     c->ret_deref = saved_ret;
-@@ -3322,7 +3766,9 @@
+@@ -3322,7 +3768,9 @@
  
     const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
     bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
@@ -2347,7 +2349,7 @@
  
     nir_variable *tmp = NULL;
     /* One local per member for a struct return, in the member order
-@@ -3331,16 +3777,12 @@
+@@ -3331,16 +3779,12 @@
      * same thing an extractvalue of an undef field already reads.
      */
     nir_variable **fields = ret_struct ?
@@ -2367,7 +2369,7 @@
           call->params[idx++] =
              nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
        }
-@@ -3351,8 +3793,8 @@
+@@ -3351,8 +3795,8 @@
     /* operand 0 is the callee; the arguments follow it */
     for (unsigned i = 0; i < f->num_args; i++) {
        if (!is_param[i]) {
@@ -2378,7 +2380,7 @@
           continue;
        }
        nir_def *a = air_get_ssa(c, in->operands[i + 1]);
-@@ -3364,11 +3806,8 @@
+@@ -3364,11 +3808,8 @@
     nir_builder_instr_insert(&c->b, &call->instr);
  
     if (ret_struct) {
@@ -2392,7 +2394,7 @@
     } else if (has_ret) {
        air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
     }
-@@ -3586,6 +4025,136 @@
+@@ -3586,6 +4027,136 @@
   * a missing operand from a reachable block is a refusal and only an edge the
   * entry cannot reach at all is passed over.
   */
@@ -2529,7 +2531,7 @@
  static bool
  resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in,
                      const struct air_edges *edges)
-@@ -3596,21 +4165,10 @@
+@@ -3596,21 +4167,10 @@
            !edge_possible(edges, in->targets[k]->index, in->parent->index))
           continue;
        struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
@@ -2555,7 +2557,7 @@
     }
     if (!first)
        return air_error(c, "instruction: a phi of pointers with no reachable operand");
-@@ -3843,7 +4401,8 @@
+@@ -3843,7 +4403,8 @@
           if (in->op != AIR_OP_PHI)
              continue;
           struct hash_entry *re = _mesa_hash_table_search(c->phi_regs, in);
@@ -2565,7 +2567,7 @@
              continue; /* a phi in an unreachable block, or one of pointers */
           for (unsigned k = 0; k < in->num_operands; k++) {
              struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
-@@ -3852,6 +4411,18 @@
+@@ -3852,6 +4413,18 @@
              if (!edge_possible(&edges, in->targets[k]->index, bi))
                 continue; /* an edge the function constants rule out */
              c->b.cursor = *(nir_cursor *)ce->data;
@@ -2584,7 +2586,7 @@
              nir_def *val = air_get_ssa(c, in->operands[k]);
              if (!val)
                 return false;
-@@ -4201,6 +4772,7 @@
+@@ -4201,6 +4774,7 @@
     c.blocks = _mesa_pointer_hash_table_create(ctx);
     c.phi_cursors = _mesa_pointer_hash_table_create(ctx);
     c.phi_regs = _mesa_pointer_hash_table_create(ctx);
@@ -2592,7 +2594,7 @@
     c.num_params = fn->num_args;
     c.params = rzalloc_array(ctx, struct air_val *, MAX2(c.num_params, 1));
  
-@@ -4333,6 +4905,8 @@
+@@ -4333,6 +4907,8 @@
      * point, which every consumer of this NIR assumes.
      */
     if (_mesa_hash_table_num_entries(c.fns)) {
@@ -2601,7 +2603,7 @@
        NIR_PASS(_, c.nir, nir_inline_functions);
        NIR_PASS(_, c.nir, nir_opt_deref);
        nir_remove_non_entrypoints(c.nir);
-@@ -4344,6 +4918,7 @@
+@@ -4344,6 +4920,7 @@
     }
  
     drop_unread_scratch(c.nir);
@@ -2609,7 +2611,7 @@
     nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));
  
     if (info) {
-@@ -4402,3 +4977,5 @@
+@@ -4402,3 +4979,5 @@
        *error = NULL;
     return c.nir;
  }
