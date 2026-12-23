@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [gpu, gpu-next]
-    paths: ['userspace/compat/**', 'userspace/phone-tools/*.c', 'userspace/bt/**', '.github/workflows/compat.yml']
+    paths: ['userspace/compat/**', 'userspace/phone-tools/*.c', 'userspace/phone-tools/*.m', 'userspace/bt/**', '.github/workflows/compat.yml']
 permissions:
   contents: read
 jobs:
@@ -30,6 +30,9 @@ jobs:
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O1 -Wall \
             -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o out/imgtest userspace/phone-tools/imgtest.c
           codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/shell-ents.plist out/imgtest
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O1 -Wall -fobjc-arc \
+            -framework Foundation -o out/oslog userspace/phone-tools/oslog.m
+          codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/oslog-ents.plist out/oslog
           codesign -f -s - --pagesize 4096 --entitlements userspace/phone-tools/shell-ents.plist out/BlueTool
       - uses: actions/upload-artifact@v4
         with:
