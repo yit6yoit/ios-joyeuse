@@ -4538,3 +4538,29 @@
  }
  @end
  @implementation SweetNativeLibrary
+@@ -148,6 +151,25 @@
+ - (id)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)e { NATIVE_OBJECT_LOCK; 
+     return [self newFunctionWithName:d.name constantValues:d.constantValues error:e];
+ }
++/* An unanswered message with a completion handler leaves the app waiting for ever */
++- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id,NSError *))handler { NATIVE_OBJECT_LOCK; 
++    [self newFunctionWithName:d.name constantValues:d.constantValues completionHandler:handler];
++}
++- (id)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d destinationArchive:(id)archive error:(NSError **)e { NATIVE_OBJECT_LOCK; 
++    (void)archive;return [self newFunctionWithName:d.name constantValues:d.constantValues error:e];
++}
++- (id)newFunctionWithName:(NSString *)name constantValues:(id)values pipelineLibrary:(id)library error:(NSError **)e { NATIVE_OBJECT_LOCK; 
++    (void)library;return [self newFunctionWithName:name constantValues:values error:e];
++}
++- (void)newFunctionWithName:(NSString *)name constantValues:(id)values pipelineLibrary:(id)library completionHandler:(void (^)(id,NSError *))handler { NATIVE_OBJECT_LOCK; 
++    (void)library;[self newFunctionWithName:name constantValues:values completionHandler:handler];
++}
++- (id)newIntersectionFunctionWithDescriptor:(id)d error:(NSError **)e { NATIVE_OBJECT_LOCK; 
++    (void)d;if(e)*e=native_error("this GPU has no ray tracing");return nil;
++}
++- (void)newIntersectionFunctionWithDescriptor:(id)d completionHandler:(void (^)(id,NSError *))handler { NATIVE_OBJECT_LOCK; 
++    (void)d;if(handler)handler(nil,native_error("this GPU has no ray tracing"));
++}
+ @end
+ /* Explicitly opt-in local capture. Never dump Apple AIR into public CI/logs.
+  * Captures immutable shader/constant snapshots, not application buffer contents.

@@ -276,7 +276,7 @@ static void t_layered(void)
 }
 static void t_formats(void)
 {  /* every format a render target may have: draw a colour, read it back through a shader */
-   static const unsigned f[] = { 10, 11, 20, 23, 25, 30, 31, 53, 54, 55, 60, 62, 63, 65, 70, 71, 73, 74, 80, 81, 90, 91, 92, 94, 103, 104, 105, 110, 112, 113, 114, 115, 123, 124, 125 };
+   static const unsigned f[] = { 10, 11, 20, 23, 25, 30, 31, 53, 54, 55, 60, 62, 63, 65, 70, 71, 73, 74, 80, 81, 90, 91, 92, 94, 103, 104, 105, 110, 112, 113, 114, 115, 123, 124, 125, 552, 553, 554, 555 };
    struct rwa_texture *t = tex(RGBA8, T2D, W, 0, 0, 0); struct rwa_render *show = pipe1("v_buffer", "f_texture"); NEED(t && show); unsigned n = 0;
    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) { if (!rwa_pixel_format_usable(dev, f[i], 1, true, false)) { printf("     format %u: not a render target here\n", f[i]); continue; }
       struct rwa_texture *s = tex(f[i], T2D, W, 0, 0, 0); if (!s) { bad("format %u: %s", f[i], why); continue; } n++; NEED(clear(s, .5f, .5f, .5f, NULL, 0, 0));

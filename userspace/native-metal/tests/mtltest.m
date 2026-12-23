@@ -4,6 +4,11 @@
  * compiled from the text below, as WebGL and many games do it. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <SceneKit/SceneKit.h>
+#import <SpriteKit/SpriteKit.h>
 #include <mach/mach.h>
 #include <unistd.h>
 #import <objc/message.h>
@@ -227,7 +232,56 @@ static void t_methods(void)
     printf("     %u required methods have no answer\n", missing);
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods } };
+/* What apps use on top of Metal: Apple's own shaders and engines, with this device handed to them */
+static void t_mps(void)
+{
+    if (!MPSSupportsMTLDevice(dev)) { bad("MPS refuses this device"); return; }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> s = [[dev newTextureWithDescriptor:d] autorelease], o = [[dev newTextureWithDescriptor:d] autorelease], z = [[dev newTextureWithDescriptor:d] autorelease]; uint32_t px[1024]; for (unsigned i = 0; i < 1024; i++) px[i] = i % 32 < 16 ? 0xffffffff : 0xff000000; NEED(s && o && z); [s replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:px bytesPerRow:128];
+    MPSImageGaussianBlur *b = [[[MPSImageGaussianBlur alloc] initWithDevice:dev sigma:3] autorelease]; b.edgeMode = MPSImageEdgeModeClamp; MPSImageBilinearScale *sc = [[[MPSImageBilinearScale alloc] initWithDevice:dev] autorelease]; NEED(b && sc);
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; [b encodeToCommandBuffer:cb sourceTexture:s destinationTexture:o]; [sc encodeToCommandBuffer:cb sourceTexture:s destinationTexture:z]; end(cb);
+    is(o, 1, 16, 255, 255, 255, "blur, left"); is(o, 30, 16, 0, 0, 0, "blur, right"); uint8_t c[128]; [o getBytes:c bytesPerRow:128 fromRegion:MTLRegionMake2D(0, 16, 32, 1) mipmapLevel:0]; for (unsigned x = 1; x < 32; x++) if (c[x * 4] > c[x * 4 - 4]) { bad("the blur rises at %u", x); break; } if (c[60] < 110 || c[60] > 180 || c[64] < 75 || c[64] > 145) bad("the blur's middle: %u %u", c[60], c[64]);
+    is(z, 4, 4, 255, 255, 255, "scale, left"); is(z, 28, 28, 0, 0, 0, "scale, right");
+    const float a[4] = { 1, 2, 3, 4 }, e[4] = { 5, 6, 7, 8 }, want[4] = { 19, 22, 43, 50 }; MPSMatrixDescriptor *md = [MPSMatrixDescriptor matrixDescriptorWithRows:2 columns:2 rowBytes:[MPSMatrixDescriptor rowBytesFromColumns:2 dataType:MPSDataTypeFloat32] dataType:MPSDataTypeFloat32]; id<MTLBuffer> m[3];
+    for (unsigned i = 0; i < 3; i++) { m[i] = [[dev newBufferWithLength:md.rowBytes * 2 options:0] autorelease]; NEED(m[i]); for (unsigned k = 0; k < 4 && i < 2; k++) ((float *)((char *)m[i].contents + k / 2 * md.rowBytes))[k % 2] = (i ? e : a)[k]; }
+    MPSMatrixMultiplication *mm = [[[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:2 resultColumns:2 interiorColumns:2] autorelease]; NEED(mm); MPSMatrix *x[3]; for (unsigned i = 0; i < 3; i++) x[i] = [[[MPSMatrix alloc] initWithBuffer:m[i] descriptor:md] autorelease];
+    cb = [queue commandBuffer]; [mm encodeToCommandBuffer:cb leftMatrix:x[0] rightMatrix:x[1] resultMatrix:x[2]]; end(cb); for (unsigned k = 0; k < 4; k++) { const float g = ((float *)((char *)m[2].contents + k / 2 * md.rowBytes))[k % 2]; if (fabsf(g - want[k]) > .01f) bad("matrix product %u: %g, wanted %g", k, g, want[k]); }
+}
+static void t_coreimage(void)
+{
+    CIContext *c = [CIContext contextWithMTLDevice:dev options:@{ kCIContextWorkingColorSpace: [NSNull null] }]; NEED(c); const CGRect all = CGRectMake(0, 0, 64, 64);
+    CIImage *im = [[[CIImage imageWithColor:[CIColor colorWithRed:1 green:0 blue:0]] imageByCroppingToRect:CGRectMake(-64, -64, 96, 192)] imageByCompositingOverImage:[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0]]];
+    for (unsigned k = 0; k < 2; k++) {
+        CIFilter *f = [CIFilter filterWithName:k ? @"CIColorInvert" : @"CIGaussianBlur"]; [f setValue:im forKey:kCIInputImageKey]; if (!k) [f setValue:@4 forKey:kCIInputRadiusKey]; NEED(f.outputImage); uint8_t px[64 * 64 * 4]; memset(px, 0x77, sizeof px);
+        [c render:f.outputImage toBitmap:px rowBytes:256 bounds:all format:kCIFormatRGBA8 colorSpace:NULL]; const uint8_t *l = px + 32 * 256 + 4 * 4, *r = px + 32 * 256 + 60 * 4, *m = px + 32 * 256 + 32 * 4;
+        if (k ? l[0] > 3 || l[1] < 252 || r[0] < 252 || r[2] < 252 : l[0] < 250 || l[1] > 3 || r[0] > 5 || m[0] < 90 || m[0] > 165) bad("%s: %u %u %u | %u | %u %u %u", k ? "invert" : "blur", l[0], l[1], l[2], m[0], r[0], r[1], r[2]);
+    }
+}
+static void raw(id<MTLTexture> t, const char *name)
+{
+    const char *dir = getenv("MTLTEST_RAWDIR"); if (!dir) return; NSMutableData *d = [NSMutableData dataWithLength:t.width * t.height * 4]; [t getBytes:d.mutableBytes bytesPerRow:t.width * 4 fromRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0]; [d writeToFile:[NSString stringWithFormat:@"%s/%s-%lux%lu.rgba", dir, name, (unsigned long)t.width, (unsigned long)t.height] atomically:NO];
+}
+static unsigned shades(id<MTLTexture> t) { NSMutableSet *s = [NSMutableSet set]; for (NSUInteger i = 0; i < 4096; i++) { uint32_t c = 0; [t getBytes:&c bytesPerRow:4 fromRegion:MTLRegionMake2D((i % 64) * t.width / 64, (i / 64) * t.height / 64, 1, 1) mipmapLevel:0]; [s addObject:@(c & 0xf8f8f8)]; } return (unsigned)s.count; }
+static CGColorRef colour(CGFloat r, CGFloat g, CGFloat b) { CGColorSpaceRef s = CGColorSpaceCreateDeviceRGB(); const CGFloat v[4] = { r, g, b, 1 }; CGColorRef c = CGColorCreate(s, v); CGColorSpaceRelease(s); return (CGColorRef)[(id)c autorelease]; }
+static void t_scenekit(void)
+{
+    enum { SIZE = 512 }; SCNScene *sc = [SCNScene scene]; SCNNode *(^add)(SCNGeometry *, CGColorRef, float, float, float) = ^(SCNGeometry *g, CGColorRef c, float x, float y, float z) { g.firstMaterial.diffuse.contents = (id)c; SCNNode *n = [SCNNode nodeWithGeometry:g]; n.position = SCNVector3Make(x, y, z); [sc.rootNode addChildNode:n]; return n; };
+    SCNNode *box = add([SCNBox boxWithWidth:2 height:2 length:2 chamferRadius:.2], colour(.9, .1, .1), 0, 1, 0); add([SCNSphere sphereWithRadius:.8], colour(.1, .3, .9), 2.2, .8, .5).geometry.firstMaterial.specular.contents = (id)colour(1, 1, 1); add([SCNTorus torusWithRingRadius:.8 pipeRadius:.25], colour(.1, .8, .2), -2.3, .6, .5).geometry.firstMaterial.lightingModelName = SCNLightingModelPhysicallyBased;
+    SCNNode *floor = add([SCNPlane planeWithWidth:12 height:12], colour(.8, .8, .8), 0, 0, 0); floor.eulerAngles = SCNVector3Make(-M_PI_2, 0, 0); SCNNode *sun = [SCNNode node], *amb = [SCNNode node], *cam = [SCNNode node]; sun.light = [SCNLight light]; sun.light.type = SCNLightTypeDirectional; sun.light.castsShadow = YES; sun.position = SCNVector3Make(3, 8, 4); [sun lookAt:SCNVector3Make(0, 0, 0)]; [sc.rootNode addChildNode:sun]; amb.light = [SCNLight light]; amb.light.type = SCNLightTypeAmbient; amb.light.intensity = 250; [sc.rootNode addChildNode:amb]; cam.camera = [SCNCamera camera]; cam.position = SCNVector3Make(0, 4, 8); [cam lookAt:SCNVector3Make(0, .7, 0)]; [sc.rootNode addChildNode:cam];
+    SCNRenderer *r = [SCNRenderer rendererWithDevice:dev options:nil]; NEED(r); r.scene = sc; r.pointOfView = cam; id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, SIZE, 1, 1), z = tex(MTLPixelFormatDepth32Float, SIZE, 1, 1); NEED(t && z); double t0 = now(), first = 0; enum { FRAMES = 60 };
+    for (unsigned f = 0; f < FRAMES; f++) @autoreleasepool { box.eulerAngles = SCNVector3Make(0, .6 + f * .01, 0); MTLRenderPassDescriptor *d = pass(t, MTLClearColorMake(.2, .3, .4, 1)); d.depthAttachment.texture = z; d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = 1; d.depthAttachment.storeAction = MTLStoreActionDontCare; id<MTLCommandBuffer> cb = [queue commandBuffer]; [r renderAtTime:f / 60. viewport:CGRectMake(0, 0, SIZE, SIZE) commandBuffer:cb passDescriptor:d]; end(cb); if (!f) { first = now() - t0; t0 = now(); } }
+    printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "scenekit"); uint8_t c[4]; [t getBytes:c bytesPerRow:4 fromRegion:MTLRegionMake2D(SIZE / 2, SIZE / 2, 1, 1) mipmapLevel:0]; if (c[0] < 60 || c[0] < c[1] * 2 || c[0] < c[2] * 2) bad("the red box is %u %u %u", c[0], c[1], c[2]); if (shades(t) < 40) bad("only %u shades: no lighting", shades(t));
+}
+static void t_spritekit(void)
+{
+    enum { SIZE = 512 }; SKScene *sc = [SKScene sceneWithSize:CGSizeMake(SIZE, SIZE)]; Class col = objc_getClass("UIColor"); NEED(sc && col); id (^c)(CGFloat, CGFloat, CGFloat) = ^(CGFloat r, CGFloat g, CGFloat b) { return ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(col, sel_registerName("colorWithRed:green:blue:alpha:"), r, g, b, 1.); };
+    sc.backgroundColor = c(.1, .1, .3); SKSpriteNode *s = [SKSpriteNode spriteNodeWithColor:c(1, .5, 0) size:CGSizeMake(160, 160)]; s.position = CGPointMake(SIZE / 2, SIZE / 2); [sc addChild:s]; SKShapeNode *o = [SKShapeNode shapeNodeWithCircleOfRadius:60]; o.fillColor = c(0, 1, .4); o.lineWidth = 4; o.position = CGPointMake(110, 110); [sc addChild:o]; SKSpriteNode *h = [SKSpriteNode spriteNodeWithColor:c(1, 1, 1) size:CGSizeMake(120, 120)]; h.position = CGPointMake(400, 400); h.shader = [SKShader shaderWithSource:@"void main() { gl_FragColor = vec4(v_tex_coord.x, v_tex_coord.y, 0.5 + 0.5 * sin(v_tex_coord.x * 20.0), 1.0); }"]; [sc addChild:h];
+    SKRenderer *r = [SKRenderer rendererWithDevice:dev]; NEED(r); r.scene = sc; id<MTLTexture> t = tex(MTLPixelFormatBGRA8Unorm, SIZE, 1, 1), z = tex(MTLPixelFormatDepth32Float_Stencil8, SIZE, 1, 1); NEED(t && z); double t0 = now(), first = 0; enum { FRAMES = 60 };
+    for (unsigned f = 0; f < FRAMES; f++) @autoreleasepool { s.zRotation = f * .02; [r updateAtTime:f / 60.]; MTLRenderPassDescriptor *d = pass(t, MTLClearColorMake(0, 0, 0, 1)); d.depthAttachment.texture = z; d.stencilAttachment.texture = z; d.depthAttachment.loadAction = d.stencilAttachment.loadAction = MTLLoadActionClear; id<MTLCommandBuffer> cb = [queue commandBuffer]; [r renderWithViewport:CGRectMake(0, 0, SIZE, SIZE) commandBuffer:cb renderPassDescriptor:d]; end(cb); if (!f) { first = now() - t0; t0 = now(); } }
+    printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
+}
+
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
