@@ -162,12 +162,6 @@ index 6c78efd..e88e3cf 100644
      uint16_t mvm_handle, cvs_handle, cvp_handle;
      uint32_t token;                 /* incremented per command */
      uint32_t last_opcode, last_status;
-diff --git a/phone/wifi/sweet_aw2032.c b/phone/wifi/sweet_aw2032.c
-deleted file mode 100644
-index ca3c149..0000000
-diff --git a/phone/wifi/sweet_aw2032.h b/phone/wifi/sweet_aw2032.h
-deleted file mode 100644
-index 2139fc8..0000000
 diff --git a/phone/wifi/sweet_pcm.c b/phone/wifi/sweet_pcm.c
 index 0e933e6..28b0dd6 100644
 --- a/phone/wifi/sweet_pcm.c
