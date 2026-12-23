@@ -669,7 +669,7 @@ index c00cbd4..8b0b292 100644
 +
 +#endif /* _APPLEHIDUSAGETABLES_H */
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 27bc49d..341b5cd 100644
+index 27bc49d..60e5837 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
 @@ -13,7 +13,9 @@
@@ -683,7 +683,7 @@ index 27bc49d..341b5cd 100644
   * every N seconds, to test the event path without input hardware.
   */
  #include <IOKit/IOLib.h>
-@@ -559,3 +561,904 @@ sweet_hid_touch(int finger, int down, int x, int y)
+@@ -559,3 +561,912 @@ sweet_hid_touch(int finger, int down, int x, int y)
  		gSweetTouch->touch(finger, down != 0, x, y);
  	}
  }
@@ -1389,6 +1389,14 @@ index 27bc49d..341b5cd 100644
 +		if (event) {
 +			event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage,
 +			    (SInt32)(gSweetKnobs.orientbase + o));
++			/* CLOrientationNotifier takes the sample's time from a child event {0xff15, 2} of 8 bytes, as the
++			 * iPhone's motion chip sends it; without one it reads 0 and skips every turn as "stale". */
++			uint64_t when = ts;
++			IOHIDEvent *time = IOHIDEvent::vendorDefinedEvent(ts, 0xff15, 2, 0, (UInt8 *)&when, sizeof(when));
++			if (time) {
++				event->appendChild(time);
++				time->release();
++			}
 +		}
 +		snprintf(line, sizeof(line), "UIDeviceOrientation %lld (usage %lld)", o, gSweetKnobs.orientbase + o);
 +		break;
