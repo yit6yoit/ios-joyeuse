@@ -1,0 +1,383 @@
+joyeuse: read the modem's own debug messages, and poll less when nothing happens
+
+1. The modem starts, but never asks for its WLAN part (wlanmdsp.mbn). To see why, wland can now record the modem's
+   debug messages (DIAG over QRTR, as Linux msm-4.14 drivers/char/diag does it: service 0x1001, the apps side serves
+   control 0, data 2, DCI data 4) and all QRTR packets. Only with /var/local/diag.on. The recording
+   (/var/local/diag.bin) stays on the phone and the owner's PC: it can hold identifiers. While recording, the loader's
+   question to the service locator is answered once the messages flow (3 s at most).
+2. link_poll ran every ms for ever: 18 % of a core. After a quiet second it runs every 4 ms, after 10 s every 10 ms.
+
+diff -ruN a/phone/wifi/diag.c b/phone/wifi/diag.c
+--- a/phone/wifi/diag.c	1970-01-01 03:00:00.000000000 +0300
++++ b/phone/wifi/diag.c	2026-12-23 05:08:00.815070851 +0200
+@@ -0,0 +1,166 @@
++/*
++ * The modem's own debug messages (F3) over DIAG, and a capture of all QRTR packets, for finding out why the modem does
++ * not start its WLAN part. Off unless /var/local/diag.on exists. Everything goes to /var/local/diag.bin, on the phone
++ * only: it can hold identifiers and must never go into a repository. scripts/modem-diag.py decodes it on the PC with
++ * the phone's own qdsp6m.qdb.
++ *
++ * Protocol: Linux msm-4.14 drivers/char/diag (diagfwd_socket.c, diagfwd_cntl.h, diag_masks.c). Service 0x1001; the raw
++ * QRTR instance word is the DIAG instance: the apps side SERVES control (0), data (2) and DCI data (4), the modem serves
++ * command (1) and DCI command (3). The modem speaks first, on control.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "diag.h"
++
++#define DIAG_ON		"/var/local/diag.on"
++#define DIAG_BIN	"/var/local/diag.bin"
++#define DIAG_CAP	(48L << 20)
++#define DIAG_SVC	0x1001
++
++enum { CTRL_DIAGMODE = 3, CTRL_FEATURE = 8, CTRL_F3_MASK = 11, CTRL_SSID_RANGES = 24 };
++enum { ALL_ENABLED = 2 };
++
++int diag_enabled;
++static FILE *out;
++static long out_bytes;
++static uint32_t cntl_node, cntl_port;
++static int cntl_known, feature_sent, masks_sent, ranges_seen, working;
++static uint16_t range[160][2];
++static unsigned nrange, per_port[8];
++
++/* record: u32 magic, u32 ms, u8 dir (0 in, 1 out), u8 type, u16 kept length, u32 full length, src node/port, dst node/port */
++void diag_capture(int dir, const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
++{
++	if (!out || out_bytes > DIAG_CAP)
++		return;
++	int ours = h->dst_port >= DIAG_PORT0 && h->dst_port < DIAG_PORT0 + 8;
++	uint32_t keep = ours || n < 256 ? n : 256;
++	if (keep > 0xffff)
++		keep = 0xffff;
++	uint32_t r[8] = { 0x47414944, (uint32_t)link_ms(), (uint32_t)(dir & 1) | (h->type & 0xff) << 8 | keep << 16, n,
++			  h->src_node, h->src_port, h->dst_node, h->dst_port };
++	fwrite(r, sizeof(r), 1, out);
++	fwrite(d, keep, 1, out);
++	out_bytes += (long)(sizeof(r) + keep);
++}
++
++static int send_ctrl(const void *p, uint32_t n)
++{
++	return qrtr_send(QRTR_TYPE_DATA, DIAG_PORT0, cntl_node, cntl_port, p, n);
++}
++
++/* What Android's kernel announces, without the separate command channel (4), without DIAG ids (15) and header untagging
++ * (16), and without "the apps side does the HDLC encoding" (6), so the modem frames its data itself. */
++static void send_feature(void)
++{
++	uint32_t bits = 1u << 0 | 1u << 2 | 1u << 11 | 1u << 13 | 1u << 14;
++	uint32_t p[4] = { CTRL_FEATURE, 8, 4, bits };
++	uint32_t mode[11] = { CTRL_DIAGMODE, 36, 1, 0, 1 /* real time */, 0, 0, 0, 0, 0, 0 };
++	int a = send_ctrl(p, sizeof(p)), b = send_ctrl(mode, sizeof(mode));
++	printf("[%6llu] diag: our features %d, real-time mode %d\n", (unsigned long long)link_ms(), a, b);
++}
++
++static void send_masks(void)
++{
++	struct __attribute__((packed)) {
++		uint32_t id, len;
++		uint8_t stream, status, mode;
++		uint16_t first, last;
++		uint32_t size, mask;
++	} m = { CTRL_F3_MASK, 15, 1, ALL_ENABLED, 0, 0, 0, 1, 0xffffffffu };
++	int bad = 0;
++	if (!nrange) {
++		range[0][0] = 0;
++		range[0][1] = 0xffff;
++		nrange = 1;
++	}
++	for (unsigned i = 0; i < nrange; i++) {
++		m.first = range[i][0];
++		m.last = range[i][1];
++		bad += send_ctrl(&m, sizeof(m)) != 0;
++	}
++	masks_sent = 1;
++	printf("[%6llu] diag: all messages on for %u id ranges, %d failed\n", (unsigned long long)link_ms(), nrange, bad);
++}
++
++static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++
++static void control(const uint8_t *d, uint32_t n)
++{
++	for (uint32_t o = 0; o + 8 <= n;) {
++		uint32_t id = rd32(d + o), l = rd32(d + o + 4);
++		if (l > n - o - 8)
++			break;
++		if (id == CTRL_FEATURE && l >= 8)
++			printf("[%6llu] diag: the modem's features %#x\n", (unsigned long long)link_ms(), rd32(d + o + 12));
++		if (id == CTRL_SSID_RANGES && l >= 8) {	/* version, count, then { u16 first, u16 last } */
++			uint32_t cnt = rd32(d + o + 12);
++			for (uint32_t i = 0; i < cnt && 8 + 4 * (i + 1) <= l && nrange < 160; i++, nrange++) {
++				memcpy(&range[nrange][0], d + o + 16 + 4 * i, 2);
++				memcpy(&range[nrange][1], d + o + 18 + 4 * i, 2);
++			}
++			ranges_seen = 1;
++			masks_sent = 0;
++		}
++		o += 8 + l;
++	}
++}
++
++int diag_packet(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
++{
++	if (h->dst_port < DIAG_PORT0 || h->dst_port >= DIAG_PORT0 + 8)
++		return 0;
++	unsigned i = h->dst_port - DIAG_PORT0;
++	if (!per_port[i]++)
++		printf("[%6llu] diag: first packet for instance %u, %u bytes\n", (unsigned long long)link_ms(), i, n);
++	if (i == 0) {
++		cntl_node = h->src_node;
++		cntl_port = h->src_port;
++		cntl_known = 1;
++		control(d, n);
++	}
++	return 1;
++}
++
++int diag_ready(void) { return masks_sent && ranges_seen; }
++
++void diag_start(void)
++{
++	if (access(DIAG_ON, F_OK))
++		return;
++	rename(DIAG_BIN, DIAG_BIN ".prev");
++	if (!(out = fopen(DIAG_BIN, "w")))
++		return;
++	chmod(DIAG_BIN, 0600);
++	setvbuf(out, NULL, _IOFBF, 1 << 16);
++	diag_enabled = 1;
++	int r = 0;
++	for (unsigned i = 0; i <= 4; i += 2)	/* the instance word is the bare instance: version byte = instance */
++		r |= qrtr_new_server(DIAG_SVC, i, 0, DIAG_PORT0 + i);
++	printf("[%6llu] diag: serving %#x instances 0, 2, 4 at 1:%x -> %d\n", (unsigned long long)link_ms(), DIAG_SVC, DIAG_PORT0, r);
++}
++
++/* from the poll loop: qrtr_send polls the link itself, so nothing is sent from the packet handler */
++void diag_poll(void)
++{
++	static uint64_t flushed;
++	uint64_t now = link_ms();
++	if (!diag_enabled || working)
++		return;
++	if (now - flushed > 500) {
++		flushed = now;
++		fflush(out);
++	}
++	if (!cntl_known)
++		return;
++	working = 1;
++	if (!feature_sent) {
++		feature_sent = 1;
++		send_feature();
++	}
++	if (ranges_seen && !masks_sent)
++		send_masks();
++	working = 0;
++}
+diff -ruN a/phone/wifi/diag.h b/phone/wifi/diag.h
+--- a/phone/wifi/diag.h	1970-01-01 03:00:00.000000000 +0300
++++ b/phone/wifi/diag.h	2026-12-23 05:08:00.815085078 +0200
+@@ -0,0 +1,13 @@
++#ifndef DIAG_H
++#define DIAG_H
++#include <stdint.h>
++#include <sys/stat.h>
++#include "link.h"
++#define DIAG_PORT0	0x60	/* + instance 0..4 */
++extern int diag_enabled;
++void diag_start(void);
++void diag_poll(void);
++int diag_ready(void);	/* the modem has been told to send all its messages */
++int diag_packet(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);	/* 1 = was for us */
++void diag_capture(int dir, const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
++#endif
+diff -ruN a/phone/wifi/link.c b/phone/wifi/link.c
+--- a/phone/wifi/link.c	2026-12-23 05:08:00.813471655 +0200
++++ b/phone/wifi/link.c	2026-12-23 05:08:00.814848920 +0200
+@@ -8,8 +8,10 @@
+ #include <string.h>
+ #include <time.h>
+ #include "glink.h"
++#include "diag.h"
+ #include "link.h"
+ #include "pmem.h"
++#include "radio.h"
+ 
+ #define LCID		1
+ #define N_INTENTS	8
+@@ -228,13 +230,25 @@
+ {
+ 	uint64_t end = now_ms() + ms;
+ 	int n = 0;
++	/*
++	 * joyeuse: a round every ms cost 18 % of a core around the clock. With nothing from the modem and no radio
++	 * traffic for a second the rounds get rarer, and the first packet makes them quick again.
++	 */
++	static uint32_t traffic;
++	static uint64_t busy_at;
+ 	do {
++		int before = n;
+ 		while (rx_one())
+ 			n++;
+ 		if (link_idle)
+ 			link_idle();
++		uint32_t t = radio_traffic();
++		if (n != before || t != traffic || !busy_at)
++			busy_at = now_ms();
++		traffic = t;
++		uint64_t quiet = now_ms() - busy_at;
+ 		if (ms)
+-			delay_ms(1);
++			delay_ms(ms < 20 || quiet < 1000 ? 1 : quiet < 10000 ? 4 : 10);
+ 	} while (now_ms() < end);
+ 	return n;
+ }
+@@ -322,6 +336,8 @@
+ 		LOG("qrtr: version %u\n", hd.version);
+ 		return;
+ 	}
++	if (diag_enabled)
++		diag_capture(0, &hd, d + sizeof(hd), n - sizeof(hd) < hd.size ? n - (uint32_t)sizeof(hd) : hd.size);
+ 	if (qrtr_cb)
+ 		qrtr_cb(&hd, d + sizeof(hd), n - sizeof(hd) < hd.size ? n - sizeof(hd) : hd.size);
+ }
+@@ -345,6 +361,8 @@
+ 	memset(b + sizeof(hd) + len, 0, padded - len);
+ 	memcpy(b, &hd, sizeof(hd));
+ 	memcpy(b + sizeof(hd), payload, len);
++	if (diag_enabled)
++		diag_capture(1, &hd, payload, len);
+ 	int r = link_send(b, total);
+ 	if (b != small)
+ 		free(b);
+diff -ruN a/phone/wifi/pdmapper.c b/phone/wifi/pdmapper.c
+--- a/phone/wifi/pdmapper.c	2026-12-23 05:08:00.813602643 +0200
++++ b/phone/wifi/pdmapper.c	2026-12-23 05:08:00.814966363 +0200
+@@ -6,6 +6,7 @@
+  */
+ #include <stdio.h>
+ #include <string.h>
++#include "diag.h"
+ #include "link.h"
+ #include "pdmapper.h"
+ #include "qmi.h"
+@@ -31,6 +32,25 @@
+ 	return 0;
+ }
+ 
++/* While the modem's messages are being recorded (diag.c), its loader gets its answer only once they flow. */
++static struct qrtr_hdr held_h;
++static uint8_t held[256];
++static uint32_t held_n;
++static uint64_t held_at;
++static int released;
++
++void pdmapper_poll(void)
++{
++	if (!held_n || (!diag_ready() && link_ms() - held_at < 3000))
++		return;
++	uint32_t n = held_n;
++	held_n = 0;
++	released = 1;
++	printf("[%6llu] pd-mapper: answering the loader after %llu ms\n", (unsigned long long)link_ms(),
++	       (unsigned long long)(link_ms() - held_at));
++	pdmapper_handle(&held_h, held, n);
++}
++
+ void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+ {
+ 	struct qmi_msg m;
+@@ -56,6 +76,14 @@
+ 		if (p)
+ 			memcpy(name, p, l < 79 ? l : 79);
+ 		qmi_get_u32(&m, 0x10, &offset);
++		if (diag_enabled && !released && !diag_ready() && !held_n && n <= sizeof(held) && !strcmp(name, "kernel/elf_loader")) {
++			held_h = *h;
++			memcpy(held, d, n);
++			held_n = n;
++			held_at = link_ms();
++			printf("[%6llu] pd-mapper: \"%s\" waits for the modem's messages\n", (unsigned long long)held_at, name);
++			return;
++		}
+ 		/* domain_list[]: u8 count, then { u8 len + name, u32 instance, u8 valid, u32 data } */
+ 		uint8_t list[512];
+ 		size_t o = 1;
+diff -ruN a/phone/wifi/pdmapper.h b/phone/wifi/pdmapper.h
+--- a/phone/wifi/pdmapper.h	2026-12-23 05:08:00.813312382 +0200
++++ b/phone/wifi/pdmapper.h	2026-12-23 05:08:00.814699516 +0200
+@@ -4,5 +4,6 @@
+ #define PDMAPPER_SERVICE	0x40
+ #define PDMAPPER_PORT		0x11
+ int pdmapper_init(void);
++void pdmapper_poll(void);
+ void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
+ #endif
+diff -ruN a/phone/wifi/radio.c b/phone/wifi/radio.c
+--- a/phone/wifi/radio.c	2026-12-23 05:08:00.813507012 +0200
++++ b/phone/wifi/radio.c	2026-12-23 05:08:00.814882113 +0200
+@@ -2281,6 +2281,14 @@
+ 		next_scan_ms = t;
+ }
+ 
++uint32_t radio_traffic(void)
++{
++	uint32_t n = 0;
++	for (unsigned i = 0; i < CE_COUNT; i++)
++		n += (uint32_t)(ce[i].rx + ce[i].tx);
++	return n;
++}
++
+ unsigned radio_scans(void)
+ {
+ 	return scans;
+diff -ruN a/phone/wifi/radio.h b/phone/wifi/radio.h
+--- a/phone/wifi/radio.h	2026-12-23 05:08:00.813375743 +0200
++++ b/phone/wifi/radio.h	2026-12-23 05:08:00.814759200 +0200
+@@ -8,6 +8,7 @@
+ void radio_poll(void);		/* called from the link's idle loop */
+ void radio_summary(void);	/* the networks heard so far */
+ void radio_stats(void);
++uint32_t radio_traffic(void);	/* changes whenever a copy engine moved something */
+ unsigned radio_scans(void);	/* passive scans completed */
+ void radio_scan_now(void);	/* a scan as soon as it can, also while joined (a background scan) */
+ void radio_rescan(unsigned ms);	/* another passive scan in MS (while idle: not joining, not joined) */
+diff -ruN a/phone/wifi/wland.c b/phone/wifi/wland.c
+--- a/phone/wifi/wland.c	2026-12-23 05:08:00.813662437 +0200
++++ b/phone/wifi/wland.c	2026-12-23 05:08:00.815030314 +0200
+@@ -38,6 +38,7 @@
+ #include "ipnet.h"
+ #include "bridge.h"
+ #include "cell.h"
++#include "diag.h"
+ 
+ /* cmd-db aux levels (as in the GPU's arc votes) */
+ /* Every cmd-db entry: name, RPMh slave (3 ARC, 4 VRM, 5 BCM), address. */
+@@ -731,6 +732,8 @@
+ 	if (h->type == QRTR_TYPE_DATA) {
+ 		if (h->confirm_rx)
+ 			qrtr_resume_tx(h);
++		if (diag_enabled && diag_packet(h, d, n))
++			return;
+ 		if (h->dst_port == RMTFS_PORT) {
+ 			rmtfs_handle(h, d, n);
+ 			return;
+@@ -857,6 +860,8 @@
+ 	radio_poll();
+ 	ipnet_poll();
+ 	bridge_poll();
++	diag_poll();
++	pdmapper_poll();
+ 	join_poll();
+ 	cell_poll();
+ }
+@@ -871,6 +876,7 @@
+ 	if (link_up(net_cb, 5000))
+ 		return -1;
+ 	cell_ipa_link_up();
++	diag_start();
+ 	if (rmtfs_init())
+ 		printf("net: no rmtfs\n");
+ 	if (pdmapper_init() || tftp_init())

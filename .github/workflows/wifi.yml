@@ -1,6 +1,6 @@
 name: wifi
 # wland (userland WCN3990 bring-up over /dev/pmem: modem, SMP2P, GLINK/QRTR/QMI, copy engines/WMI) and netsvc,
-# from ios-flame (MIT), with the Redmi Note 10 Pro port's stack 0001-0008 and joyeuse's addresses in 0009.
+# from ios-flame (MIT), with the Redmi Note 10 Pro port's stack 0001-0008 and joyeuse's addresses in 0009; 0010 reads the modem's messages.
 # No firmware here: it stays on the phone.
 on:
   workflow_dispatch:
@@ -32,7 +32,7 @@ jobs:
           cd donor/phone/wifi
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Wno-unused-parameter \
             -o "$out/wland" wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
-            tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c cell.c
+            tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c cell.c diag.c
           cd ../tools
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -fobjc-arc -framework Foundation \
             -framework SystemConfiguration -o "$out/netsvc" netsvc.m
