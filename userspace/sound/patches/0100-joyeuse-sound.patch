@@ -7,6 +7,28 @@ fault is retried instead of ending the DSP session; bass below 250 Hz is cut,
 as the stock speaker protection does not run. The pd-mapper counted its
 answers from an uninitialised byte.
 
+diff --git a/phone/sensors/sns_run.c b/phone/sensors/sns_run.c
+index 8a0a39c..030d956 100644
+--- a/phone/sensors/sns_run.c
++++ b/phone/sensors/sns_run.c
+@@ -615,7 +615,7 @@ void sns_tick(const struct sns_link_ops *ops)
+ 	if (mode == M_MOTION && orient_clients_seen)
+ 		orient_repost(now);
+ 	static long last_acc;	/* u10: raw accel once a second, to check the 4a's axes against the orientation posted */
+-	if (mode == M_MOTION && now - last_acc >= 1000) {
++	if (mode == M_MOTION && now - last_acc >= (now < 180000 ? 1000 : 1800000)) {
+ 		last_acc = now;
+ 		for (int i = 0; i < nss; i++)
+ 			if (ss[i].active && ss[i].k->motion_type == MOTION_TYPE_ACCEL)
+@@ -656,7 +656,7 @@ void sns_tick(const struct sns_link_ops *ops)
+ 		    (float)(s->count - s->count_at_print) / dt, s->status, (unsigned long long)s->count);
+ 		s->count_at_print = s->count;
+ 		last_print = now;
+-	} else if (mode == M_MOTION && now - last_print >= 10000) {
++	} else if (mode == M_MOTION && now - last_print >= (now < 180000 ? 10000 : 1800000)) {
+ 		printf("sns: motion:");
+ 		for (int i = 0; i < nss; i++)
+ 			printf(" %s %llu%s", ss[i].k->alias, (unsigned long long)ss[i].count, ss[i].active ? "" : "(off)");
 diff --git a/phone/wifi/adsp_smmu.c b/phone/wifi/adsp_smmu.c
 index 57e3ceb..0bc5e3a 100644
 --- a/phone/wifi/adsp_smmu.c
@@ -170,7 +192,7 @@ index 16ef3e9..bafd337 100644
  		snprintf(p, sizeof(p), FW_DIR "/%s", base ? base + 1 : rest);
  		for (char *c = p + strlen(FW_DIR) + 1; *c; c++)
 diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
-index b9f874e..bce5330 100644
+index b9f874e..cda67c1 100644
 --- a/phone/wifi/wland.c
 +++ b/phone/wifi/wland.c
 @@ -49,7 +49,7 @@
@@ -469,6 +491,15 @@ index b9f874e..bce5330 100644
              if(got<0 || (got&3) || slot>=SWEET_PCM_SLOTS || pm_wr(pcm_pa+(uint64_t)slot*SWEET_PCM_STRIDE,audio,sizeof audio)){
                  printf("pcm: media read/DMA refill failed; stopping\n");speaker_stop();sweet_pcm_abort(&pcm_test,0xfffffffbu);break;
              }
+@@ -1253,7 +1284,7 @@ static void adsp_pcm_poll(void)
+     if(speaker_service && pcm_started && !pcm_test.done){
+         uint64_t now=link_ms();
+         if(!pcm_stats_at)pcm_stats_at=now;
+-        if(now-pcm_stats_at>=5000){
++        if(now-pcm_stats_at>=(now<120000?5000u:speaker_on?60000u:1800000u)){
+             printf("pcm: live elapsed_ms=%llu sent=%u completed=%u bytes=%llu empty=%llu nonzero=%llu peak=%u max_gap_ms=%llu over10ms=%llu over40ms=%llu underflows=%llu fifo=%u max=%u starts=%llu padded=%llu trimmed=%llu dropped=%llu cuts=%llu\n",
+                 (unsigned long long)now,pcm_test.sent,pcm_test.completed,(unsigned long long)media_bytes,
+                 (unsigned long long)media_empty,(unsigned long long)media_nonzero,media_levels.peak,
 @@ -1270,7 +1301,7 @@ static void adsp_pcm_poll(void)
              pcm_test.failed,pcm_test.status,pcm_test.sent,pcm_test.completed,
              pcm_test.mapped,pcm_test.stream_open,pcm_test.copp_open);
@@ -496,7 +527,26 @@ index b9f874e..bce5330 100644
  	link_idle = adsp_idle;
  	/*
  	 * 0009: the order 0008 showed: PAS reset returns first, the ADSP's GLINK transport (its rx fifo, SMEM 480) comes
-@@ -1937,6 +1968,10 @@ int main(int argc, char **argv)
+@@ -1420,7 +1451,8 @@ static int adsp_net(unsigned secs)
+ 	adspedge_status();
+ 	const uint64_t end = secs ? link_ms() + 1000ull * secs : 0;
+ 	for (uint64_t next = link_ms(); !end || link_ms() < end;) {
+-		adspedge_poll(pcm_enabled ? 2 : sns_wanted() ? (sns_dark() ? 20 : 5) : 100);
++		/* joyeuse: 80 ms are queued at the DSP; look often only while something plays */
++		adspedge_poll(pcm_enabled ? (speaker_on || !pcm_started ? 2 : 8) : sns_wanted() ? (sns_dark() ? 20 : 5) : 100);
+ 		adsp_rpc_poll();
+ 		adsp_apr_poll();
+ 		if (sns_wanted())
+@@ -1432,7 +1464,7 @@ static int adsp_net(unsigned secs)
+ 			printf("[%6llu] adsp: alive; SMEM 443 %s\n", (unsigned long long)link_ms(),
+ 			       smem_get(SMEM_HOST_ADSP, SMP2P_ADSP_IN, &pa, &sz) ? "absent" : "present");
+ 			adspedge_status();
+-			next = link_ms() + 10000;
++			next = link_ms() + (link_ms() < 60000 ? 10000 : 1800000);	/* joyeuse: every 10 s only at first */
+ 		}
+ 		if (adsp_last != 0xffffffff && (adsp_last & 1)) {
+ 			printf("adsp: ERR-FATAL while serving the edge\n");
+@@ -1937,6 +1969,10 @@ int main(int argc, char **argv)
  				putchar(b[k] >= 32 && b[k] < 127 ? b[k] : '.');
  			printf("\n");
  		}
