@@ -1,29 +1,40 @@
 From: ios-joyeuse
-Subject: [PATCH] joyeuse: APFS-only file system commands on HFS+: no sync root, else "not supported"
+Subject: [PATCH] joyeuse: the Files extension's APFS-only commands on HFS+
 
 iOS always runs from APFS. Its Files extension asks for every file whether it lies in a sync root (ffsctl 'J' 72 and 74) and
 for a value (71) for which it accepts ENOTSUP. HFS+ answers ENOTTY for commands it does not know, so "On My iPhone" stayed
-empty ("can't obtain VFSItem ... Inappropriate ioctl for device"). Now HFS+ says "no sync root" and ENOTSUP for the rest.
+empty ("can't obtain VFSItem ... Inappropriate ioctl for device"). Now HFS+ says "no sync root" and ENOTSUP for these
+only: with ENOTSUP for every command of the group launchd ends the start ("failed to query root device status: 45").
 
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 18f7e1b..28c4e76 100644
+index 18f7e1b..6d55bab 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -12943,6 +12943,19 @@ unlock:
+@@ -12943,6 +12943,29 @@ unlock:
  		}
  		/* Invoke the filesystem-specific code */
  		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
 +		/*
-+		 * joyeuse 0124: a command that only APFS has (group 'J'), asked of HFS+. iOS always runs from APFS; its Files
-+		 * extension asks for every file whether it lies in a sync root (72: is one, 74: which one is above it) and gave
-+		 * up on "no such command". Here: no sync root (0); everything else is "not supported".
++		 * joyeuse 0124: commands that only APFS has, asked of HFS+. iOS always runs from APFS; its Files extension asks
++		 * for every file whether it lies in a sync root ('J' 72: is one, 74: which one is above it), for a value (71) and
++		 * for folder sizes (32), and gave up on "no such command". Here: no sync root (0), no such value (ENOTSUP, which
++		 * it accepts). All other commands keep ENOTTY: launchd stops the start when it gets ENOTSUP for its question.
 +		 */
 +		if (error == ENOTTY && IOCGROUP(cmd) == 'J' && vnode_tag(vp) == VT_HFS) {
-+			if ((cmd == _IOR('J', 72, uint32_t) || cmd == _IOR('J', 74, uint64_t)) && data != NULL) {
-+				bzero(data, size);
-+				error = 0;
-+			} else {
++			switch (cmd & 0xff) {
++			case 72:
++			case 74:
++				if ((cmd & IOC_OUT) && data != NULL) {
++					bzero(data, size);
++					error = 0;
++				}
++				break;
++			case 71:
++			case 32:
 +				error = ENOTSUP;
++				break;
++			default:
++				break;
 +			}
 +		}
  	}
