@@ -1,0 +1,145 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: clonefile() makes a full copy where the volume cannot clone
+
+The root volume is HFS+. installd stages every app with clonefile() and has no
+other way: all 32 apps of iOS 16 failed with "Operation not supported".
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -96,6 +96,7 @@
+ #include <sys/sysproto.h>
+ #include <sys/sysctl.h>
+ #include <sys/xattr.h>
++#include <sys/decmpfs.h>
+ #include <sys/fcntl.h>
+ #include <sys/stdio.h>
+ #include <sys/fsctl.h>
+@@ -8577,6 +8578,115 @@
+ 
+ #define CLONE_SNAPSHOT_FALLBACKS_ENABLED 1
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * clonefile() of a regular file on a volume without clones (HFS+): an ordinary copy of data and extended
++ * attributes. installd has no other way to stage an app ("Failed to clonefile ... Operation not supported").
++ * Runs after the caller's authorization checks; on failure nothing is left behind.
++ */
++static int
++sweet_clone_by_copy(vnode_t fvp, vnode_t tdvp, vnode_t *tvpp, struct componentname *cnp, struct vnode_attr *nva,
++    vfs_context_t ctx)
++{
++	const int step = 1 << 20;
++	const int noowner = XATTR_NOSECURITY;
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++	proc_t p = vfs_context_proc(ctx);
++	struct vnode_attr va;
++	vnode_t tvp = NULLVP;
++	off_t size = 0;
++	size_t names = 0;
++	char *list = NULL;
++	bool compressed;
++
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	int error = vnode_getattr(fvp, &va, ctx);
++	if (!error) {
++		error = vnode_size(fvp, &size, ctx);
++	}
++	if (error) {
++		return error;
++	}
++	compressed = VATTR_IS_SUPPORTED(&va, va_flags) && (va.va_flags & UF_COMPRESSED);
++	if (VATTR_IS_ACTIVE(nva, va_flags)) {
++		nva->va_flags &= ~UF_COMPRESSED;        /* reading gives the plain data */
++	}
++	char *buf = kalloc_data(step, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	error = VNOP_CREATE(tdvp, &tvp, cnp, nva, ctx);
++	if (error) {
++		kfree_data(buf, step);
++		return error;
++	}
++	for (off_t off = 0; !error && off < size;) {
++		int count = (int)MIN((off_t)step, size - off), resid = 0;
++		error = vn_rdwr(UIO_READ, fvp, buf, count, off, UIO_SYSSPACE, 0, cred, &resid, p);
++		count -= resid;
++		if (!error && count <= 0) {
++			error = EIO;
++		}
++		if (!error) {
++			error = vn_rdwr(UIO_WRITE, tvp, buf, count, off, UIO_SYSSPACE, 0, cred, &resid, p);
++			if (!error && resid) {
++				error = EIO;
++			}
++		}
++		off += count;
++	}
++	if (!error && vn_listxattr(fvp, NULL, &names, noowner, ctx) == 0 && names > 0 && names <= (size_t)step) {
++		size_t got = 0;
++		const size_t room = names;
++		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		list = kalloc_data(room, Z_WAITOK | Z_ZERO);
++		if (list == NULL || uio == NULL) {
++			error = ENOMEM;
++		} else {
++			uio_addiov(uio, CAST_USER_ADDR_T(list), room);
++			error = vn_listxattr(fvp, uio, &got, noowner, ctx);
++			got = room - (size_t)uio_resid(uio);
++		}
++		for (size_t at = 0; !error && at < got; at += strnlen(list + at, got - at) + 1) {
++			const char *name = list + at;
++			size_t bytes = 0;
++			if (compressed && (!strcmp(name, DECMPFS_XATTR_NAME) || !strcmp(name, XATTR_RESOURCEFORK_NAME))) {
++				continue;
++			}
++			error = vn_getxattr(fvp, name, NULL, &bytes, noowner, ctx);
++			if (!error && bytes > (size_t)step) {
++				error = ENOTSUP;
++			}
++			if (!error) {
++				uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
++				uio_addiov(uio, CAST_USER_ADDR_T(buf), bytes);
++				error = vn_getxattr(fvp, name, uio, &bytes, noowner, ctx);
++			}
++			if (!error) {
++				uio_reset(uio, 0, UIO_SYSSPACE, UIO_WRITE);
++				uio_addiov(uio, CAST_USER_ADDR_T(buf), bytes);
++				error = vn_setxattr(tvp, name, uio, noowner, ctx);
++			}
++		}
++		if (list != NULL) {
++			kfree_data(list, room);
++		}
++		if (uio != NULL) {
++			uio_free(uio);
++		}
++	}
++	kfree_data(buf, step);
++	if (error) {
++		(void)VNOP_REMOVE(tdvp, tvp, cnp, 0, ctx);
++		vnode_put(tvp);
++		tvp = NULLVP;
++	}
++	*tvpp = tvp;
++	return error;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ /*
+  * Helper function for doing clones. The caller is expected to provide an
+  * iocounted source vnode and release it.
+@@ -8731,6 +8841,11 @@
+ #endif
+ 
+ 	error = VNOP_CLONEFILE(fvp, tdvp, &tvp, cnp, &nva, vnop_flags, ctx);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (error == ENOTSUP && v_type == VREG) {
++		error = sweet_clone_by_copy(fvp, tdvp, &tvp, cnp, &nva, ctx);
++	}
++#endif
+ 
+ 	if (!error && tvp) {
+ 		int     update_flags = 0;
