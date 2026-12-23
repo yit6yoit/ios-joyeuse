@@ -331,7 +331,7 @@ def main():
     clangxx=output('xcrun','--sdk','iphoneos','--find','clang++')
     flags=['-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-fstack-protector-strong']
     venv=WORK/'venv';run(sys.executable,'-m','venv',venv)
-    run(venv/'bin/python3','-m','pip','install','meson==1.7.2','Mako==1.3.10','PyYAML==6.0.2','packaging==24.2')
+    run(venv/'bin/python3','-m','pip','install','meson==1.7.2','Mako==1.3.10','PyYAML==6.0.2','packaging==24.2','ninja==1.12.1')
     env=dict(os.environ);env['PATH']=str(venv/'bin')+os.pathsep+env.get('PATH','')
     cross=WORK/'ios.cross'
     cross.write_text('''[binaries]
@@ -376,13 +376,20 @@ cpp_std = 'c++17'
     run(clang,*common,'-c',src/'redwoodmetal.m','-o',frontend)
     run(clang,*common,'-c',src/'redwooddrawable.m','-o',drawable)
     run(clang,*common,'-c',ROOT/'userspace/native-metal/frontend/SweetMTLArchitecture.m','-o',archobj)
-    logged(WORK/'ninja.log','ninja','-j','3','-C',build,'src/gallium/libSweetNativeBackend.dylib',env=env)
+    tests=ROOT/'userspace/out/native-metal-tests';tests.mkdir(parents=True)
+    for name in ('mtltest',):   # the Metal side's test tool: loads a bundle from a path, see its head
+        run(clang,*common,'-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface',
+            NATIVE/'tests'/(name+'.m'),'-o',tests/name)
+    logged(WORK/'ninja.log',venv/'bin/ninja','-j','4','-C',build,'src/gallium/libSweetNativeBackend.dylib',env=env)
     out=ROOT/'userspace/out';out.mkdir(parents=True,exist_ok=True)
     bundle=out/'SweetNativeMetal.bundle'
     if bundle.exists():raise SystemExit('Refusing to overwrite prior bundle')
     bundle.mkdir();backend=bundle/'libSweetNativeBackend.dylib'
     shutil.copy2(build/'src/gallium/libSweetNativeBackend.dylib',backend)
     run('install_name_tool','-id','@loader_path/libSweetNativeBackend.dylib',backend)
+    run(clang,*flags,'-I'+str(air),NATIVE/'tests/air_3d_test.c',backend,'-o',tests/'air_3d_test')
+    for tool in tests.iterdir():
+        run('codesign','--force','--sign','-','--pagesize','4096','--entitlements',ROOT/'userspace/phone-tools/shell-ents.plist',tool)
     executable=bundle/'SweetNativeMetal'
     run(clangxx,*flags,'-bundle','-Wl,-dead_strip',frontend,drawable,archobj,backend,
         '-framework','Foundation','-framework','Metal','-framework','IOKit',

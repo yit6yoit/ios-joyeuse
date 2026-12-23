@@ -1,0 +1,2103 @@
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -84,6 +84,10 @@
+  */
+ #define RWA_MAX_TEXTURES 16
+ 
++struct native_rast_key {
++   unsigned cull, ccw, lines, clamp, samples, psize, discard;
++   float bias[3];
++};
+ struct rwa_device {
+    struct pipe_screen *screen;
+    struct pipe_context *pipe;
+@@ -145,6 +149,14 @@
+     */
+    unsigned ubo_offset_align, ssbo_offset_align;
+ 
++   /* 3D (air_3d.inc) */
++   struct { struct native_rast_key key; void *cso; } native_rast[64];
++   unsigned native_rast_count, native_rast_next;
++   struct rwa_buffer *native_null_buffer;
++   struct rwa_sampler *native_null_sampler;
++   struct rwa_texture *native_null_texture[10][4];
++   struct pipe_query *native_query;
++
+    /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
+     * a sampler or a buffer can scrub it out of the records that name it. Short by
+     * construction: a buffer joins only when something is encoded into it.
+@@ -233,6 +245,9 @@
+     */
+    bool shader_read, shader_write;
+    unsigned native_base_level, native_levels, native_base_layer, native_layers;   /* 26c views (0 levels = whole) */
++   enum pipe_format native_format;   /* a view's own format; PIPE_FORMAT_NONE = the resource's */
++   bool native_swizzled;
++   uint8_t native_swizzle[4];        /* PIPE_SWIZZLE_x */
+ };
+ 
+ /* A sampler is a Gallium state object and nothing more. The state it was built from is
+@@ -325,6 +340,9 @@
+  * but which the three destroy functions above it have to reach: a resource destroyed
+  * after it was encoded has to be scrubbed out of the records that name it.
+  */
++static void native_3d_close(struct rwa_device *device);
++static bool native_shader_writes_psize(nir_shader *vs);
++static nir_shader *native_empty_fragment(const nir_shader_compiler_options *options);
+ static void argbuf_scrub(struct rwa_device *device, const struct rwa_buffer *buffer,
+                          const struct rwa_texture *texture,
+                          const struct rwa_sampler *sampler);
+@@ -621,6 +639,7 @@
+    if(device)for(unsigned k=0;k<3;k++)for(unsigned i=0;i<device->constant_count[k];i++)free((void*)device->constants[k][i].name);
+    if (!device)
+       return;
++   native_3d_close(device);
+    if (device->default_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
+    device->pipe->destroy(device->pipe);
+@@ -890,6 +909,52 @@
+    { 123, "MTLPixelFormatRGBA32Uint",      PIPE_FORMAT_R32G32B32A32_UINT },
+    { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
+    { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
++   /* Packed 32-bit words: Metal names the channels from the low bits up, as Gallium does (the same pairs MoltenVK
++    * uses through Vulkan's names). */
++   {  90, "MTLPixelFormatRGB10A2Unorm",    PIPE_FORMAT_R10G10B10A2_UNORM },
++   {  91, "MTLPixelFormatRGB10A2Uint",     PIPE_FORMAT_R10G10B10A2_UINT },
++   {  92, "MTLPixelFormatRG11B10Float",    PIPE_FORMAT_R11G11B10_FLOAT },
++   {  93, "MTLPixelFormatRGB9E5Float",     PIPE_FORMAT_R9G9B9E5_FLOAT },
++   {  94, "MTLPixelFormatBGR10A2Unorm",    PIPE_FORMAT_B10G10R10A2_UNORM },
++   /* Block-compressed formats this GPU samples. */
++   { 170, "MTLPixelFormatEAC_R11Unorm",    PIPE_FORMAT_ETC2_R11_UNORM },
++   { 172, "MTLPixelFormatEAC_R11Snorm",    PIPE_FORMAT_ETC2_R11_SNORM },
++   { 174, "MTLPixelFormatEAC_RG11Unorm",   PIPE_FORMAT_ETC2_RG11_UNORM },
++   { 176, "MTLPixelFormatEAC_RG11Snorm",   PIPE_FORMAT_ETC2_RG11_SNORM },
++   { 178, "MTLPixelFormatEAC_RGBA8",       PIPE_FORMAT_ETC2_RGBA8 },
++   { 179, "MTLPixelFormatEAC_RGBA8_sRGB",  PIPE_FORMAT_ETC2_SRGBA8 },
++   { 180, "MTLPixelFormatETC2_RGB8",       PIPE_FORMAT_ETC2_RGB8 },
++   { 181, "MTLPixelFormatETC2_RGB8_sRGB",  PIPE_FORMAT_ETC2_SRGB8 },
++   { 182, "MTLPixelFormatETC2_RGB8A1",     PIPE_FORMAT_ETC2_RGB8A1 },
++   { 183, "MTLPixelFormatETC2_RGB8A1_sRGB", PIPE_FORMAT_ETC2_SRGB8A1 },
++   { 186, "MTLPixelFormatASTC_4x4_sRGB", PIPE_FORMAT_ASTC_4x4_SRGB },
++   { 187, "MTLPixelFormatASTC_5x4_sRGB", PIPE_FORMAT_ASTC_5x4_SRGB },
++   { 188, "MTLPixelFormatASTC_5x5_sRGB", PIPE_FORMAT_ASTC_5x5_SRGB },
++   { 189, "MTLPixelFormatASTC_6x5_sRGB", PIPE_FORMAT_ASTC_6x5_SRGB },
++   { 190, "MTLPixelFormatASTC_6x6_sRGB", PIPE_FORMAT_ASTC_6x6_SRGB },
++   { 192, "MTLPixelFormatASTC_8x5_sRGB", PIPE_FORMAT_ASTC_8x5_SRGB },
++   { 193, "MTLPixelFormatASTC_8x6_sRGB", PIPE_FORMAT_ASTC_8x6_SRGB },
++   { 194, "MTLPixelFormatASTC_8x8_sRGB", PIPE_FORMAT_ASTC_8x8_SRGB },
++   { 195, "MTLPixelFormatASTC_10x5_sRGB", PIPE_FORMAT_ASTC_10x5_SRGB },
++   { 196, "MTLPixelFormatASTC_10x6_sRGB", PIPE_FORMAT_ASTC_10x6_SRGB },
++   { 197, "MTLPixelFormatASTC_10x8_sRGB", PIPE_FORMAT_ASTC_10x8_SRGB },
++   { 198, "MTLPixelFormatASTC_10x10_sRGB", PIPE_FORMAT_ASTC_10x10_SRGB },
++   { 199, "MTLPixelFormatASTC_12x10_sRGB", PIPE_FORMAT_ASTC_12x10_SRGB },
++   { 200, "MTLPixelFormatASTC_12x12_sRGB", PIPE_FORMAT_ASTC_12x12_SRGB },
++   { 204, "MTLPixelFormatASTC_4x4_LDR", PIPE_FORMAT_ASTC_4x4 },
++   { 205, "MTLPixelFormatASTC_5x4_LDR", PIPE_FORMAT_ASTC_5x4 },
++   { 206, "MTLPixelFormatASTC_5x5_LDR", PIPE_FORMAT_ASTC_5x5 },
++   { 207, "MTLPixelFormatASTC_6x5_LDR", PIPE_FORMAT_ASTC_6x5 },
++   { 208, "MTLPixelFormatASTC_6x6_LDR", PIPE_FORMAT_ASTC_6x6 },
++   { 210, "MTLPixelFormatASTC_8x5_LDR", PIPE_FORMAT_ASTC_8x5 },
++   { 211, "MTLPixelFormatASTC_8x6_LDR", PIPE_FORMAT_ASTC_8x6 },
++   { 212, "MTLPixelFormatASTC_8x8_LDR", PIPE_FORMAT_ASTC_8x8 },
++   { 213, "MTLPixelFormatASTC_10x5_LDR", PIPE_FORMAT_ASTC_10x5 },
++   { 214, "MTLPixelFormatASTC_10x6_LDR", PIPE_FORMAT_ASTC_10x6 },
++   { 215, "MTLPixelFormatASTC_10x8_LDR", PIPE_FORMAT_ASTC_10x8 },
++   { 216, "MTLPixelFormatASTC_10x10_LDR", PIPE_FORMAT_ASTC_10x10 },
++   { 217, "MTLPixelFormatASTC_12x10_LDR", PIPE_FORMAT_ASTC_12x10 },
++   { 218, "MTLPixelFormatASTC_12x12_LDR", PIPE_FORMAT_ASTC_12x12 },
+ 
+    /* Depth and stencil. These are in the same table because a depth texture is a
+     * texture (air_metal.h) and every caller asks for one the same way; what the format
+@@ -908,6 +973,7 @@
+    { 252, "MTLPixelFormatDepth32Float",    PIPE_FORMAT_Z32_FLOAT },
+    { 253, "MTLPixelFormatStencil8",        PIPE_FORMAT_S8_UINT },
+    { 260, "MTLPixelFormatDepth32Float_Stencil8", PIPE_FORMAT_Z32_FLOAT_S8X24_UINT },
++   { 261, "MTLPixelFormatX32_Stencil8",    PIPE_FORMAT_X32_S8X24_UINT },   /* only as a view of 260 */
+ };
+ 
+ /* Whether a format carries each aspect, asked of Mesa's own description rather than of
+@@ -1337,6 +1403,10 @@
+    if (depth_stencil)
+       write = false;
+ 
++   if (write && !(shape->usage & RWA_USAGE_SHADER_WRITE) &&
++       (util_format_is_compressed(fmt->pipe) ||
++        !device->screen->is_format_supported(device->screen, fmt->pipe, target, 0, 0, PIPE_BIND_SHADER_IMAGE)))
++      write = false;
+    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
+                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
+                    ((shape->usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !shape->usage)
+@@ -1346,6 +1416,10 @@
+       bind = PIPE_BIND_SAMPLER_VIEW;
+       read = true;
+    }
++   if (!read) {   /* a view or a stage may still read it: Metal's usage is a hint for its layout, nothing more here */
++      bind |= PIPE_BIND_SAMPLER_VIEW;
++      read = true;
++   }
+ 
+    /* Gallium counts a texture that is not multisampled as zero samples, not one,
+     * everywhere a sample count is asked for -- and the difference is not cosmetic here.
+@@ -1629,8 +1703,7 @@
+ caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
+               size_t *out, char *why, size_t why_size)
+ {
+-   unsigned texel = util_format_get_blocksize(texture->res->format);
+-   size_t least = (size_t)box->width * texel;
++   size_t least = util_format_get_stride(texture->res->format, box->width);
+    if (stride == 0) {
+       *out = least;
+       return true;
+@@ -1665,7 +1738,7 @@
+     * filled by the pass's clear and by the draw -- so this declines rather than
+     * inventing an aspect argument no caller has asked for.
+     */
+-   if (format_is_depth_stencil(texture->res->format)) {
++   if (format_has_depth(texture->res->format) && format_has_stencil(texture->res->format)) {
+       say(why, why_size, "writing texels into a %s texture: a depth or stencil texel has "
+                          "an aspect and this call has nowhere to name it. A depth "
+                          "attachment is filled by the render pass's clearDepth and by what "
+@@ -1749,7 +1822,7 @@
+    }
+    texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
+                                           PIPE_MAP_WRITE, &box, bytes, row,
+-                                          row * box.height);
++                                          row * util_format_get_nblocksy(texture->res->format, box.height));
+    return 0;
+ }
+ 
+@@ -1768,7 +1841,7 @@
+       say(why, why_size, "nowhere to read a texture into");
+       return -1;
+    }
+-   if (format_is_depth_stencil(texture->res->format)) {
++   if (format_has_depth(texture->res->format) && format_has_stencil(texture->res->format)) {
+       say(why, why_size, "reading texels out of a %s texture: it has %s, and the one answer "
+                          "this call can give would be whichever aspect the caller did not "
+                          "mean. rwa_depth_read takes a float per texel, a byte per texel, "
+@@ -1815,11 +1888,12 @@
+     * that a single memcpy would pass every test here and then tear on the phone, where
+     * freedreno's pitch is aligned and softpipe's is not.
+     */
+-   size_t texel_row = (size_t)box.width * util_format_get_blocksize(texture->res->format);
++   size_t texel_row = util_format_get_stride(texture->res->format, box.width);
+    uint8_t *dst = bytes;
++   const int rows = util_format_get_nblocksy(texture->res->format, box.height);
+    for (int z = 0; z < box.depth; z++)
+-      for (int y = 0; y < box.height; y++)
+-         memcpy(dst + ((size_t)z * box.height + y) * row,
++      for (int y = 0; y < rows; y++)
++         memcpy(dst + ((size_t)z * rows + y) * row,
+                 map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
+ 
+    pipe->texture_unmap(pipe, xfer);
+@@ -2043,8 +2117,11 @@
+     * clamp_to_zero reads by definition. Written out rather than left to the zeroing
+     * above, because it is a decision and not an omission.
+     */
+-   out->border_color.f[0] = out->border_color.f[1] = 0.0f;
+-   out->border_color.f[2] = out->border_color.f[3] = 0.0f;
++   const bool to_zero = st->address[0] == RWA_ADDRESS_CLAMP_TO_ZERO || st->address[1] == RWA_ADDRESS_CLAMP_TO_ZERO ||
++                        st->address[2] == RWA_ADDRESS_CLAMP_TO_ZERO;
++   const float rgb = !to_zero && st->native_border == 2 ? 1.0f : 0.0f;
++   out->border_color.f[0] = out->border_color.f[1] = out->border_color.f[2] = rgb;
++   out->border_color.f[3] = !to_zero && (st->native_border == 1 || st->native_border == 2) ? 1.0f : 0.0f;
+ 
+    /* Apple's own header says non-normalized coordinates "should only be used with 1D
+     * and 2D textures with the ClampToEdge wrap mode, otherwise the results of sampling
+@@ -2092,13 +2169,6 @@
+        * (docs/air.md 3.3 lists it among the decoded and unexercised fields), so this
+        * is a shader nobody has seen asking for a colour nobody can bind.
+        */
+-      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color != 0) {
+-         say(why, why_size, "the shader's own sampler at index %u clamps to a border colour "
+-                            "%u (opaque black or white), and nothing in this contract can "
+-                            "bind one: Metal's default, transparent black, is the only "
+-                            "border a sampler here has", index, a->border_color);
+-         return false;
+-      }
+    }
+ 
+    /* Bicubic is a Metal filter with no MTLSamplerMinMagFilter and no Gallium
+@@ -2223,6 +2293,7 @@
+        */
+       .lod_min = _mesa_half_to_float(a->lod_min),
+       .lod_max = _mesa_half_to_float(a->lod_max),
++      .native_border = a->border_color,
+    };
+    return true;
+ }
+@@ -3326,6 +3397,26 @@
+  * texture turned their answers into evidence. A shape that is almost right is the
+  * failure that reads like a result.
+  */
++static enum pipe_format
++native_view_format(const struct rwa_texture *t)
++{
++   return t->native_format != PIPE_FORMAT_NONE ? t->native_format : t->res->format;
++}
++static enum pipe_texture_target
++native_view_target(const struct rwa_texture *t)
++{
++   switch (t->shape.type) {
++   case RWA_TYPE_1D: return PIPE_TEXTURE_1D;
++   case RWA_TYPE_1D_ARRAY: return PIPE_TEXTURE_1D_ARRAY;
++   case RWA_TYPE_2D: case RWA_TYPE_2D_MULTISAMPLE: return PIPE_TEXTURE_2D;
++   case RWA_TYPE_2D_ARRAY: case RWA_TYPE_2D_MULTISAMPLE_ARRAY: return PIPE_TEXTURE_2D_ARRAY;
++   case RWA_TYPE_CUBE: return PIPE_TEXTURE_CUBE;
++   case RWA_TYPE_CUBE_ARRAY: return PIPE_TEXTURE_CUBE_ARRAY;
++   case RWA_TYPE_3D: return PIPE_TEXTURE_3D;
++   default: return t->res->target;
++   }
++}
++
+ static bool
+ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *name,
+              unsigned index, char *why, size_t why_size)
+@@ -3389,9 +3480,11 @@
+     * slot_element's -- shared with the query so that what a caller is told to bind and
+     * what it is refused for cannot be two different things.
+     */
+-   nir_alu_type want = util_format_is_pure_uint(t->res->format) ? nir_type_uint
+-                     : util_format_is_pure_sint(t->res->format) ? nir_type_int
+-                                                                : nir_type_float;
++   const enum pipe_format vf = native_view_format(t);
++   nir_alu_type want = util_format_is_pure_uint(vf) || vf == PIPE_FORMAT_X32_S8X24_UINT || vf == PIPE_FORMAT_S8_UINT
++                          ? nir_type_uint
++                     : util_format_is_pure_sint(vf) ? nir_type_int
++                                                    : nir_type_float;
+    nir_alu_type have;
+    const char *have_word;
+    if (!slot_element(s, &have, &have_word, NULL))
+@@ -3544,10 +3637,12 @@
+           * for the application.
+           */
+          if (r->size && b->size - MIN2(b->size, moffset) < r->size) {
+-            say(why, why_size, "buffer %u is %zu bytes%s and %s declares it as %u",
+-                r->index, b->size - MIN2(b->size, moffset),
+-                moffset ? " after the offset it is bound at" : "", name, r->size);
+-            return -1;
++            /* Metal draws this too; what lies past the end reads as zero on this GPU */
++            static unsigned told;
++            if (told++ < 8)
++               fprintf(stderr, "SweetNativeMetal: buffer %u is %zu bytes%s and %s declares it as %u\n",
++                       r->index, b->size - MIN2(b->size, moffset),
++                       moffset ? " after its offset" : "", name, r->size);
+          }
+          break;
+       }
+@@ -3578,11 +3673,6 @@
+                                "MTLTextureUsageShaderWrite", name, r->index);
+             return -1;
+          }
+-         if (!stored && !t->shader_read) {
+-            say(why, why_size, "%s samples texture %u and that texture was made without "
+-                               "MTLTextureUsageShaderRead", name, r->index);
+-            return -1;
+-         }
+          if (!texture_fits(t, &slots[r->index], name, r->index, why, why_size))
+             return -1;
+          break;
+@@ -3626,6 +3716,18 @@
+  * states and views, which it does not, that must not outlive the caller's next
+  * rwa_sampler_destroy or rwa_texture_destroy.
+  */
++struct native_bindings;
++static const struct rwa_bindings *
++native_complete_bindings(struct rwa_device *d, const struct air_shader_info *info, const struct rwa_slot *slots,
++                         const struct rwa_bindings *in, const struct rwa_buffer_bind **table, unsigned *table_count,
++                         const char *name, struct native_bindings *out);
++struct native_bindings {
++   struct rwa_bindings b;
++   struct rwa_buffer *buffers[RWA_MAX_VERTEX_BUFFERS];
++   struct rwa_buffer_bind table[RWA_MAX_VERTEX_BUFFERS];
++   struct rwa_texture *textures[RWA_MAX_TEXTURES];
++   struct rwa_sampler *samplers[RWA_MAX_TEXTURES];
++};
+ struct rwa_bound {
+    unsigned num_ssbo, num_views, num_images, num_samplers;
+    /* `device` buffers bound at an offset this GPU cannot fetch from: served from an aligned copy */
+@@ -3869,7 +3971,16 @@
+           */
+          if (!t->view) {
+             struct pipe_sampler_view tmpl = { 0 };
+-            u_sampler_view_default_template(&tmpl, t->res, t->res->format);
++            u_sampler_view_default_template(&tmpl, t->res, native_view_format(t));
++            tmpl.target = native_view_target(t);
++            if (t->native_swizzled) {
++               const uint8_t base[6] = { tmpl.swizzle_r, tmpl.swizzle_g, tmpl.swizzle_b, tmpl.swizzle_a,
++                                         PIPE_SWIZZLE_0, PIPE_SWIZZLE_1 };
++               tmpl.swizzle_r = base[t->native_swizzle[0]];
++               tmpl.swizzle_g = base[t->native_swizzle[1]];
++               tmpl.swizzle_b = base[t->native_swizzle[2]];
++               tmpl.swizzle_a = base[t->native_swizzle[3]];
++            }
+             if (t->native_levels) {
+                tmpl.u.tex.first_level = t->native_base_level;
+                tmpl.u.tex.last_level = t->native_base_level + t->native_levels - 1;
+@@ -3894,7 +4005,7 @@
+       case AIR_RESOURCE_IMAGE:
+          images[r->index] = (struct pipe_image_view){
+             .resource = t->res,
+-            .format = t->res->format,
++            .format = native_view_format(t),
+             /* what the shader does with it, from the metadata rather than assumed: a
+              * read-write image told it is write-only reads zeros on some drivers.
+              */
+@@ -3903,9 +4014,9 @@
+             .shader_access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
+                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
+             .u.tex.level = t->native_base_level,
+-            .u.tex.first_layer = 0,
+-            .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? t->res->depth0
+-                                                              : t->layers) - 1,
++            .u.tex.first_layer = t->shape.type == RWA_TYPE_3D ? 0 : t->native_base_layer,
++            .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, t->native_base_level)
++                                                              : t->native_base_layer + t->layers) - 1,
+          };
+          num_images = MAX2(num_images, r->index + 1);
+          break;
+@@ -4102,11 +4213,7 @@
+           * that runs nothing leaves every buffer exactly as it was, which reads like a
+           * kernel that computed nothing rather than like a dispatch that never ran.
+           */
+-         say(why, why_size, "a grid of %ux%ux%u threadgroups of %ux%ux%u threads has no "
+-                            "threads in it, so it would leave every buffer as it is",
+-             groups[0], groups[1], groups[2],
+-             group_size[0], group_size[1], group_size[2]);
+-         return -1;
++         return 0;
+       }
+    }
+ 
+@@ -4129,6 +4236,9 @@
+    /* Everything the kernel declares has to be bound, of the right kind and big enough.
+     * The same check, in the same words, guards a draw's stages -- check_bindings.
+     */
++   struct native_bindings complete;
++   bindings = native_complete_bindings(device, &compute->info, compute->slots, bindings, &table, &table_count, name,
++                                       &complete);
+    if (check_bindings(&compute->info, compute->slots, bindings, table, table_count,
+                       name, why, why_size) != 0)
+       return -1;
+@@ -5002,6 +5112,8 @@
+    { 37, "MTLVertexFormatUInt2", PIPE_FORMAT_R32G32_UINT, AIR_ATTRIB_UINT, 8 },
+    { 38, "MTLVertexFormatUInt3", PIPE_FORMAT_R32G32B32_UINT, AIR_ATTRIB_UINT, 12 },
+    { 39, "MTLVertexFormatUInt4", PIPE_FORMAT_R32G32B32A32_UINT, AIR_ATTRIB_UINT, 16 },
++   { 40, "MTLVertexFormatInt1010102Normalized", PIPE_FORMAT_R10G10B10A2_SNORM, AIR_ATTRIB_FLOAT, 4 },
++   { 41, "MTLVertexFormatUInt1010102Normalized", PIPE_FORMAT_R10G10B10A2_UNORM, AIR_ATTRIB_FLOAT, 4 },
+    { 42, "MTLVertexFormatUChar4Normalized_BGRA", PIPE_FORMAT_B8G8R8A8_UNORM,
+          AIR_ATTRIB_FLOAT, 4 },
+    { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1 },
+@@ -5166,7 +5278,7 @@
+           * attribute is in vertex_attributes_read either way, and a pipeline whose
+           * constants make the predicate false may configure nothing here.
+           */
+-         if (!a->function_constant) {
++         if (!a->function_constant && a->base_type != AIR_ATTRIB_FLOAT) {
+             say(why, why_size, "%s reads vertex attribute %u (%s, %s) and the vertex "
+                                "descriptor configures no format there, so the fetch "
+                                "would read a slot nothing was set up for", vname,
+@@ -5282,14 +5394,6 @@
+              sf, step_function_name(0));
+          return false;
+       }
+-      if (stride && (size_t)d->offset + f->bytes > stride) {
+-         say(why, why_size, "vertex attribute %u of %s is %s at offset %u of a %u-byte "
+-                            "element, so it reads %u bytes of the next vertex", a->index,
+-             vname, f->name, d->offset, stride,
+-             (unsigned)((size_t)d->offset + f->bytes - stride));
+-         return false;
+-      }
+-
+       out->element[loc] = (struct pipe_vertex_element){
+          .src_format = f->pipe,
+          .src_offset = (uint16_t)d->offset,
+@@ -5375,6 +5479,7 @@
+     * the draw binds the streams it names instead of the quad.
+     */
+    struct rwa_vertex_state vstate;
++   bool native_writes_psize, native_no_fragment;
+ };
+ 
+ /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
+@@ -5570,7 +5675,7 @@
+  * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
+  */
+ static_assert(sizeof(struct rwa_color_blend) == 32 &&
+-                 sizeof(struct rwa_render_shape) == 1052 &&
++                 sizeof(struct rwa_render_shape) == 1064 &&
+                  offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
+                  offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
+                  offsetof(struct rwa_render_shape, color_blend) == 792 &&
+@@ -6094,6 +6199,8 @@
+       }
+       out->independent_blend_enable = 1;
+    }
++   out->alpha_to_coverage = shape->native_alpha_to_coverage && shape->sample_count > 1;
++   out->alpha_to_one = shape->native_alpha_to_one && shape->sample_count > 1;
+    return true;
+ }
+ 
+@@ -6110,7 +6217,8 @@
+       say(why, why_size, "a render pipeline with no attachment description");
+       return NULL;
+    }
+-   if (!fragment_bitcode || fragment_size < 4) {
++   const bool no_fragment = !fragment_bitcode;
++   if (!no_fragment && fragment_size < 4) {
+       say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
+       return NULL;
+    }
+@@ -6120,7 +6228,8 @@
+     * nothing for the fragment shader to write at all, and the draw would "succeed"
+     * having left no mark.
+     */
+-   if (shape->color_count == 0 && shape->depth_format == 0 && shape->stencil_format == 0) {
++   if (shape->color_count == 0 && shape->depth_format == 0 && shape->stencil_format == 0 && !no_fragment &&
++       !vertex_bitcode) {
+       say(why, why_size, "a render pipeline with no colour attachments and no depth "
+                          "attachment: there would be nothing for the fragment shader to "
+                          "write");
+@@ -6219,6 +6328,8 @@
+     * of why the measurement below this is the Adreno's and not this machine's.
+     */
+    for (unsigned i = 0; i < shape->color_count; i++) {
++      if (!shape->color_format[i])
++         continue;   /* MTLPixelFormatInvalid: a hole, nothing is written there */
+       const struct rwa_pixel_format *fmt = pixel_format(shape->color_format[i]);
+       if (!fmt) {
+          say(why, why_size, "colour attachment %u: pixel format %u is %s", i,
+@@ -6258,6 +6369,8 @@
+    render->shape = *shape;
+ 
+    struct rwa_render_info out = { 0 };
++   const char *error = NULL;
++   nir_shader *fs = NULL;
+ 
+    /* The fragment shader first. Its AIR -> NIR errors surface here, at creation, which
+     * is the half of docs/metal.md 10.18 a driver must put in the right NSError: a link
+@@ -6265,13 +6378,15 @@
+     * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
+     */
+    struct air_constant_value *ffc;
++   render->native_no_fragment = no_fragment;
++   if (no_fragment)
++      goto vertex_stage;
+    unsigned num_ffc =
+       native_constants(device, 1, render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
+    const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = num_ffc };
+-   const char *error;
+-   nir_shader *fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,
+-                               fragment_entry, &fopts, device->nir_options, &render->finfo,
+-                               &error);
++   fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,
++                   fragment_entry, &fopts, device->nir_options, &render->finfo,
++                   &error);
+    if (!fs) {
+       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
+       goto fail;
+@@ -6302,7 +6417,7 @@
+     * writes depth needs a depthAttachmentPixelFormat -- so refusing is both what the API
+     * says and what keeps a GPU answering.
+     */
+-   if (out.fragment_writes_depth && !shape->depth_format) {
++   if (out.fragment_writes_depth && !shape->depth_format && !vertex_bitcode) {
+       say(why, why_size, "%s stores to [[depth]] and this pipeline has no depth attachment, "
+                          "so there is nowhere for that store to go",
+           render->finfo.entry_point ? render->finfo.entry_point : "the fragment function");
+@@ -6315,7 +6430,16 @@
+     * to end. A supplied module is translated and bound, but a vertex shader that reads
+     * vertex attributes is refused, because the contract carries no layout to feed them.
+     */
++vertex_stage:;
+    nir_shader *vs;
++   if (no_fragment) {
++      if (!vertex_bitcode) {
++         say(why, why_size, "a render pipeline with neither a vertex nor a fragment function");
++         goto fail;
++      }
++      fs = native_empty_fragment(device->nir_options);
++      ralloc_steal(render->mem_ctx, fs);
++   }
+    if (vertex_bitcode) {
+       if (vertex_size < 4) {
+          say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
+@@ -6415,7 +6539,8 @@
+    /* Compile both stages now. A failure here is a creation failure and says so; the
+     * stages are linked later, at the draw.
+     */
+-   if (!render->generated_vertex && !native_link_stages(vs, &render->vinfo, fs, &render->finfo, why, why_size))
++   render->native_writes_psize = !render->generated_vertex && native_shader_writes_psize(vs);
++   if (!render->generated_vertex && !no_fragment && !native_link_stages(vs, &render->vinfo, fs, &render->finfo, why, why_size))
+       goto fail;
+    render->fs_cso = make_stage_cso(device, fs, why, why_size);
+    if (!render->fs_cso)
+@@ -6453,6 +6578,21 @@
+    if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
+                                &out.color_write_masks, why, why_size))
+       goto fail;
++   {
++      bool hole = no_fragment;
++      for (unsigned i = 0; i < shape->color_count; i++)
++         hole |= !shape->color_format[i];
++      if (hole) {
++         if (!blend.independent_blend_enable)
++            for (unsigned i = 1; i < PIPE_MAX_COLOR_BUFS; i++)
++               blend.rt[i] = blend.rt[0];
++         blend.independent_blend_enable = 1;
++         blend.max_rt = shape->color_count ? shape->color_count - 1 : 0;
++         for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
++            if (no_fragment || i >= shape->color_count || !shape->color_format[i])
++               blend.rt[i] = (struct pipe_rt_blend_state){ .colormask = 0 };
++      }
++   }
+    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
+    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
+     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
+@@ -6670,8 +6810,11 @@
+ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
+                       char *why, size_t why_size)
+ {
++   /* A pass renders into one level and slice of its attachment (MTLRenderPassAttachmentDescriptor.level, .slice,
++    * .depthPlane), so an array slice, a cube face and a plane of a 3D texture are attachments like any other. */
+    unsigned want_type = samples > 1 ? RWA_TYPE_2D_MULTISAMPLE : RWA_TYPE_2D;
+-   if (t->shape.type != want_type) {
++   const bool ms_type = t->shape.type == RWA_TYPE_2D_MULTISAMPLE || t->shape.type == RWA_TYPE_2D_MULTISAMPLE_ARRAY;
++   if (ms_type != (samples > 1)) {
+       say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
+           what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
+           texture_type_name(want_type));
+@@ -6686,12 +6829,15 @@
+    return true;
+ }
+ 
++static enum pipe_format native_view_format(const struct rwa_texture *t);
++#include "air_3d.inc"
++
+ static struct pipe_surface *
+ native_render_surface(struct rwa_texture *texture)
+ {
+    if (!texture->native_surface)
+       texture->native_surface = texture->device->pipe->create_surface(texture->device->pipe,
+-         texture->res, &(struct pipe_surface){ .format = texture->res->format,
++         texture->res, &(struct pipe_surface){ .format = native_view_format(texture),
+             .u.tex.level = texture->native_base_level, .u.tex.first_layer = texture->native_base_layer,
+             .u.tex.last_layer = texture->native_base_layer });
+    struct pipe_surface *surface = NULL;
+@@ -6702,13 +6848,21 @@
+ static struct pipe_surface *
+ native_render_surface_at(struct rwa_texture *texture, unsigned level, unsigned layer)
+ {
+-   struct pipe_surface tmpl = { .format = texture->res->format };
++   struct pipe_surface tmpl = { .format = native_view_format(texture) };
+    tmpl.u.tex.level = level + texture->native_base_level;
+    tmpl.u.tex.first_layer = layer + texture->native_base_layer;
+    tmpl.u.tex.last_layer = layer + texture->native_base_layer;
+    return texture->device->pipe->create_surface(texture->device->pipe, texture->res, &tmpl);
+ }
+ 
++static bool
++native_same_surface(const struct pipe_surface *a, const struct pipe_surface *b)
++{
++   if (!a || !b)
++      return a == b;
++   return a->texture == b->texture && a->format == b->format && a->u.tex.level == b->u.tex.level &&
++          a->u.tex.first_layer == b->u.tex.first_layer;
++}
+ static uint64_t native_now_ns(void);
+ static void native_draw_checkpoint(struct rwa_device *d,uint64_t *at,unsigned phase)
+ {
+@@ -6739,11 +6893,7 @@
+     * state's, and a fragment shader writing a colour a different format would read back
+     * as the right bits the wrong way.
+     */
+-   if (draw->color_count != render->shape.color_count) {
+-      say(why, why_size, "drawn into %u colour attachments and the pipeline was made for "
+-                         "%u", draw->color_count, render->shape.color_count);
+-      return -1;
+-   }
++   const unsigned color_count = MIN2(draw->color_count, (unsigned)PIPE_MAX_COLOR_BUFS);
+    /* And the depth attachment either is there or is not, on both sides. Metal requires
+     * the pass's formats to be the pipeline's; a pass with a depth texture the pipeline
+     * knows nothing of would be tested against state the pipeline was not compiled with,
+@@ -6752,13 +6902,6 @@
+     */
+    unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
+                                                    : render->shape.stencil_format;
+-   if (!!draw->depth != !!zs_format) {
+-      say(why, why_size, "%s and %s", draw->depth ? "the pass has a depth attachment"
+-                                                  : "the pass has no depth attachment",
+-          zs_format ? "the pipeline was made with one" : "the pipeline was made without one");
+-      return -1;
+-   }
+-
+    enum mesa_prim prim;
+    if (!mesa_prim_from_metal(draw->primitive, &prim, why, why_size))
+       return -1;
+@@ -6767,9 +6910,7 @@
+        * nothing and leaves every attachment as it was, which reads like a shader that
+        * stored nothing rather than like a draw that never ran.
+        */
+-      say(why, why_size, "a draw of no vertices, which would leave every attachment as it "
+-                         "is");
+-      return -1;
++      return 0;
+    }
+ 
+    /*
+@@ -6840,7 +6981,12 @@
+          return -1;
+       }
+       index_start = (unsigned)(draw->index_buffer_offset / index_size);
+-      index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
++      /* The range of the indices is needed only for this library's own quad: this GPU bounds every fetch by its
++       * buffer, and walking the indices of a real mesh for each draw costs more than the draw. */
++      min_index = 0;
++      max_index = ~0u;
++      if (render->generated_vertex)
++         index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
+                   draw->index_buffer_offset, draw->vertex_count, index_size,
+                   prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP,
+                   &min_index, &max_index);
+@@ -6879,12 +7025,22 @@
+    const struct rwa_vertex_state *vst = &render->vstate;
+    int64_t low_vertex = (int64_t)min_index + (index_size ? draw->base_vertex : 0);
+    int64_t high_vertex = (int64_t)max_index + (index_size ? draw->base_vertex : 0);
++   struct rwa_vertex_stream streams[RWA_MAX_VERTEX_BUFFERS] = { { 0 } };
+    for (unsigned k = 0; vst->count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
+       if (!(vst->stream_mask & (1u << k)))
+          continue;
+-      const struct rwa_vertex_stream *s =
+-         k < draw->vertex_stream_count && draw->vertex_streams ? &draw->vertex_streams[k]
+-                                                               : NULL;
++      if (k < draw->vertex_stream_count && draw->vertex_streams)
++         streams[k] = draw->vertex_streams[k];
++      if (!streams[k].buffer || streams[k].offset >= rwa_buffer_size(streams[k].buffer)) {
++         static unsigned told;
++         if (told++ < 8)
++            fprintf(stderr, "SweetNativeMetal: vertex stream %u is %s: zeros\n", k,
++                    streams[k].buffer ? "bound past its end" : "not bound");
++         streams[k].buffer = native_null_buffer(device);
++         streams[k].offset = 0;
++         continue;
++      }
++      const struct rwa_vertex_stream *s = &streams[k];
+       if (!s || !s->buffer) {
+          say(why, why_size, "the vertex descriptor fetches from buffer index %u and "
+                             "nothing is bound there (the draw covers %u stream slot%s): "
+@@ -6892,36 +7048,7 @@
+              draw->vertex_stream_count, draw->vertex_stream_count == 1 ? "" : "s");
+          return -1;
+       }
+-      size_t have = rwa_buffer_size(s->buffer);
+-      if (s->offset > have) {
+-         say(why, why_size, "vertex stream %u is bound at offset %zu of a buffer that "
+-                            "holds %zu bytes", k, s->offset, have);
+-         return -1;
+-      }
+-      /* The element this draw's last vertex reads, against what is left of the buffer.
+-       * Only a PER-VERTEX stream is bounded this way: which element an instanced stream
+-       * reads is the hardware's arithmetic over the base instance and the divisor, and a
+-       * bound computed from the wrong formula would refuse legal draws (air_metal.h).
+-       */
+-      if (!(vst->per_vertex & (1u << k)))
+-         continue;
+-      int64_t first = (int64_t)s->offset + (int64_t)vst->stride[k] * low_vertex;
+-      if (first < 0) {
+-         say(why, why_size, "vertex %lld of stream %u is %lld bytes before the start of "
+-                            "its buffer: a base vertex of %d at a stride of %u",
+-             (long long)low_vertex, k, (long long)-first, draw->base_vertex,
+-             vst->stride[k]);
+-         return -1;
+-      }
+-      size_t need = (size_t)((int64_t)s->offset +
+-                             (int64_t)vst->stride[k] * high_vertex) + vst->bytes[k];
+-      if (need > have) {
+-         say(why, why_size, "vertex %lld of stream %u ends %zu bytes into a buffer that "
+-                            "holds %zu: %u attribute byte%s at a stride of %u from offset "
+-                            "%zu", (long long)high_vertex, k, need, have, vst->bytes[k],
+-             vst->bytes[k] == 1 ? "" : "s", vst->stride[k], s->offset);
+-         return -1;
+-      }
++      (void)s; (void)low_vertex; (void)high_vertex;   /* fetches are bounded by the buffer (VFD_FETCH_SIZE) */
+    }
+ 
+    /* Each colour attachment: a 2D texture, made as a render target, of the format the
+@@ -6929,13 +7056,12 @@
+     */
+    unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
+    unsigned w = 0, h = 0;
+-   for (unsigned i = 0; i < draw->color_count; i++) {
++   bool sized = false;
++   for (unsigned i = 0; i < color_count; i++) {
+       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
+       char what[48];
+-      if (!t) {
+-         say(why, why_size, "colour attachment %u is not a texture", i);
+-         return -1;
+-      }
++      if (!t)
++         continue;   /* a hole between attachments */
+       snprintf(what, sizeof(what), "colour attachment %u", i);
+       if (!attachment_shape_fits(t, samples, what, why, why_size))
+          return -1;
+@@ -6944,7 +7070,10 @@
+                             "MTLTextureUsageRenderTarget", i, t->format_name);
+          return -1;
+       }
+-      if (t->shape.pixel_format != render->shape.color_format[i]) {
++      if (i < render->shape.color_count && render->shape.color_format[i] &&
++          t->shape.pixel_format != render->shape.color_format[i] &&
++          pixel_format(t->shape.pixel_format) && pixel_format(render->shape.color_format[i]) &&
++          pixel_format(t->shape.pixel_format)->pipe != pixel_format(render->shape.color_format[i])->pipe) {
+          say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
+                             "attachment %u is %u", i, t->shape.pixel_format, i,
+              render->shape.color_format[i]);
+@@ -6958,9 +7087,10 @@
+       }
+       unsigned tw = u_minify(t->shape.width, lv);
+       unsigned th = u_minify(t->shape.height ? t->shape.height : 1, lv);
+-      if (i == 0) {
++      if (!sized) {
+          w = tw;
+          h = th;
++         sized = true;
+       } else {
+          w = MIN2(w, tw);
+          h = MIN2(h, th);
+@@ -6981,7 +7111,7 @@
+              t->format_name);
+          return -1;
+       }
+-      if (t->shape.pixel_format != zs_format) {
++      if (zs_format && t->shape.pixel_format != zs_format) {
+          say(why, why_size, "the depth attachment is pixel format %u and the pipeline's is "
+                             "%u", t->shape.pixel_format, zs_format);
+          return -1;
+@@ -6992,29 +7122,46 @@
+                             "could be drawn into", t->format_name);
+          return -1;
+       }
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
+-      if (draw->color_count == 0) {
++      if (draw->native_depth_level + t->native_base_level > t->res->last_level) {
++         say(why, why_size, "the depth attachment is level %u of a texture with %u levels", draw->native_depth_level,
++             t->res->last_level + 1);
++         return -1;
++      }
++      unsigned tw = u_minify(t->shape.width, draw->native_depth_level);
++      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, draw->native_depth_level);
++      if (!sized) {
+          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
+          h = th;
+-      } else if (tw < w || th < h) {
+-         say(why, why_size, "the depth attachment is %ux%u, smaller than the colour area %ux%u",
+-             tw, th, w, h);
+-         return -1;
++         sized = true;
++      } else {
++         w = MIN2(w, tw);
++         h = MIN2(h, th);
+       }
+    }
+ 
+ 
+-   /* Everything each stage declares has to be bound, the same check a dispatch makes. */
+-   if (check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
+-                      draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
++   if (!sized) {
++      say(why, why_size, "a draw with nothing to draw into");
++      return -1;
++   }
++   /* What the application left unbound reads as zeros (air_3d.inc); then the same check a dispatch makes. */
++   struct native_bindings fcomplete, vcomplete;
++   const struct rwa_buffer_bind *ftable = draw->fragment_buffer_table, *vtable = draw->vertex_buffer_table;
++   unsigned ftable_count = draw->fragment_buffer_table_count, vtable_count = draw->vertex_buffer_table_count;
++   const struct rwa_bindings *fbind = native_complete_bindings(device, &render->finfo, render->frag_slots,
++                                                               &draw->fragment, &ftable, &ftable_count, fname, &fcomplete);
++   const struct rwa_bindings *vbind = &draw->vertex;
++   if (check_bindings(&render->finfo, render->frag_slots, fbind,
++                      ftable, ftable_count, fname, why,
+                       why_size) != 0)
+       return -1;
+    const char *vname = NULL;
+    if (!render->generated_vertex) {
+       vname = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
+-      if (check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
+-                         draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
++      vbind = native_complete_bindings(device, &render->vinfo, render->vert_slots, &draw->vertex, &vtable,
++                                       &vtable_count, vname, &vcomplete);
++      if (check_bindings(&render->vinfo, render->vert_slots, vbind,
++                         vtable, vtable_count, vname, why,
+                          why_size) != 0)
+          return -1;
+    }
+@@ -7032,9 +7179,11 @@
+     * the next driver rather than by this comment.
+     */
+    struct pipe_framebuffer_state fb = { .width = w, .height = h,
+-                                        .nr_cbufs = draw->color_count,
++                                        .nr_cbufs = color_count,
+                                         .samples = samples };
+-   for (unsigned i = 0; i < draw->color_count; i++) {
++   for (unsigned i = 0; i < color_count; i++) {
++      if (!draw->color || !draw->color[i])
++         continue;
+       surf[i] = (draw->native_color_level[i] || draw->native_color_layer[i])
+          ? native_render_surface_at(draw->color[i], draw->native_color_level[i], draw->native_color_layer[i])
+          : native_render_surface(draw->color[i]);
+@@ -7048,11 +7197,13 @@
+       fb.cbufs[i] = surf[i];
+    }
+    if (draw->depth) {
+-      zsurf = native_render_surface(draw->depth);
++      zsurf = draw->native_depth_level || draw->native_depth_layer
++         ? native_render_surface_at(draw->depth, draw->native_depth_level, draw->native_depth_layer)
++         : native_render_surface(draw->depth);
+       if (!zsurf) {
+          say(why, why_size, "%s would not make a render surface of the depth attachment",
+              rwa_device_name(device));
+-         for (unsigned j = 0; j < draw->color_count; j++)
++         for (unsigned j = 0; j < color_count; j++)
+             pipe_surface_reference(&surf[j], NULL);
+          return -1;
+       }
+@@ -7062,12 +7213,8 @@
+       device->batch_fb.height == fb.height && device->batch_fb.samples == fb.samples &&
+       device->batch_fb.nr_cbufs == fb.nr_cbufs;
+    for (unsigned i=0; same && i<fb.nr_cbufs; i++)
+-      same = device->batch_fb.cbufs[i] &&
+-             device->batch_fb.cbufs[i]->texture == fb.cbufs[i]->texture &&
+-             device->batch_fb.cbufs[i]->u.tex.level == fb.cbufs[i]->u.tex.level &&
+-             device->batch_fb.cbufs[i]->u.tex.first_layer == fb.cbufs[i]->u.tex.first_layer;
+-   if (same) same = (!fb.zsbuf && !device->batch_fb.zsbuf) ||
+-      (fb.zsbuf && device->batch_fb.zsbuf && fb.zsbuf->texture == device->batch_fb.zsbuf->texture);
++      same = native_same_surface(device->batch_fb.cbufs[i], fb.cbufs[i]);
++   if (same) same = native_same_surface(device->batch_fb.zsbuf, fb.zsbuf);
+    if (!same) {
+       pipe->set_framebuffer_state(pipe, &fb);
+       if(device->in_command)util_copy_framebuffer_state(&device->batch_fb,&fb);
+@@ -7125,7 +7272,7 @@
+    pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
+       .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
+                      (uint8_t)(draw->stencil_reference[1] & 0xff) } });
+-   pipe->bind_rasterizer_state(pipe, render->rast);
++   pipe->bind_rasterizer_state(pipe, native_rasterizer(device, render, draw, samples));
+    pipe->bind_vs_state(pipe, render->vs_cso);
+    pipe->bind_fs_state(pipe, render->fs_cso);
+ 
+@@ -7185,7 +7332,7 @@
+          }
+          if (!(vst->stream_mask & (1u << k)))
+             continue;
+-         const struct rwa_vertex_stream *s = &draw->vertex_streams[k];
++         const struct rwa_vertex_stream *s = &streams[k];
+          vbs[k].buffer_offset = (unsigned)s->offset;
+          pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
+       }
+@@ -7206,13 +7353,13 @@
+    int rc = -1;
+    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
+                   render->frag_compare_sampler,
+-                  &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
++                  fbind, ftable, ftable_count,
+                   fname, &fbound, why, why_size) != 0)
+       goto unbind;
+    if (!render->generated_vertex &&
+        bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
+                   render->vert_compare_sampler,
+-                  &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
++                  vbind, vtable, vtable_count, vname,
+                   &vbound, why, why_size) != 0)
+       goto unbind;
+ 
+@@ -7268,11 +7415,12 @@
+        */
+       const bool strip = prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP;
+       struct pipe_draw_info info = {
+-         .mode = prim, .index_bounds_valid = true,
++         .mode = prim, .index_bounds_valid = !index_size || max_index != ~0u,
+          .index_size = (uint16_t)index_size,
+          .primitive_restart = index_size && strip,
+          .restart_index = index_size == 2 ? 0xffffu : 0xffffffffu,
+          .min_index = min_index, .max_index = max_index,
++         .increment_draw_id = false,
+          .instance_count = instances,
+          .start_instance = draw->base_instance,
+       };
+@@ -7304,7 +7452,7 @@
+     * sampler state (rwa_sampler_destroy).
+     */
+    if (!device->in_command) pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+-   for (unsigned i = 0; i < draw->color_count; i++)
++   for (unsigned i = 0; i < color_count; i++)
+       if (surf[i])
+          pipe_surface_reference(&surf[i], NULL);
+    if (zsurf)
+--- a/tools/mesa/air/air_metal.h
++++ b/tools/mesa/air/air_metal.h
+@@ -307,6 +307,7 @@
+ 	unsigned max_anisotropy;
+ 	unsigned normalized_coordinates;   /* 0: in pixels, as Metal's unnormalized sampler */
+ 	float lod_min, lod_max;
++	unsigned native_border;   /* MTLSamplerBorderColor: 0 transparent black, 1 opaque black, 2 opaque white */
+ };
+ 
+ struct rwa_sampler *rwa_sampler_create(struct rwa_device *device,
+@@ -853,6 +854,8 @@
+ 	 */
+ 	struct rwa_color_blend color_blend[8];
+ 	unsigned color_blend_count;
++	unsigned native_raster_off;   /* MTLRenderPipelineDescriptor.rasterizationEnabled == NO */
++	unsigned native_alpha_to_coverage, native_alpha_to_one;
+ };
+ 
+ /*
+@@ -1309,6 +1312,11 @@
+     unsigned native_flags; /* bit0 viewport, bit1 scissor, bit2 blend */
+     unsigned native_color_level[8], native_color_layer[8]; /* 26c: attachment level/slice */
+     unsigned native_cull, native_winding, native_fill;
++    /* 3D: bias is {constant, slope, clamp}; clamp is MTLDepthClipMode; level/slice of the depth attachment */
++    float native_depth_bias[3];
++    unsigned native_depth_clamp, native_depth_level, native_depth_layer;
++    struct rwa_buffer *native_indirect;   /* MTLDraw(Indexed)PrimitivesIndirectArguments, read when the draw runs */
++    size_t native_indirect_offset;
+ };
+ 
+ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+--- a/tools/mesa/air/air_to_nir.c
++++ b/tools/mesa/air/air_to_nir.c
+@@ -866,7 +866,14 @@
+    case AIR_SV_FRONT_FACING: return nir_load_front_face(&c->b, 1);
+    case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
+    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
+-   case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
++   case AIR_SV_POINT_COORD: {   /* a varying to ir3, which has no load_point_coord */
++      nir_variable *pntc = nir_find_variable_with_location(c->nir, nir_var_shader_in, VARYING_SLOT_PNTC);
++      if (!pntc) {
++         pntc = nir_variable_create(c->nir, nir_var_shader_in, glsl_vec2_type(), "point_coord");
++         pntc->data.location = VARYING_SLOT_PNTC;
++      }
++      return nir_load_var(&c->b, pntc);
++   }
+    case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
+    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
+    case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -216,7 +216,7 @@
+  * the failure that is invisible.
+  */
+ _Static_assert(sizeof(struct rwa_color_blend) == 32 &&
+-		   sizeof(struct rwa_render_shape) == 1052 &&
++		   sizeof(struct rwa_render_shape) == 1064 &&
+ 		   offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
+ 		   offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
+ 		   offsetof(struct rwa_render_shape, color_blend) == 792 &&
+@@ -566,6 +566,7 @@
+  * which is precisely the invitation this file accepts. */
+ @interface _MTLDevice : NSObject
+ - (instancetype)init;
++- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error;
+ @end
+ 
+ /* The private bases this driver stands on. Only what is used of each is declared, and
+@@ -841,6 +842,13 @@
+     unsigned nativeClearMask;
+     float nativeClearColors[8][4];
+     unsigned nativeColorLevel[8], nativeColorLayer[8];   /* 26c */
++    /* 3D: raster state, depth attachment position, indirect arguments, the vertex stage's textures */
++    unsigned nativeCull, nativeWinding, nativeFill, nativeDepthClamp, nativeDepthLevel, nativeDepthLayer;
++    float nativeBias[3];
++    id nativeIndirect; size_t nativeIndirectOffset;
++    id vertexTextures[RW_MAX_BUFFERS], vertexSamplers[RW_MAX_BUFFERS];
++    unsigned vertexTextureCount, vertexSamplerCount;
++    size_t blitRowBytes, blitImageBytes; unsigned blitAspect;
+ 	unsigned primitive, vertexStart, vertexCount;
+ 	/* the index buffer of an indexed draw and the three numbers that come with it in
+ 	 * the same Metal call; indexBuffer nil is -drawPrimitives:, and then vertexCount
+@@ -866,6 +874,7 @@
+ 	unsigned groups[3], size[3];
+ 	unsigned threadgroupBytes;
+ }
++- (void)nativeRetainAll;
+ @end
+ 
+ @interface SweetNativeMetalTexture : _MTLResource {
+@@ -873,10 +882,15 @@
+ 	struct rwa_texture *_texture;
+ 	struct rwa_texture_shape _shape;
+     CFTypeRef _nativeSurface;
++    SweetNativeMetalTexture *_nativeParent;   /* 3D: a view keeps the texture it looks at */
++    unsigned _nativeParentLevel, _nativeParentSlice;
++    MTLTextureSwizzleChannels _nativeChannels; BOOL _nativeSwizzled;
+ 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
+ }
+ @property (readonly) struct rwa_texture *mesaTexture;
+ - (void)nativeAttachSurface:(void *)surface;
++- (void)nativeAttachParent:(SweetNativeMetalTexture *)parent level:(unsigned)level slice:(unsigned)slice;
++- (void)nativeSetChannels:(MTLTextureSwizzleChannels)c;
+ /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
+  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
+  * refuses a depth texture through it by name, so a caller that wants to know what a depth
+@@ -939,6 +953,7 @@
+ @end
+ 
+ #include "SweetNativeLibrary.inc"
++#include "SweetNative3D.inc"
+ 
+ static void (*native_layer_set_format)(id,SEL,NSUInteger);
+ static void native_layer_format(id self,SEL sel,NSUInteger format)
+@@ -1037,8 +1052,47 @@
+     if(!path){if(error)*error=native_error("bundle has no default.metallib");return nil;}
+     return [self newLibraryWithFile:path error:error];
+ }
+-- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error { NATIVE_OBJECT_LOCK; 
+-    (void)source;(void)options;if(error)*error=native_error("Metal source compilation is unavailable; supply AIR/metallib");return nil;
++/* Source text goes to Apple's own front end (MTLCompilerService), which stops at AIR: exactly what this driver
++ * reads. The library object it returns is Apple's, so its data is wrapped in one of ours. No lock is held while
++ * the service works. */
++- (id)nativeWrapLibrary:(id)made error:(NSError **)error
++{
++	if (made == nil || [made isKindOfClass:[SweetNativeLibrary class]]) return [made retain];
++	NSData *data = [made respondsToSelector:sel_getUid("libraryDataContents")] ?
++	    ((id (*)(id, SEL))objc_msgSend)(made, sel_getUid("libraryDataContents")) : nil;
++	if ([data length] == 0) {
++		if (error) *error = native_error("the compiled library has no data to read");
++		rw_print("a library compiled from source has no data (%s)\n", class_getName(object_getClass(made)));
++		return nil;
++	}
++	return [[SweetNativeLibrary alloc] initWithDevice:self data:[NSData dataWithBytes:[data bytes] length:[data length]] error:error];
++}
++- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error
++{
++	NSError *warning = nil;
++	id made = [super newLibraryWithSource:source options:options error:&warning];
++	if (made == nil) {
++		static unsigned told;
++		if (told++ < 8) rw_print("a shader source was refused: %s\n", [[warning localizedDescription] UTF8String]);
++		if (error) *error = warning ? warning : native_error("the shader compiler did not answer");
++		return nil;
++	}
++	if (error) *error = nil;
++	id mine = [self nativeWrapLibrary:made error:error];
++	[made release];
++	return mine;
++}
++- (void)newLibraryWithSource:(NSString *)source options:(id)options completionHandler:(void (^)(id, NSError *))handler
++{
++	void (^done)(id, NSError *) = [handler copy];
++	NSString *text = [source copy];
++	id opts = [options copy];
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		NSError *error = nil;
++		id library = [self newLibraryWithSource:text options:opts error:&error];
++		if (done) done(library, error);
++		[library release]; [done release]; [text release]; [opts release];
++	});
+ }
+ - (struct rwa_device *)mesaDevice
+ { NATIVE_OBJECT_LOCK; 
+@@ -1153,24 +1207,25 @@
+ 	id vertex = [descriptor vertexFunction];
+ 	id fragment = [descriptor fragmentFunction];
+ 
+-	if (fragment == nil) {
+-		return [self fail:error with:@"the descriptor has no fragment function, and this "
+-					     @"driver has nothing to draw without one"];
++	if (fragment == nil && vertex == nil) {
++		return [self fail:error with:@"the descriptor has neither a vertex nor a fragment function"];
+ 	}
+-	if (![fragment respondsToSelector:bitcode] ||
++	if ((fragment != nil && ![fragment respondsToSelector:bitcode]) ||
+ 	    (vertex != nil && ![vertex respondsToSelector:bitcode])) {
+ 		return [self fail:error with:@"a function in this descriptor does not answer "
+ 					     @"bitcodeData, so its AIR cannot be read"];
+ 	}
+-	NSData *fragment_air = ((NSData *(*)(id, SEL))objc_msgSend)(fragment, bitcode);
++	NSData *fragment_air = fragment != nil ? ((NSData *(*)(id, SEL))objc_msgSend)(fragment, bitcode) : nil;
+ 	NSData *vertex_air = vertex != nil ?
+ 	    ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
+ 
+-	if (fragment_air == nil || [fragment_air length] == 0) {
++	if (fragment != nil && [fragment_air length] == 0) {
+ 		return [self fail:error with:@"the fragment function has no bitcode"];
+ 	}
+ 
+-	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
++	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount],
++		.native_raster_off = ![descriptor isRasterizationEnabled],
++		.native_alpha_to_coverage = [descriptor isAlphaToCoverageEnabled], .native_alpha_to_one = [descriptor isAlphaToOneEnabled] };
+ 
+ 	/*
+ 	 * THE COLOUR ATTACHMENTS, each one's format AND ITS BLEND STATE.
+@@ -1336,7 +1391,7 @@
+ 	    vertex_air != nil ? [vertex_air bytes] : NULL,
+ 	    vertex_air != nil ? [vertex_air length] : 0,
+ 	    vertex != nil ? [[vertex name] UTF8String] : NULL,
+-	    [fragment_air bytes], [fragment_air length], [[fragment name] UTF8String],
++	    fragment != nil ? [fragment_air bytes] : NULL, [fragment_air length], fragment != nil ? [[fragment name] UTF8String] : NULL,
+ 	    &shape, &info, why, sizeof(why));
+ 
+ 	if (render == NULL) {
+@@ -1359,7 +1414,7 @@
+ 		rw_blend_result(info.blend_enabled_mask, info.color_write_masks);
+ 	}
+ 	native_drawlog_remember(render, [[descriptor label] UTF8String],
+-	    vertex != nil ? [[vertex name] UTF8String] : "(generated)", [[fragment name] UTF8String], descriptor);
++	    vertex != nil ? [[vertex name] UTF8String] : "(generated)", fragment != nil ? [[fragment name] UTF8String] : "(none)", descriptor);
+ 	return [[SweetNativeMetalRenderPipeline alloc] initWithRedwoodDevice:self
+ 								 render:render
+ 								   info:&info
+@@ -1563,6 +1618,21 @@
+ 		rw_print("%s\n", why);
+ 		return nil;
+ 	}
++	MTLTextureSwizzleChannels ch = [descriptor swizzle];
++	SweetNativeMetalTexture *made;
++	if (ch.red != MTLTextureSwizzleRed || ch.green != MTLTextureSwizzleGreen || ch.blue != MTLTextureSwizzleBlue || ch.alpha != MTLTextureSwizzleAlpha) {
++		const uint8_t order[4] = { ch.red, ch.green, ch.blue, ch.alpha };
++		struct rwa_texture *turned = rwa_texture_view_as(texture, 0, 0, false, 0, rwa_texture_levels(texture), 0, rwa_texture_slices(texture),
++								 order, why, sizeof why);
++		mesa.texture_destroy(texture);
++		if (turned == NULL) {
++			rw_print("texture channel order: %s\n", why);
++			return nil;
++		}
++		made = [[SweetNativeMetalTexture alloc] initWithRedwoodDevice:self texture:turned shape:&shape];
++		[made nativeSetChannels:ch];
++		return made;
++	}
+ 	return [[SweetNativeMetalTexture alloc] initWithRedwoodDevice:self
+ 							 texture:texture
+ 							   shape:&shape];
+@@ -1592,6 +1662,7 @@
+ 		.normalized_coordinates = [descriptor normalizedCoordinates] ? 1 : 0,
+ 		.lod_min = [descriptor lodMinClamp],
+ 		.lod_max = [descriptor lodMaxClamp],
++		.native_border = (unsigned)[descriptor borderColor],
+ 	};
+ 	struct rwa_sampler *sampler = mesa.sampler_create(_mesa, &state, why, sizeof(why));
+ 
+@@ -2096,7 +2167,11 @@
+  * both, and without it that forward would die on an unrecognized selector naming OUR
+  * class (docs/metal.md 10.1's trap).
+  */
+-- (BOOL)supportsSampleCount:(NSUInteger)count { NATIVE_OBJECT_LOCK;  return count == 1; }
++- (BOOL)supportsSampleCount:(NSUInteger)count
++{ NATIVE_OBJECT_LOCK; 
++	if (count == 1) return YES;
++	return (count == 2 || count == 4) && _mesa != NULL && rwa_pixel_format_usable(_mesa, 70, (unsigned)count, true, false);
++}
+ - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
+ 			     pixelFormat:(NSUInteger)format
+ 			     sampleCount:(NSUInteger)samples
+@@ -2128,22 +2203,33 @@
+ 
+ /* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
+  * contract allows nil and a zero size-and-align, so these decline rather than lie. */
+-- (id)newHeapWithDescriptor:(id)descriptor { NATIVE_OBJECT_LOCK;  (void)descriptor; return nil; }
++- (id)newHeapWithDescriptor:(id)descriptor
++{
++	return descriptor ? [[SweetNativeHeap alloc] initWithDevice:self descriptor:descriptor] : nil;
++}
+ - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(NSUInteger)options
+-{ NATIVE_OBJECT_LOCK; 
+-	(void)length; (void)options;
+-	return (MTLSizeAndAlign){ 0, 0 };
++{
++	(void)options;
++	return (MTLSizeAndAlign){ (length + 255) & ~(NSUInteger)255, 256 };
+ }
++/* an upper bound: heaps here only count, every resource has memory of its own */
+ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor
+-{ NATIVE_OBJECT_LOCK; 
+-	(void)descriptor;
+-	return (MTLSizeAndAlign){ 0, 0 };
++{
++	MTLTextureDescriptor *d = descriptor;
++	const unsigned f = (unsigned)[d pixelFormat];
++	NSUInteger bits = f >= 123 && f <= 125 ? 128 : (f >= 103 && f <= 115) || f == 260 ? 64 : (f >= 130 && f <= 218) ? 8 : f < 20 ? 8 : f < 53 ? 16 : 32;
++	NSUInteger n = MAX([d width], 4) * MAX([d height], 4) * MAX([d depth], 1) * MAX([d arrayLength], 1) * MAX([d sampleCount], 1) * bits / 8;
++	if ([d textureType] == MTLTextureTypeCube || [d textureType] == MTLTextureTypeCubeArray) n *= 6;
++	if ([d mipmapLevelCount] > 1) n += n / 2;
++	return (MTLSizeAndAlign){ (n + 8191) & ~(NSUInteger)4095, 4096 };
+ }
+ 
+ /* Everything else the two protocols require and this driver has not built. Each returns the
+  * API's own failure value, so a caller finds out by the rule Metal already has, rather than
+  * by a selector that does not exist. */
+-- (id)newFence                                      { NATIVE_OBJECT_LOCK;  return nil; }
++- (id)newFence { return [[SweetNativeFence alloc] initWithDevice:self]; }
++- (id)newEvent { return [[SweetNativeEvent alloc] initWithDevice:self]; }
++- (id)newSharedEvent { return [[SweetNativeEvent alloc] initWithDevice:self]; }
+ /*
+  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
+  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
+@@ -2589,8 +2675,14 @@
+ 		mesa.texture_destroy(_texture);
+ 	}
+     if(_nativeSurface)CFRelease(_nativeSurface);
++	[_nativeParent release];
+ 	[_owner release];[super dealloc];
+ }
++- (void)nativeAttachParent:(SweetNativeMetalTexture *)parent level:(unsigned)level slice:(unsigned)slice
++{
++	native_bind((id *)&_nativeParent, parent); _nativeParentLevel = level; _nativeParentSlice = slice;
++}
++- (void)nativeSetChannels:(MTLTextureSwizzleChannels)c { _nativeChannels = c; _nativeSwizzled = YES; }
+ 
+ - (struct rwa_texture *)mesaTexture { NATIVE_OBJECT_LOCK;  return _texture; }
+ 
+@@ -2606,9 +2698,9 @@
+ - (NSUInteger)usage                { NATIVE_OBJECT_LOCK;  return _shape.usage; }
+ - (BOOL)isFramebufferOnly          { NATIVE_OBJECT_LOCK;  return NO; }
+ - (BOOL)allowGPUOptimizedContents  { NATIVE_OBJECT_LOCK;  return NO; }
+-- (id)parentTexture                { NATIVE_OBJECT_LOCK;  return nil; }
+-- (NSUInteger)parentRelativeLevel  { NATIVE_OBJECT_LOCK;  return 0; }
+-- (NSUInteger)parentRelativeSlice  { NATIVE_OBJECT_LOCK;  return 0; }
++- (id)parentTexture                { return _nativeParent; }
++- (NSUInteger)parentRelativeLevel  { return _nativeParentLevel; }
++- (NSUInteger)parentRelativeSlice  { return _nativeParentSlice; }
+ - (id)buffer                       { NATIVE_OBJECT_LOCK;  return nil; }
+ - (NSUInteger)bufferOffset         { NATIVE_OBJECT_LOCK;  return 0; }
+ - (NSUInteger)bufferBytesPerRow    { NATIVE_OBJECT_LOCK;  return 0; }
+@@ -2652,10 +2744,14 @@
+ 	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
+ 			     (unsigned)region.size.depth };
+ 
+-	(void)image;
+-	if (mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
++	/* the planes of a 3D texture one at a time, each where the caller put it */
++	const unsigned planes = image != 0 && size[2] > 1 ? size[2] : 1;
++	if (planes > 1) size[2] = 1;
++	for (unsigned z = 0; z < planes; z++, origin[2]++)
++	if (mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, (const char *)bytes + z * image,
+ 			       stride, why, sizeof(why)) != 0) {
+ 		rw_print("writing texels: %s\n", why);
++		break;
+ 	}
+ }
+ 
+@@ -2681,10 +2777,13 @@
+ 	unsigned size[3] = { (unsigned)region.size.width, (unsigned)region.size.height,
+ 			     (unsigned)region.size.depth };
+ 
+-	(void)image;
+-	if (mesa.texture_read(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
++	const unsigned planes = image != 0 && size[2] > 1 ? size[2] : 1;
++	if (planes > 1) size[2] = 1;
++	for (unsigned z = 0; z < planes; z++, origin[2]++)
++	if (mesa.texture_read(_texture, (unsigned)level, (unsigned)slice, origin, size, (char *)bytes + z * image,
+ 			      stride, why, sizeof(why)) != 0) {
+ 		rw_print("reading texels: %s\n", why);
++		break;
+ 	}
+ }
+ 
+@@ -2723,7 +2822,37 @@
+ /* A view of a texture is another texture over the same memory, and the compiler library has
+  * no call for that yet; nil is the honest answer, and it is better than a view that aliases
+  * nothing. */
+-- (id)newTextureViewWithPixelFormat:(NSUInteger)format { NATIVE_OBJECT_LOCK;  (void)format; return nil; }
++- (id)newTextureViewWithPixelFormat:(NSUInteger)format
++{ NATIVE_OBJECT_LOCK; 
++	return [self newTextureViewWithPixelFormat:format textureType:_shape.type levels:NSMakeRange(0, _shape.mip_levels ? _shape.mip_levels : 1)
++					    slices:NSMakeRange(0, rwa_texture_slices(_texture))];
++}
++/* any view: a level and slice range, a type, a compatible pixel format and a channel order of its own */
++- (id)nativeViewAs:(NSUInteger)format type:(NSUInteger)type levels:(NSRange)levels slices:(NSRange)slices channels:(const MTLTextureSwizzleChannels *)ch
++{ NATIVE_OBJECT_LOCK; 
++	char why[256] = { 0 };
++	const uint8_t order[4] = { ch ? ch->red : 0, ch ? ch->green : 0, ch ? ch->blue : 0, ch ? ch->alpha : 0 };
++	const unsigned count = slices.length ? (unsigned)slices.length : 1;
++	struct rwa_texture *v = rwa_texture_view_as(_texture, format == _shape.pixel_format ? 0 : (unsigned)format, (unsigned)type, type != _shape.type,
++						    (unsigned)levels.location, (unsigned)levels.length, (unsigned)slices.location, count,
++						    ch ? order : NULL, why, sizeof why);
++	if (v == NULL) {
++		static unsigned told;
++		if (told++ < 16) rw_print("a texture view (format %lu of %u, type %lu of %u): %s\n", (unsigned long)format, _shape.pixel_format,
++					  (unsigned long)type, _shape.type, why);
++		return nil;
++	}
++	struct rwa_texture_shape s = _shape;
++	s.pixel_format = (unsigned)format; s.type = (unsigned)type; s.mip_levels = (unsigned)levels.length;
++	s.width = MAX(_shape.width >> levels.location, 1); s.height = MAX(_shape.height >> levels.location, 1);
++	s.depth = _shape.depth > 1 ? MAX(_shape.depth >> levels.location, 1) : _shape.depth;
++	s.array_length = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray ? MAX(count / 6, 1) : count;
++	SweetNativeMetalTexture *made = [[SweetNativeMetalTexture alloc] initWithRedwoodDevice:_owner texture:v shape:&s];
++	[made nativeAttachParent:self level:(unsigned)levels.location slice:(unsigned)slices.location];
++	if (ch) [made nativeSetChannels:*ch];
++	if (_nativeSurface) [made nativeAttachSurface:(void *)_nativeSurface];
++	return made;
++}
+ 
+ /*
+  * THE REST OF WHAT <MTLTexture>, <MTLTextureSPI>, <MTLResource> AND <MTLResourceSPI>
+@@ -2800,13 +2929,7 @@
+ 		}
+ 		rw_print("texture view refused by the backend: %s\n", vwhy);
+ 	}
+-	static unsigned refused;
+-	if (refused++ < 16)
+-		rw_print("a texture view is not implemented; nil (format %lu type %lu levels %lu+%lu slices %lu+%lu, "
+-		         "shape format %u type %u)\n", (unsigned long)format, (unsigned long)type,
+-		         (unsigned long)levels.location, (unsigned long)levels.length, (unsigned long)slices.location,
+-		         (unsigned long)slices.length, sf, _shape.type);
+-	return nil;
++	return [self nativeViewAs:format type:type levels:levels slices:slices channels:NULL];
+ }
+ - (id)newTextureViewWithPixelFormat:(NSUInteger)format
+ 			textureType:(NSUInteger)type
+@@ -2814,7 +2937,9 @@
+ 			     slices:(NSRange)slices
+ 			    swizzle:(MTLTextureSwizzleChannels)swizzle
+ { NATIVE_OBJECT_LOCK; 
+-	(void)swizzle;
++	if (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen || swizzle.blue != MTLTextureSwizzleBlue ||
++	    swizzle.alpha != MTLTextureSwizzleAlpha)
++		return [self nativeViewAs:format type:type levels:levels slices:slices channels:&swizzle];
+ 	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
+ 					    slices:slices];
+ }
+@@ -2832,6 +2957,7 @@
+  * as red. MTLTextureSwizzleChannelsDefault is that same quadruple. */
+ - (MTLTextureSwizzleChannels)swizzle
+ { NATIVE_OBJECT_LOCK; 
++	if (_nativeSwizzled) return _nativeChannels;
+ 	return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+ 					     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+ }
+@@ -3143,8 +3269,16 @@
+     [pipeline release];[render release];[depth release];[depthStencilState release];[indexBuffer release];
+     for(unsigned i=0;i<8;i++)[color[i] release];
+     for(unsigned i=0;i<RW_MAX_BUFFERS;i++){[vertexBuffers[i] release];[buffers[i] release];[textures[i] release];[samplers[i] release];}
++    for(unsigned i=0;i<RW_MAX_BUFFERS;i++){[vertexTextures[i] release];[vertexSamplers[i] release];}
++    [nativeIndirect release];
+     [super dealloc];
+ }
++- (void)nativeRetainAll {
++    [pipeline retain];[render retain];[depth retain];[depthStencilState retain];[indexBuffer retain];[nativeIndirect retain];
++    for(unsigned i=0;i<8;i++)[color[i] retain];
++    for(unsigned i=0;i<RW_MAX_BUFFERS;i++){[vertexBuffers[i] retain];[buffers[i] retain];[textures[i] retain];[samplers[i] retain];
++        [vertexTextures[i] retain];[vertexSamplers[i] retain];}
++}
+ @end
+ 
+ /*
+@@ -3493,7 +3627,18 @@
+ };
+ 
+ static id native_blit_encoder_new(id commandBuffer);
++@interface SweetNativeMetalCommandBuffer (Sweet3D)
++- (void)nativeAppendWork:(SweetNativeMetalWork *)work;
++- (void)recordWork:(SweetNativeMetalWork *)work;
++- (void)failWith:(const char *)reason;
++@end
++@interface SweetNativeMetalRenderEncoder (Sweet3D)
++- (instancetype)initWithRedwoodCommandBuffer:(SweetNativeMetalCommandBuffer *)commandBuffer recorder:(id)recorder
++				  descriptor:(MTLRenderPassDescriptor *)descriptor;
++@end
++#include "SweetNative3DParallel.inc"
+ @implementation SweetNativeMetalCommandBuffer {
++	NSMutableArray *_nativeSignals, *_nativeWaits;   /* 3D: @[event, value] */
+ 	SweetNativeMetalCommandQueue *_queue;
+ 	NSMutableArray *_work;
+ 	NSError *_error;
+@@ -3595,6 +3740,7 @@
+ { NATIVE_OBJECT_LOCK; 
+ 	[self redwoodReturnSlot];
+ 	[_work release];
++	[_nativeSignals release];[_nativeWaits release];
+ 	[_error release];
+ 	[_scheduled release];
+ 	[_completed release];
+@@ -3620,15 +3766,14 @@
+ 		rw_print("a render pass needs a descriptor\n");
+ 		return nil;
+ 	}
+-	return [[[SweetNativeMetalRenderEncoder alloc] initWithRedwoodCommandBuffer:self
++	return [[[SweetNativeMetalRenderEncoder alloc] initWithRedwoodCommandBuffer:self recorder:self
+ 								    descriptor:descriptor]
+ 		   autorelease];
+ }
+ 
+ - (id)parallelRenderCommandEncoderWithDescriptor:(id)descriptor
+ { NATIVE_OBJECT_LOCK; 
+-	(void)descriptor;
+-	return nil;   /* one encoder at a time here; a parallel pass needs the split */
++	return descriptor ? [[[SweetNativeParallelEncoder alloc] initWithCommandBuffer:self descriptor:descriptor] autorelease] : nil;
+ }
+ 
+ /* The rest of what MTLCommandBuffer requires of a driver. Each declines rather than being
+@@ -3638,8 +3783,48 @@
+ - (id)blitCommandEncoderWithDescriptor:(id)descriptor { NATIVE_OBJECT_LOCK;  (void)descriptor; return native_blit_encoder_new(self); }
+ - (id)resourceStateCommandEncoder { NATIVE_OBJECT_LOCK;  return nil; }
+ - (id)accelerationStructureCommandEncoder { NATIVE_OBJECT_LOCK;  return nil; }
+-- (void)encodeSignalEvent:(id)event value:(uint64_t)value { NATIVE_OBJECT_LOCK;  (void)value;if(event)[self failWith:"interface: shared events are not implemented"]; }
+-- (void)encodeWaitForEvent:(id)event value:(uint64_t)value { NATIVE_OBJECT_LOCK;  (void)value;if(event)[self failWith:"interface: shared events are not implemented"]; }
++- (void)encodeSignalEvent:(id)event value:(uint64_t)value
++{ NATIVE_OBJECT_LOCK; 
++	if (event == nil) return;
++	if (_nativeSignals == nil) _nativeSignals = [[NSMutableArray alloc] init];
++	[_nativeSignals addObject:@[ event, @(value) ]];
++}
++- (void)encodeWaitForEvent:(id)event value:(uint64_t)value
++{ NATIVE_OBJECT_LOCK; 
++	if (event == nil) return;
++	for (NSArray *s in _nativeSignals)   /* signalled earlier in this same buffer */
++		if ([s objectAtIndex:0] == event && [[s objectAtIndex:1] unsignedLongLongValue] >= value) return;
++	if (_nativeWaits == nil) _nativeWaits = [[NSMutableArray alloc] init];
++	[_nativeWaits addObject:@[ event, @(value) ]];
++}
++- (void)encodeWaitForEvent:(id)event value:(uint64_t)value timeout:(uint32_t)timeout { (void)timeout; [self encodeWaitForEvent:event value:value]; }
++/* Work committed before this buffer finishes before it (one GPU queue), so a wait for something another committed
++ * buffer signals is met by order. Anything else is waited for here, before the driver's lock is taken. */
++- (void)nativeWaitEvents
++{
++	for (NSArray *w in _nativeWaits) {
++		id e = [w objectAtIndex:0];
++		const uint64_t value = [[w objectAtIndex:1] unsignedLongLongValue];
++		BOOL ok = YES;
++		if ([e isKindOfClass:[SweetNativeEvent class]]) ok = [(SweetNativeEvent *)e nativeWait:value promised:YES milliseconds:2000];
++		else if ([e respondsToSelector:@selector(signaledValue)])
++			for (unsigned i = 0; (ok = [(id<MTLSharedEvent>)e signaledValue] >= value) == NO && i < 2000; i++) usleep(1000);
++		if (!ok) {
++			static unsigned told;
++			if (told++ < 8) rw_print("nobody signalled an event to %llu within 2 s; the command buffer runs anyway\n", (unsigned long long)value);
++		}
++	}
++	[_nativeWaits removeAllObjects];
++}
++- (void)nativeFireSignals
++{ NATIVE_OBJECT_LOCK; 
++	NSArray *signals = _nativeSignals;
++	_nativeSignals = nil;
++	for (NSArray *s in signals)
++		if ([[s objectAtIndex:0] respondsToSelector:@selector(setSignaledValue:)])
++			[(id<MTLSharedEvent>)[s objectAtIndex:0] setSignaledValue:[[s objectAtIndex:1] unsignedLongLongValue]];
++	[signals release];
++}
+ 
+ - (id)computeCommandEncoderWithDispatchType:(NSUInteger)type
+ { NATIVE_OBJECT_LOCK; 
+@@ -3653,19 +3838,27 @@
+ }
+ - (void)recordWork:(SweetNativeMetalWork *)work
+ { NATIVE_OBJECT_LOCK; 
+-    [work->pipeline retain];[work->render retain];[work->depth retain];[work->depthStencilState retain];[work->indexBuffer retain];
+-    for(unsigned i=0;i<8;i++)[work->color[i] retain];
+-    for(unsigned i=0;i<RW_MAX_BUFFERS;i++){[work->vertexBuffers[i] retain];[work->buffers[i] retain];[work->textures[i] retain];[work->samplers[i] retain];}
++    [work nativeRetainAll];
+ 	[_work addObject:work];
+ }
++- (void)nativeAppendWork:(SweetNativeMetalWork *)work { NATIVE_OBJECT_LOCK; [_work addObject:work]; }   /* retained already */
+ 
+ - (void)enqueue { NATIVE_OBJECT_LOCK;  }
+ 
+ /* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
+ - (void)commit
++{
++	if ([_nativeWaits count]) [self nativeWaitEvents];
++	[self nativeCommit];
++}
++- (void)nativeCommit
+ { NATIVE_OBJECT_LOCK; 
+ 	char why[512] = { 0 };
+ 
++	for (NSArray *s in _nativeSignals)
++		if ([[s objectAtIndex:0] isKindOfClass:[SweetNativeEvent class]])
++			[(SweetNativeEvent *)[s objectAtIndex:0] nativePromise:[[s objectAtIndex:1] unsignedLongLongValue]];
++
+     if(_status==RW_CB_ERROR){[self redwoodReturnSlot];[self redwoodDeliverHandlers];return;}
+     if(_status>=RW_CB_COMMITTED){[self failWith:"command buffer committed twice"];return;}
+     _status = RW_CB_COMMITTED;
+@@ -3682,6 +3875,16 @@
+             case 2: brc=rwa_generate_mipmaps(md,[work->color[0] mesaTexture],why,sizeof why);break;
+             case 3: brc=rwa_copy_buffer(md,[work->color[0] mesaBuffer],work->blitSrcOffset,[work->color[1] mesaBuffer],
+                                         work->blitDstOffset,work->blitBytes,why,sizeof why);break;
++            case 5: case 6: {
++                const struct rwa_buffer_image bi={.buffer=[work->color[0] mesaBuffer],.offset=work->blitSrcOffset,.row_bytes=work->blitRowBytes,
++                    .image_bytes=work->blitImageBytes,.texture=[work->color[1] mesaTexture],.slice=work->blitDstSlice,.level=work->blitDstLevel,
++                    .origin={work->blitDstOrigin[0],work->blitDstOrigin[1],work->blitDstOrigin[2]},
++                    .size={work->blitSize[0],work->blitSize[1],work->blitSize[2]},.aspect=work->blitAspect};
++                brc=rwa_copy_buffer_image(md,&bi,work->nativeBlit==5,why,sizeof why);break;}
++            case 7: brc=rwa_resolve(md,[work->color[0] mesaTexture],work->blitSrcSlice,[work->color[1] mesaTexture],work->blitDstLevel,
++                                    work->blitDstSlice,why,sizeof why);break;
++            case 8: brc=rwa_visibility_begin(md,why,sizeof why);break;
++            case 9: brc=rwa_visibility_end(md,[work->color[0] mesaBuffer],work->blitDstOffset,why,sizeof why);break;
+             case 4: brc=rwa_fill_buffer(md,[work->color[0] mesaBuffer],work->blitDstOffset,work->blitBytes,work->blitValue,why,sizeof why);break;
+             }
+             if(brc){rw_print("the blit failed: %s\n",why);[self failWith:why];goto done;}
+@@ -3703,7 +3906,8 @@
+             if(rwa_clear([[_queue device] mesaDevice],targets,work->colorCount,work->nativeClearMask,
+                          work->nativeClearColors,[work->depth mesaTexture],
+                          work->clearsDepth?&work->clearDepth:NULL,work->clearsStencil?&work->clearStencil:NULL,
+-                         work->nativeColorLevel,work->nativeColorLayer,why,sizeof why)){[self failWith:why];goto done;}
++                         work->nativeColorLevel,work->nativeColorLayer,work->nativeDepthLevel,work->nativeDepthLayer,
++                         why,sizeof why)){[self failWith:why];goto done;}
+         }
+         if(work->nativeClearOnly)continue;
+ 		if (work->render != nil) {
+@@ -3744,6 +3948,15 @@
+ 			.threadgroup_bytes = work->threadgroupBytes,
+ 		};
+ 
++		if (work->nativeIndirect != nil) {
++			uint32_t groups[3] = { 0, 0, 0 };   /* MTLDispatchThreadgroupsIndirectArguments */
++			if (rwa_buffer_peek([[_queue device] mesaDevice], [work->nativeIndirect mesaBuffer], work->nativeIndirectOffset,
++			                    sizeof groups, groups, why, sizeof why)) {
++				[self failWith:why];
++				goto done;
++			}
++			for (unsigned i = 0; i < 3; i++) work->groups[i] = groups[i];
++		}
+ 		/* rwa_dispatch_buffers when the library has it, which is the same call with
+ 		 * Metal's offsets passed as well; a library too old to have it is used
+ 		 * through rwa_dispatch, and then a kernel with a set is refused by name
+@@ -3803,6 +4016,8 @@
+ 	struct rwa_buffer *fragment_buffers[RW_MAX_BUFFERS] = { NULL };
+ 	struct rwa_texture *fragment_textures[RW_MAX_BUFFERS] = { NULL };
+ 	struct rwa_sampler *fragment_samplers[RW_MAX_BUFFERS] = { NULL };
++	struct rwa_texture *vertex_textures[RW_MAX_BUFFERS] = { NULL };
++	struct rwa_sampler *vertex_samplers[RW_MAX_BUFFERS] = { NULL };
+ 	/* and Metal's own table for each stage: the same entries as the arrays above with
+ 	 * the OFFSET beside each, which rwa_bindings has nowhere to put. One array for
+ 	 * both of the things an offset means -- which encoding of an argument buffer, and
+@@ -3884,6 +4099,10 @@
+ 	for (unsigned i = 0; i < work->samplerCount; i++) {
+ 		fragment_samplers[i] = [work->samplers[i] mesaSampler];
+ 	}
++	for (unsigned i = 0; i < work->vertexTextureCount; i++)
++		vertex_textures[i] = [work->vertexTextures[i] mesaTexture];
++	for (unsigned i = 0; i < work->vertexSamplerCount; i++)
++		vertex_samplers[i] = [work->vertexSamplers[i] mesaSampler];
+ 	struct rwa_draw draw = {
+ 		.color = color,
+ 		.color_count = work->colorCount,
+@@ -3899,7 +4118,9 @@
+ 		.depth_stencil = [work->depthStencilState mesaDepthStencil],
+ 		.stencil_reference = { work->stencilReference[0], work->stencilReference[1] },
+ 		.depth_range = work->hasDepthRange ? work->depthRange : NULL,
+-		.vertex = { .buffers = vertex_buffers, .buffer_count = work->vertexBufferCount },
++		.vertex = { .buffers = vertex_buffers, .buffer_count = work->vertexBufferCount,
++			.textures = vertex_textures, .texture_count = work->vertexTextureCount,
++			.samplers = vertex_samplers, .sampler_count = work->vertexSamplerCount },
+ 		/* and the streams the layout fetches from, at Metal's own indices with
+ 		 * Metal's own offsets; the count is what the library needs covered, which
+ 		 * is the highest index the pipeline fetches from plus one. */
+@@ -3943,8 +4164,18 @@
+         .native_viewport={work->nativeViewport[0],work->nativeViewport[1],work->nativeViewport[2],work->nativeViewport[3]},
+         .native_scissor={work->nativeScissor[0],work->nativeScissor[1],work->nativeScissor[2],work->nativeScissor[3]},
+         .native_blend={work->nativeBlend[0],work->nativeBlend[1],work->nativeBlend[2],work->nativeBlend[3]},
++        .native_cull=work->nativeCull,.native_winding=work->nativeWinding,.native_fill=work->nativeFill,
++        .native_depth_bias={work->nativeBias[0],work->nativeBias[1],work->nativeBias[2]},.native_depth_clamp=work->nativeDepthClamp,
++        .native_depth_level=work->nativeDepthLevel,.native_depth_layer=work->nativeDepthLayer,
++        .native_indirect=[work->nativeIndirect mesaBuffer],.native_indirect_offset=work->nativeIndirectOffset,
+ 	};
+ 
++	if (work->nativeIndirect != nil && draw.native_indirect == NULL) {
++		snprintf(why, size, "the indirect argument buffer of this draw is not one of this driver's");
++		[self failWith:why];
++		return NO;
++	}
++
+ 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
+ 		snprintf(why, size, "the index buffer of this draw did not come from the "
+ 		         "compiler library, so there is nothing to read the indices out of");
+@@ -4098,6 +4329,7 @@
+         _scheduled=nil;completed=all;
+     }
+     _completed=nil;_nativePending=NO;
++    [self nativeFireSignals];
+     if(rc)[self failWith:why];
+     else if(_status!=RW_CB_ERROR)_status=RW_CB_COMPLETED;
+     *queue=[_queue redwoodCompletionQueue];
+@@ -4107,6 +4339,7 @@
+ 
+ - (void)redwoodDeliverHandlers
+ { NATIVE_OBJECT_LOCK; 
++	if (!_nativePending) [self nativeFireSignals];
+ 	NSArray *scheduled = _scheduled;
+ 	NSArray *completed = _nativePending ? nil : _completed;
+     /* 26b8 flicker: kept for the completion thread, which delivers them after the fence (native_late_scheduled) */
+@@ -4208,6 +4441,14 @@
+     float _nativeClearColors[8][4];
+     unsigned _nativeDiscardLoad, _nativeDiscardStore, _nativeOwnTargets;
+     unsigned _nativeColorLevel[8], _nativeColorLayer[8];   /* 26c */
++    unsigned _nativeCull, _nativeWinding, _nativeFill, _nativeDepthClamp, _nativeDepthLevel, _nativeDepthLayer;
++    float _nativeBias[3];
++    id _vertexTextures[RW_MAX_BUFFERS], _vertexSamplers[RW_MAX_BUFFERS];
++    unsigned _vertexTextureCount, _vertexSamplerCount;
++    /* the resolve each attachment asks for (8 = depth), done when the pass ends */
++    id _nativeResolve[9]; unsigned _nativeResolveLevel[9], _nativeResolveLayer[9], _nativeStore[9];
++    id _nativeIndirect; NSUInteger _nativeIndirectOffset;   /* only while one indirect draw is recorded */
++    id _nativeVisibility; NSUInteger _nativeVisibilityOffset; BOOL _nativeVisibilityOpen, _nativeEnded;
+ 	id _vertexBuffers[RW_MAX_BUFFERS];
+ 	NSUInteger _vertexBufferOffsets[RW_MAX_BUFFERS];
+ 	id _fragmentBuffers[RW_MAX_BUFFERS];
+@@ -4219,14 +4460,15 @@
+ 	BOOL _complained;
+ }
+ 
+-- (instancetype)initWithRedwoodCommandBuffer:(SweetNativeMetalCommandBuffer *)commandBuffer
++- (instancetype)initWithRedwoodCommandBuffer:(SweetNativeMetalCommandBuffer *)commandBuffer recorder:(id)recorder
+ 				  descriptor:(MTLRenderPassDescriptor *)descriptor
+ { NATIVE_OBJECT_LOCK; 
+ 	self = [super initWithCommandBuffer:commandBuffer];
+ 	if (self == nil) {
+ 		return nil;
+ 	}
+-	_commandBuffer = commandBuffer;
++	_commandBuffer = recorder;   /* the command buffer, or one sub-encoder's list of a parallel pass */
++	native_bind(&_nativeVisibility, [descriptor visibilityResultBuffer]);
+ 
+ 	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
+ 	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
+@@ -4238,7 +4480,7 @@
+ 		if (texture == nil) {
+ 			continue;
+ 		}
+-		_color[i] = texture;
++		native_bind(&_color[i], texture);
+         {
+             const bool surface=[(id<MTLTexture>)texture iosurface]!=NULL || [(id<MTLTexture>)texture parentTexture]!=nil;
+             const NSUInteger la=[attachment loadAction],sa=[attachment storeAction];
+@@ -4251,29 +4493,11 @@
+ 		_nativeColorLayer[i] = (unsigned)([texture textureType] == MTLTextureType3D ? [attachment depthPlane]
+ 		                                                                         : [attachment slice]);
+ 		_colorCount = i + 1;
+-		/*
+-		 * A resolve is the one thing a multisample pass asks for that this driver
+-		 * cannot do, and it is said out loud rather than ignored. The compiler
+-		 * library makes multisample attachments and renders into them
+-		 * (docs/metal.md 10.34), but it stores what it has and resolves nothing --
+-		 * so for an application the one-sample texture it means to READ is the
+-		 * resolveTexture, and that one would come back holding whatever it held
+-		 * before. Silence here would read as a pass that drew nothing. The same
+-		 * goes for MTLStoreActionMultisampleResolve on the depth attachment, which
+-		 * nothing has asked for yet.
+-		 */
+-		NSUInteger store = [attachment storeAction];
+-
+-		if (store == MTLStoreActionMultisampleResolve ||
+-		    store == MTLStoreActionStoreAndMultisampleResolve ||
+-		    [attachment resolveTexture] != nil) {
+-			rw_print("colour attachment %u asks for a multisample "
+-			         "resolve (storeAction %lu%s) and this driver resolves nothing: "
+-			         "the attachment itself is stored and the resolve texture is "
+-			         "left as it was\n", i, (unsigned long)store,
+-			         [attachment resolveTexture] != nil ? ", with a resolveTexture"
+-								  : "");
+-		}
++		native_bind(&_nativeResolve[i], [attachment resolveTexture]);
++		_nativeStore[i] = (unsigned)[attachment storeAction];
++		_nativeResolveLevel[i] = (unsigned)[attachment resolveLevel];
++		_nativeResolveLayer[i] = (unsigned)([[attachment resolveTexture] textureType] == MTLTextureType3D ?
++		    [attachment resolveDepthPlane] : [attachment resolveSlice]);
+ 		if ([attachment loadAction] == MTLLoadActionClear) {
+ 			MTLClearColor c = [attachment clearColor];
+ 
+@@ -4310,11 +4534,19 @@
+ 	id stex = [sa texture];
+ 
+ 	if (ztex != nil && stex != nil && ztex != stex) {
+-		rw_print("the depth attachment and the stencil attachment are two "
+-		         "different textures; one texture carries both aspects here, so this "
+-		         "pass is encoded with neither\n");
+-	} else {
+-		_depth = ztex != nil ? ztex : stex;
++		RW_ONCE("the depth attachment and the stencil attachment are two different textures; this "
++			"GPU path has one for both, so the pass runs without the stencil\n");
++		stex = nil;
++	}
++	{
++		MTLRenderPassAttachmentDescriptor *at = ztex != nil ? (MTLRenderPassAttachmentDescriptor *)za : (MTLRenderPassAttachmentDescriptor *)sa;
++		native_bind(&_depth, ztex != nil ? ztex : stex);
++		_nativeDepthLevel = (unsigned)[at level];
++		_nativeDepthLayer = (unsigned)[at slice];
++		native_bind(&_nativeResolve[8], [at resolveTexture]);
++		_nativeStore[8] = (unsigned)[at storeAction];
++		_nativeResolveLevel[8] = (unsigned)[at resolveLevel];
++		_nativeResolveLayer[8] = (unsigned)[at resolveSlice];
+ 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
+ 			_clearDepth = (float)[za clearDepth];
+ 			_clearsDepth = YES;
+@@ -4329,7 +4561,18 @@
+ 
+ - (id)device { NATIVE_OBJECT_LOCK;  return [_commandBuffer device]; }
+ 
+-- (void)setRenderPipelineState:(id)state { NATIVE_OBJECT_LOCK;  _pipeline = state; }
++- (void)dealloc
++{
++	for (unsigned i = 0; i < 8; i++) [_color[i] release];
++	for (unsigned i = 0; i < 9; i++) [_nativeResolve[i] release];
++	for (unsigned i = 0; i < RW_MAX_BUFFERS; i++) {
++		[_vertexBuffers[i] release];[_fragmentBuffers[i] release];[_fragmentTextures[i] release];[_fragmentSamplers[i] release];
++		[_vertexTextures[i] release];[_vertexSamplers[i] release];
++	}
++	[_depth release];[_depthStencilState release];[_pipeline release];[_nativeVisibility release];
++	[super dealloc];
++}
++- (void)setRenderPipelineState:(id)state { NATIVE_OBJECT_LOCK;  native_bind((id *)&_pipeline, state); }
+ 
+ /*
+  * One table, two meanings, and the offset is no longer thrown away.
+@@ -4350,7 +4593,7 @@
+ 		_complained = YES;
+ 		return;
+ 	}
+-	_vertexBuffers[index] = buffer;
++	native_bind(&_vertexBuffers[index], buffer);
+ 	_vertexBufferOffsets[index] = offset;
+ 	if (index + 1 > _vertexBufferCount) {
+ 		_vertexBufferCount = (unsigned)index + 1;
+@@ -4377,7 +4620,7 @@
+ 		_complained = YES;
+ 		return;
+ 	}
+-	_fragmentBuffers[index] = buffer;
++	native_bind(&_fragmentBuffers[index], buffer);
+ 	_fragmentBufferOffsets[index] = offset;
+ 	if (index + 1 > _fragmentBufferCount) {
+ 		_fragmentBufferCount = (unsigned)index + 1;
+@@ -4407,7 +4650,7 @@
+ 	if (index >= RW_MAX_BUFFERS) {
+ 		return;
+ 	}
+-	_fragmentTextures[index] = texture;
++	native_bind(&_fragmentTextures[index], texture);
+ 	if (index + 1 > _fragmentTextureCount) {
+ 		_fragmentTextureCount = (unsigned)index + 1;
+ 	}
+@@ -4418,7 +4661,7 @@
+ 	if (index >= RW_MAX_BUFFERS) {
+ 		return;
+ 	}
+-	_fragmentSamplers[index] = sampler;
++	native_bind(&_fragmentSamplers[index], sampler);
+ 	if (index + 1 > _fragmentSamplerCount) {
+ 		_fragmentSamplerCount = (unsigned)index + 1;
+ 	}
+@@ -4449,9 +4692,9 @@
+     if(r.x>UINT32_MAX||r.y>UINT32_MAX||r.width>UINT32_MAX||r.height>UINT32_MAX){[_commandBuffer failWith:"scissor exceeds 32-bit range"];return;}
+     _nativeScissor[0]=r.x;_nativeScissor[1]=r.y;_nativeScissor[2]=r.width;_nativeScissor[3]=r.height;_nativeFlags|=2;
+ }
+-- (void)setCullMode:(NSUInteger)mode { NATIVE_OBJECT_LOCK; if(mode)[_commandBuffer failWith:"interface: culling is not implemented"];}
+-- (void)setFrontFacingWinding:(NSUInteger)mode { NATIVE_OBJECT_LOCK; if(mode)[_commandBuffer failWith:"interface: non-default winding is not implemented"];}
+-- (void)setTriangleFillMode:(NSUInteger)mode { NATIVE_OBJECT_LOCK; if(mode)[_commandBuffer failWith:"interface: wireframe is not implemented"];}
++- (void)setCullMode:(NSUInteger)mode { NATIVE_OBJECT_LOCK; _nativeCull=(unsigned)mode;}
++- (void)setFrontFacingWinding:(NSUInteger)mode { NATIVE_OBJECT_LOCK; _nativeWinding=(unsigned)mode;}
++- (void)setTriangleFillMode:(NSUInteger)mode { NATIVE_OBJECT_LOCK; _nativeFill=(unsigned)mode;}
+ 
+ /* The depth/stencil state, recorded like the pipeline state: nothing runs at encode time,
+  * so what a draw tests against is whatever was bound when that draw was encoded. A state
+@@ -4465,7 +4708,7 @@
+ 		         class_getName(object_getClass(state)));
+ 		state = nil;
+ 	}
+-	_depthStencilState = state;
++	native_bind(&_depthStencilState, state);
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
+ { NATIVE_OBJECT_LOCK; 
+@@ -4544,6 +4787,12 @@
+     memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);
+     memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);
+     memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);
++    work->nativeCull=_nativeCull;work->nativeWinding=_nativeWinding;work->nativeFill=_nativeFill;work->nativeDepthClamp=_nativeDepthClamp;
++    work->nativeDepthLevel=_nativeDepthLevel;work->nativeDepthLayer=_nativeDepthLayer;
++    memcpy(work->nativeBias,_nativeBias,sizeof _nativeBias);
++    work->nativeIndirect=_nativeIndirect;work->nativeIndirectOffset=_nativeIndirectOffset;
++    work->vertexTextureCount=_vertexTextureCount;memcpy(work->vertexTextures,_vertexTextures,_vertexTextureCount*sizeof(id));
++    work->vertexSamplerCount=_vertexSamplerCount;memcpy(work->vertexSamplers,_vertexSamplers,_vertexSamplerCount*sizeof(id));
+     _nativeClearMask=0;_clears=NO;_clearsDepth=NO;_clearsStencil=NO;
+ 	work->primitive = (unsigned)primitive;
+ 	work->vertexStart = (unsigned)start;
+@@ -4656,26 +4905,31 @@
+ 
+ - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
+ { NATIVE_OBJECT_LOCK; 
+-	(void)texture; (void)index;   /* the contract binds textures to the fragment stage only */
++	if (index >= RW_MAX_BUFFERS) return;
++	native_bind(&_vertexTextures[index], texture);
++	if (index + 1 > _vertexTextureCount) _vertexTextureCount = (unsigned)index + 1;
+ }
+ - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
+ { NATIVE_OBJECT_LOCK; 
+-	(void)textures; (void)range;
++	for (NSUInteger i = 0; i < range.length; i++) [self setVertexTexture:textures[i] atIndex:range.location + i];
+ }
+ - (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index
+ { NATIVE_OBJECT_LOCK; 
+-	(void)sampler; (void)index;
++	if (index >= RW_MAX_BUFFERS) return;
++	native_bind(&_vertexSamplers[index], sampler);
++	if (index + 1 > _vertexSamplerCount) _vertexSamplerCount = (unsigned)index + 1;
+ }
+ - (void)setVertexSamplerState:(id)sampler
+ 		  lodMinClamp:(float)lodMin
+ 		  lodMaxClamp:(float)lodMax
+ 		      atIndex:(NSUInteger)index
+ { NATIVE_OBJECT_LOCK; 
+-	(void)sampler; (void)lodMin; (void)lodMax; (void)index;
++	(void)lodMin; (void)lodMax;
++	[self setVertexSamplerState:sampler atIndex:index];
+ }
+ - (void)setVertexSamplerStates:(const id *)samplers withRange:(NSRange)range
+ { NATIVE_OBJECT_LOCK; 
+-	(void)samplers; (void)range;
++	for (NSUInteger i = 0; i < range.length; i++) [self setVertexSamplerState:samplers[i] atIndex:range.location + i];
+ }
+ - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range
+ { NATIVE_OBJECT_LOCK; 
+@@ -4786,9 +5040,11 @@
+ 	indirectBuffer:(id)indirectBuffer
+   indirectBufferOffset:(NSUInteger)offset
+ { NATIVE_OBJECT_LOCK; 
+-	rw_print("an indirect draw is not implemented (the argument list would "
+-	         "be read on the processor at encode time, and the GPU may not have written it "
+-	         "yet), so this draw is refused rather than drawn from the wrong count\n");
++	if (indirectBuffer == nil) return;
++	_nativeIndirect = indirectBuffer; _nativeIndirectOffset = offset;
++	[self recordDraw:primitive vertexStart:0 count:0 indexBuffer:nil indexType:0
++	     indexOffset:0 baseVertex:0 instanceCount:1 baseInstance:0];
++	_nativeIndirect = nil;
+ }
+ - (void)drawIndexedPrimitives:(NSUInteger)primitive
+ 		    indexType:(NSUInteger)type
+@@ -4797,8 +5053,11 @@
+ 	       indirectBuffer:(id)indirectBuffer
+ 	 indirectBufferOffset:(NSUInteger)indirectOffset
+ { NATIVE_OBJECT_LOCK; 
+-	[self drawPrimitives:primitive indirectBuffer:indirectBuffer
+-	       indirectBufferOffset:indirectOffset];
++	if (buffer == nil || indirectBuffer == nil) return;
++	_nativeIndirect = indirectBuffer; _nativeIndirectOffset = indirectOffset;
++	[self recordDraw:primitive vertexStart:0 count:0 indexBuffer:buffer indexType:type
++	     indexOffset:offset baseVertex:0 instanceCount:1 baseInstance:0];
++	_nativeIndirect = nil;
+ }
+ 
+ /* Raster state the contract does not carry yet. Collected here with one line each so that
+@@ -4816,23 +5075,16 @@
+ }
+ - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count
+ { NATIVE_OBJECT_LOCK; 
+-	(void)rects; (void)count;
++	if (count >= 1 && rects != NULL) [self setScissorRect:rects[0]];
+ }
+ /* MTLDepthClipModeClip is what the library's rasterizer state does (depth_clip_near and
+  * _far are both on); MTLDepthClipModeClamp, which keeps a primitive outside the depth range
+  * and clamps its z instead, is a different picture and the contract has nowhere to ask for
+  * it. Said once rather than ignored. */
+-- (void)setDepthClipMode:(NSUInteger)mode
+-{ NATIVE_OBJECT_LOCK; 
+-	if (mode != MTLDepthClipModeClip && !_complained) {
+-		rw_print("MTLDepthClipModeClamp is not implemented; this pass clips "
+-		         "against the depth range instead of clamping to it\n");
+-		_complained = YES;
+-	}
+-}
++- (void)setDepthClipMode:(NSUInteger)mode { NATIVE_OBJECT_LOCK; _nativeDepthClamp = mode == MTLDepthClipModeClamp; }
+ - (void)setDepthBias:(float)bias slopeScale:(float)scale clamp:(float)clamp
+ { NATIVE_OBJECT_LOCK; 
+-	(void)bias; (void)scale; (void)clamp;
++	_nativeBias[0] = bias; _nativeBias[1] = scale; _nativeBias[2] = clamp;
+ }
+ /* The stencil reference, which Metal keeps on the encoder and not in the state object, so
+  * it is recorded with the draw like the clear colour. */
+@@ -4846,9 +5098,23 @@
+ 	_stencilReference[0] = front;
+ 	_stencilReference[1] = back;
+ }
++/* A count runs from one call of this to the next (or the end of the pass) and lands at the offset it began with. */
++- (void)nativeEndVisibility
++{ NATIVE_OBJECT_LOCK; 
++	if (!_nativeVisibilityOpen) return;
++	_nativeVisibilityOpen = NO;
++	SweetNativeMetalWork *work = [SweetNativeMetalWork new];
++	work->nativeBlit = 9; work->color[0] = _nativeVisibility; work->blitDstOffset = _nativeVisibilityOffset;
++	[_commandBuffer recordWork:work]; [work release];
++}
+ - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset
+ { NATIVE_OBJECT_LOCK; 
+-	(void)mode; (void)offset;
++	[self nativeEndVisibility];
++	if (mode == MTLVisibilityResultModeDisabled || _nativeVisibility == nil) return;
++	[self nativeFlushClear];   /* the pass's own clear is not counted */
++	SweetNativeMetalWork *work = [SweetNativeMetalWork new];
++	work->nativeBlit = 8; [_commandBuffer recordWork:work]; [work release];
++	_nativeVisibilityOffset = offset; _nativeVisibilityOpen = YES;
+ }
+ - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const void *)mappings
+ { NATIVE_OBJECT_LOCK; 
+@@ -4868,6 +5134,7 @@
+ - (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
+ { NATIVE_OBJECT_LOCK; 
+     if(index>=8)return;
++    _nativeStore[index]=(unsigned)action;
+     if(action==MTLStoreActionDontCare && (_nativeOwnTargets&(1u<<index)))_nativeDiscardStore|=1u<<index;
+     else _nativeDiscardStore&=~(1u<<index);
+ }
+@@ -4878,7 +5145,7 @@
+     work->colorCount=_colorCount;for(unsigned i=0;i<8;i++)work->color[i]=_color[i];
+     [_commandBuffer recordWork:work];[work release];
+ }
+-- (void)setDepthStoreAction:(NSUInteger)action                 { NATIVE_OBJECT_LOCK;  (void)action; }
++- (void)setDepthStoreAction:(NSUInteger)action                 { NATIVE_OBJECT_LOCK;  _nativeStore[8]=(unsigned)action; }
+ - (void)setStencilStoreAction:(NSUInteger)action               { NATIVE_OBJECT_LOCK;  (void)action; }
+ - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
+ { NATIVE_OBJECT_LOCK; 
+@@ -5549,7 +5816,7 @@
+  * -endEncoding undefined, and this driver would still record it; refusing that is separate
+  * work and nothing has asked for it.
+  */
+-- (void)endEncoding
++- (void)nativeFlushClear
+ { NATIVE_OBJECT_LOCK; 
+     if(_nativeClearMask || _clearsDepth || _clearsStencil) {
+         SweetNativeMetalWork *work=[SweetNativeMetalWork new];work->nativeClearOnly=YES;
+@@ -5557,11 +5824,31 @@
+         work->nativeClearMask=_nativeClearMask;memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);
+         memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);
+         work->depth=_depth;work->clearDepth=_clearDepth;work->clearStencil=_clearStencil;
++        work->nativeDepthLevel=_nativeDepthLevel;work->nativeDepthLayer=_nativeDepthLayer;
+         work->clearsDepth=_clearsDepth;work->clearsStencil=_clearsStencil;
+         [_commandBuffer recordWork:work];[work release];
+-        _nativeClearMask=0;_clearsDepth=NO;_clearsStencil=NO;
++        _nativeClearMask=0;_clears=NO;_clearsDepth=NO;_clearsStencil=NO;
++    }
++}
++- (void)endEncoding
++{ NATIVE_OBJECT_LOCK; 
++    if(!_nativeEnded) {
++        _nativeEnded=YES;
++        [self nativeEndVisibility];
++        [self nativeFlushClear];
++        for(unsigned i=0;i<9;i++) {
++            const unsigned store=_nativeStore[i];
++            id from=i<8?_color[i]:_depth;
++            if(from==nil || _nativeResolve[i]==nil ||
++               (store!=MTLStoreActionMultisampleResolve && store!=MTLStoreActionStoreAndMultisampleResolve))continue;
++            SweetNativeMetalWork *work=[SweetNativeMetalWork new];work->nativeBlit=7;
++            work->color[0]=from;work->color[1]=_nativeResolve[i];
++            work->blitSrcSlice=i<8?_nativeColorLayer[i]:_nativeDepthLayer;
++            work->blitDstLevel=_nativeResolveLevel[i];work->blitDstSlice=_nativeResolveLayer[i];
++            [_commandBuffer recordWork:work];[work release];
++        }
++        [self nativeRecordDiscard:_nativeDiscardStore];_nativeDiscardStore=0;
+     }
+-    [self nativeRecordDiscard:_nativeDiscardStore];_nativeDiscardStore=0;
+     [super endEncoding];
+ }
+ 
+@@ -5576,6 +5863,7 @@
+ 	id _textures[RW_MAX_BUFFERS];
+ 	id _samplers[RW_MAX_BUFFERS];
+ 	unsigned _highest, _highestTexture, _highestSampler;
++	id _nativeIndirect; NSUInteger _nativeIndirectOffset;
+ 	BOOL _complained;
+ }
+ 
+@@ -5590,11 +5878,17 @@
+ 	return self;
+ }
+ 
++- (void)dealloc
++{
++	for (unsigned i = 0; i < RW_MAX_BUFFERS; i++) { [_buffers[i] release]; [_textures[i] release]; [_samplers[i] release]; }
++	[_pipeline release];
++	[super dealloc];
++}
+ - (id)device { NATIVE_OBJECT_LOCK;  return [_commandBuffer device]; }
+ 
+ - (void)setComputePipelineState:(id)state
+ { NATIVE_OBJECT_LOCK; 
+-	_pipeline = state;
++	native_bind((id *)&_pipeline, state);
+ }
+ 
+ - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+@@ -5611,7 +5905,7 @@
+ 	 * library takes a `constant` binding at any offset (uploading the block when the
+ 	 * GPU cannot fetch from that offset) and refuses a `device` one the GPU cannot
+ 	 * fetch from, by name, where the shader's own address space is in hand. */
+-	_buffers[index] = buffer;
++	native_bind(&_buffers[index], buffer);
+ 	_offsets[index] = offset;
+ 	if (index + 1 > _highest) {
+ 		_highest = (unsigned)index + 1;
+@@ -5625,7 +5919,7 @@
+ 		         (unsigned long)index, RW_MAX_BUFFERS);
+ 		return;
+ 	}
+-	_textures[index] = texture;
++	native_bind(&_textures[index], texture);
+ 	if (index + 1 > _highestTexture) {
+ 		_highestTexture = (unsigned)index + 1;
+ 	}
+@@ -5645,7 +5939,7 @@
+ 		         (unsigned long)index, RW_MAX_BUFFERS);
+ 		return;
+ 	}
+-	_samplers[index] = sampler;
++	native_bind(&_samplers[index], sampler);
+ 	if (index + 1 > _highestSampler) {
+ 		_highestSampler = (unsigned)index + 1;
+ 	}
+@@ -5716,6 +6010,7 @@
+ 	work->size[1] = (unsigned)size.height;
+ 	work->size[2] = (unsigned)size.depth;
+ 	work->threadgroupBytes = (unsigned)_threadgroupLength;
++	work->nativeIndirect = _nativeIndirect; work->nativeIndirectOffset = _nativeIndirectOffset;
+ 	[_commandBuffer recordWork:work];
+ 	[work release];
+ }
+@@ -5725,23 +6020,14 @@
+  * threads the application did not ask for. */
+ - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
+ { NATIVE_OBJECT_LOCK; 
+-	MTLSize groups;
+-
+-	if (size.width == 0 || size.height == 0 || size.depth == 0 ||
+-	    threads.width % size.width != 0 || threads.height % size.height != 0 ||
+-	    threads.depth % size.depth != 0) {
+-		rw_print("%lux%lux%lu threads do not divide into groups of "
+-		         "%lux%lux%lu, and this driver does not have the partial-group support "
+-		         "that would need\n", (unsigned long)threads.width,
+-		         (unsigned long)threads.height, (unsigned long)threads.depth,
+-		         (unsigned long)size.width, (unsigned long)size.height,
+-		         (unsigned long)size.depth);
+-		return;
+-	}
+-	groups.width = threads.width / size.width;
+-	groups.height = threads.height / size.height;
+-	groups.depth = threads.depth / size.depth;
+-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
++	/* This GPU has no partial groups: a grid that does not divide gets a smaller group that does, which runs
++	 * exactly the threads asked for. (The group size a kernel sees with this call varies on Apple's GPUs too.) */
++	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
++	while (threads.width % size.width) size.width--;
++	while (threads.height % size.height) size.height--;
++	while (threads.depth % size.depth) size.depth--;
++	[self dispatchThreadgroups:MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth)
++	     threadsPerThreadgroup:size];
+ }
+ 
+ - (void)useResource:(id)resource usage:(NSUInteger)usage { NATIVE_OBJECT_LOCK;  (void)resource; (void)usage; }
+@@ -5830,9 +6116,10 @@
+ 			  indirectBufferOffset:(NSUInteger)offset
+ 			 threadsPerThreadgroup:(MTLSize)size
+ { NATIVE_OBJECT_LOCK; 
+-	(void)buffer; (void)offset; (void)size;
+-	RW_ONCE("an indirect dispatch is not implemented (the grid lives in GPU "
+-		"memory and this driver records the grid); this dispatch is dropped\n");
++	if (buffer == nil) return;
++	_nativeIndirect = buffer; _nativeIndirectOffset = offset;
++	[self dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:size];
++	_nativeIndirect = nil;
+ }
+ - (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
+ { NATIVE_OBJECT_LOCK; 

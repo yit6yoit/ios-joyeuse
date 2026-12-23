@@ -8,6 +8,7 @@ from pathlib import Path
 import argparse
 import re
 import shutil
+import subprocess
 
 ROOT=Path(__file__).resolve().parents[1]
 NATIVE=ROOT/'userspace/native-metal'
@@ -2226,6 +2227,16 @@ def adapt_bicubic_sampler(donor):
 """)
     p.write_text(s)
 
+def adapt_3d(donor,frontend):
+    """What games and WebGL need: raster state, vertex textures, views, copies, resolves, visibility counts, indirect
+    draws, events, heaps, shaders from source text (joyeuse). Last, on the finished sources: patches/3d.patch."""
+    air=donor/'tools/mesa/air';src=frontend.parent
+    shutil.copy2(NATIVE/'backend/air_3d.inc',air/'air_3d.inc')
+    for name in ('SweetNative3D.inc','SweetNative3DParallel.inc','SweetNative3DParallelImpl.inc'):
+        shutil.copy2(NATIVE/'frontend'/name,src/name)
+    with (NATIVE/'patches/3d.patch').open('rb') as patch:
+        subprocess.run(['patch','--batch','--forward','--fuzz=0','-p1'],cwd=donor,stdin=patch,check=True)
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('donor',type=Path,help='disposable export of the pinned donor')
@@ -2241,6 +2252,7 @@ def main():
     adapt_discards(args.donor, frontend)
     adapt_xr10(args.donor, frontend)
     serialize_methods(frontend)
+    adapt_3d(args.donor, frontend)
     print('Prepared native Sweet Metal sources:',args.donor)
 
 if __name__=='__main__':main()

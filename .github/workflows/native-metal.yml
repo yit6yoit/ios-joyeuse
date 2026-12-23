@@ -12,6 +12,12 @@ jobs:
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
+      # bison and flex are built from source on this macOS (9 minutes): keep them between runs
+      - uses: actions/cache@v4
+        id: brew
+        with:
+          path: ~/brewed
+          key: bison-flex-macos15-intel-1
       - name: Install native compiler build tools
         timeout-minutes: 20
         env:
@@ -19,8 +25,16 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          brew install bison flex ninja
-          echo "$(brew --prefix bison)/bin:$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          C=$(brew --cellar) O=$(brew --prefix)/opt
+          if [ -d ~/brewed ]; then
+            for f in ~/brewed/*; do n=$(basename $f); [ -d $C/$n ] || cp -Rp $f $C/; [ -e $O/$n ] || ln -s $C/$n/$(ls $C/$n | tail -1) $O/$n; done
+          else
+            brew install bison flex
+            mkdir ~/brewed
+            for n in bison flex $(brew deps --union bison flex); do cp -Rp $C/$n ~/brewed/; done
+          fi
+          $O/bison/bin/bison --version | head -1; $O/flex/bin/flex --version
+          printf '%s\n' $O/bison/bin $O/flex/bin >> "$GITHUB_PATH"
       - name: Build direct AIR and freedreno Metal bundle
         run: python3 tools/build-sweet-native-metal.py
       - uses: actions/upload-artifact@v4
@@ -33,6 +47,7 @@ jobs:
             userspace/out/native-metal-build.json
             userspace/out/native-metal-dependencies.txt
             userspace/out/native-metal-symbols
+            userspace/out/native-metal-tests
       - name: Collect build logs
         if: failure()
         run: |

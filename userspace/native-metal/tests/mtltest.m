@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT
+/* The Metal side of 3D, on the phone: mtltest [-b BUNDLE] [TEST]
+ * Without -b the system's own device; with it the driver in BUNDLE, loaded into this process only. Every shader is
+ * compiled from the text below, as WebGL and many games do it. */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <time.h>
+
+static id<MTLDevice> dev; static id<MTLCommandQueue> queue; static id<MTLLibrary> lib;
+static unsigned failed, passed; static const char *test;
+static void bad(const char *f, ...) { va_list a; va_start(a, f); printf("FAIL %s: ", test); vprintf(f, a); printf("\n"); va_end(a); failed++; }
+#define NEED(x) do { if (!(x)) { bad("%s", #x); return; } } while (0)
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+"struct U { float4x4 m; float4 c; };\nstruct O { float4 p [[position]]; float4 c; float2 uv; };\n"
+"vertex O vs(uint i [[vertex_id]], constant packed_float4 *p [[buffer(0)]], constant U &u [[buffer(1)]]) { O o; o.p = u.m * float4(p[i]); o.c = u.c; o.uv = o.p.xy * 0.5 + 0.5; return o; }\n"
+"vertex O vt(uint i [[vertex_id]], constant packed_float4 *p [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { O o; o.p = float4(p[i]); o.c = t.sample(s, float2(0.5), level(0)); o.uv = float2(0); return o; }\n"
+"struct A { float3 p [[attribute(0)]]; float2 uv [[attribute(1)]]; float3 n [[attribute(2)]]; };\n"
+"vertex O vm(A a [[stage_in]], constant U &u [[buffer(1)]]) { O o; o.p = u.m * float4(a.p, 1); o.uv = a.uv; o.c = float4(u.c.rgb * max(dot(normalize(a.n), normalize(float3(1, 2, 3))), 0.2), 1); return o; }\n"
+"fragment float4 fc(O i [[stage_in]]) { return i.c; }\n"
+"fragment float4 ft(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, i.uv) * i.c; }\n"
+"struct M { float4 a [[color(0)]]; float4 b [[color(1)]]; };\nfragment M f2(O i [[stage_in]]) { M m; m.a = i.c; m.b = float4(1 - i.c.rgb, 1); return m; }\n"
+"constant bool red [[function_constant(0)]];\nfragment float4 fk(O i [[stage_in]]) { return red ? float4(1, 0, 0, 1) : float4(0, 0, 1, 1); }\n"
+"kernel void ka(device uint *a [[buffer(0)]]) { a[0] = 3; a[1] = 1; a[2] = 0; a[3] = 0; }\n"
+"kernel void kf(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i * i; }\n";
+
+struct U { float m[16], c[4]; };
+static id<MTLBuffer> uni(float r, float g, float b) { struct U u = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, { r, g, b, 1 } }; return [[dev newBufferWithBytes:&u length:sizeof u options:0] autorelease]; }
+static id<MTLBuffer> tri(float z) { const float p[12] = { -1, -1, z, 1, 3, -1, z, 1, -1, 3, z, 1 }; return [[dev newBufferWithBytes:p length:sizeof p options:0] autorelease]; }
+static id<MTLTexture> tex(MTLPixelFormat f, NSUInteger n, NSUInteger samples, NSUInteger levels)
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:n height:n mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView; d.mipmapLevelCount = levels;
+    if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; d.storageMode = MTLStorageModePrivate; }
+    return [[dev newTextureWithDescriptor:d] autorelease];
+}
+static id<MTLFunction> fn(NSString *n) { return n ? [[lib newFunctionWithName:n] autorelease] : nil; }
+static id<MTLRenderPipelineState> pipe(NSString *v, NSString *f, void (^more)(MTLRenderPipelineDescriptor *))
+{
+    MTLRenderPipelineDescriptor *d = [[[MTLRenderPipelineDescriptor alloc] init] autorelease]; NSError *e = nil;
+    d.vertexFunction = fn(v); d.fragmentFunction = fn(f); d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; if (more) more(d);
+    id p = [dev newRenderPipelineStateWithDescriptor:d error:&e]; if (!p) printf("     pipeline %s/%s: %s\n", v.UTF8String, f.UTF8String ?: "-", e.localizedDescription.UTF8String); return [p autorelease];
+}
+static MTLRenderPassDescriptor *pass(id<MTLTexture> t, MTLClearColor c)
+{
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; p.colorAttachments[0].texture = t; p.colorAttachments[0].loadAction = MTLLoadActionClear;
+    p.colorAttachments[0].storeAction = MTLStoreActionStore; p.colorAttachments[0].clearColor = c; return p;
+}
+static void end(id<MTLCommandBuffer> cb) { [cb commit]; [cb waitUntilCompleted]; if (cb.status != MTLCommandBufferStatusCompleted) bad("the command buffer ended with %s", cb.error.localizedDescription.UTF8String); }
+static void is(id<MTLTexture> t, NSUInteger x, NSUInteger y, int r, int g, int b, const char *what)
+{
+    uint8_t c[4] = { 0 }; [t getBytes:c bytesPerRow:4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+    if (abs(c[0] - r) > 3 || abs(c[1] - g) > 3 || abs(c[2] - b) > 3) bad("%s at %lu,%lu: %u %u %u, wanted %d %d %d", what, (unsigned long)x, (unsigned long)y, c[0], c[1], c[2], r, g, b);
+}
+
+static void t_raster(void)
+{
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id p = pipe(@"vs", @"fc", nil); NEED(t && p);
+    for (unsigned k = 0; k < 6; k++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 1, 1))];
+        [e setRenderPipelineState:p]; [e setCullMode:(MTLCullMode)(k % 3)]; [e setFrontFacingWinding:(MTLWinding)(k / 3)]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexBuffer:uni(1, 1, 0) offset:0 atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb);
+        const bool gone = k % 3 && (k % 3 == 1) == (k / 3 == 1); char n[40]; snprintf(n, sizeof n, "cull %u winding %u", k % 3, k / 3); is(t, 8, 8, gone ? 0 : 255, gone ? 0 : 255, gone ? 255 : 0, n);
+    }
+}
+static void t_samples(void)
+{
+    for (NSUInteger s = 2; s <= 4; s *= 2) {
+        if (![dev supportsTextureSampleCount:s]) { bad("%lu samples not supported", (unsigned long)s); continue; }
+        id<MTLTexture> ms = tex(MTLPixelFormatRGBA8Unorm, 32, s, 1), t = tex(MTLPixelFormatRGBA8Unorm, 32, 1, 1); id p = pipe(@"vs", @"fc", ^(MTLRenderPipelineDescriptor *d) { d.sampleCount = s; }); NEED(ms && t && p);
+        MTLRenderPassDescriptor *d = pass(ms, MTLClearColorMake(0, 0, 0, 1)); d.colorAttachments[0].resolveTexture = t; d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        const float v[12] = { -1, -1, 0, 1, 1, -.9f, 0, 1, -1, 1, 0, 1 }; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+        [e setRenderPipelineState:p]; [e setVertexBytes:v length:sizeof v atIndex:0]; [e setVertexBuffer:uni(1, 1, 1) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb);
+        is(t, 3, 28, 255, 255, 255, "inside"); is(t, 28, 3, 0, 0, 0, "outside"); unsigned grey = 0; for (NSUInteger i = 0; i < 1024; i++) { uint8_t c[4]; [t getBytes:c bytesPerRow:4 fromRegion:MTLRegionMake2D(i % 32, i / 32, 1, 1) mipmapLevel:0]; grey += c[0] > 20 && c[0] < 235; }
+        if (grey < 12) bad("%lu samples: only %u smoothed pixels", (unsigned long)s, grey);
+    }
+}
+static void t_vertex_texture(void)
+{
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1), s = tex(MTLPixelFormatRGBA8Unorm, 1, 1, 1); id p = pipe(@"vt", @"fc", nil); const uint8_t c[4] = { 30, 220, 90, 255 }; NEED(t && s && p); [s replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:c bytesPerRow:4];
+    id<MTLSamplerState> sm = [[dev newSamplerStateWithDescriptor:[[[MTLSamplerDescriptor alloc] init] autorelease]] autorelease]; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))];
+    [e setRenderPipelineState:p]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexTexture:s atIndex:0]; [e setVertexSamplerState:sm atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb); is(t, 8, 8, 30, 220, 90, "vertex texture");
+}
+static void t_depth(void)
+{   /* depth-only pass without a fragment function, then a pass that tests against it with a bias */
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1), z = tex(MTLPixelFormatDepth32Float, 16, 1, 1); id p0 = pipe(@"vs", nil, ^(MTLRenderPipelineDescriptor *d) { d.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; }), p1 = pipe(@"vs", @"fc", ^(MTLRenderPipelineDescriptor *d) { d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; }); NEED(t && z && p0 && p1);
+    MTLDepthStencilDescriptor *dd = [[[MTLDepthStencilDescriptor alloc] init] autorelease]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES; id<MTLDepthStencilState> ds = [[dev newDepthStencilStateWithDescriptor:dd] autorelease];
+    for (unsigned bias = 0; bias < 2; bias++) { id<MTLCommandBuffer> cb = [queue commandBuffer]; MTLRenderPassDescriptor *a = [MTLRenderPassDescriptor renderPassDescriptor]; a.depthAttachment.texture = z; a.depthAttachment.loadAction = MTLLoadActionClear; a.depthAttachment.clearDepth = 1; a.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:a]; [e setRenderPipelineState:p0]; [e setDepthStencilState:ds]; [e setVertexBuffer:tri(.5f) offset:0 atIndex:0]; [e setVertexBuffer:uni(1, 1, 1) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+        MTLRenderPassDescriptor *b = pass(t, MTLClearColorMake(0, 0, 0, 1)); b.depthAttachment.texture = z; b.depthAttachment.loadAction = MTLLoadActionLoad; e = [cb renderCommandEncoderWithDescriptor:b]; [e setRenderPipelineState:p1]; [e setDepthStencilState:ds]; if (bias) [e setDepthBias:-64 slopeScale:0 clamp:0];
+        [e setVertexBuffer:tri(.5f) offset:0 atIndex:0]; [e setVertexBuffer:uni(1, 0, 1) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb); is(t, 8, 8, bias ? 255 : 0, 0, bias ? 255 : 0, bias ? "with a depth bias" : "same depth"); }
+}
+static void t_copies(void)
+{
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 5), u = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id<MTLBuffer> b = [[dev newBufferWithLength:4096 options:0] autorelease], o = [[dev newBufferWithLength:4096 options:0] autorelease]; NEED(t && u && b && o); uint8_t *m = b.contents; for (unsigned i = 0; i < 4096; i++) m[i] = (uint8_t)(i * 13 + i / 64);
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:128 sourceBytesPerImage:0 sourceSize:MTLSizeMake(16, 16, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [e generateMipmapsForTexture:t]; [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(16, 16, 1) toTexture:u destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [e copyFromTexture:u sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(2, 3, 0) sourceSize:MTLSizeMake(4, 4, 1) toBuffer:o destinationOffset:256 destinationBytesPerRow:64 destinationBytesPerImage:0]; [e endEncoding]; end(cb);
+    const uint8_t *r = o.contents; for (unsigned y = 0; y < 4; y++) if (memcmp(r + 256 + y * 64, m + (y + 3) * 128 + 8, 16)) { bad("row %u came back different", y); break; }
+}
+static void t_visibility(void)
+{
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id p = pipe(@"vs", @"fc", nil); id<MTLBuffer> o = [[dev newBufferWithLength:64 options:0] autorelease]; NEED(t && p && o); memset(o.contents, 0xee, 64); MTLRenderPassDescriptor *d = pass(t, MTLClearColorMake(0, 0, 0, 1)); d.visibilityResultBuffer = o; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+    [e setRenderPipelineState:p]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexBuffer:uni(1, 1, 1) offset:0 atIndex:1]; [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:8]; [e setScissorRect:(MTLScissorRect){ 0, 0, 4, 4 }]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16]; [e endEncoding]; end(cb);
+    const uint64_t *r = o.contents; if (r[0] != 256 || !r[1] || r[1] > 256 || r[2] != 0) bad("counted %llu %llu %llu, wanted 256, some, 0", r[0], r[1], r[2]);
+}
+static void t_indirect(void)
+{
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id p = pipe(@"vs", @"fc", nil); NSError *er = nil; id<MTLComputePipelineState> k = [[dev newComputePipelineStateWithFunction:fn(@"ka") error:&er] autorelease], f = [[dev newComputePipelineStateWithFunction:fn(@"kf") error:&er] autorelease]; id<MTLBuffer> a = [[dev newBufferWithLength:64 options:0] autorelease], o = [[dev newBufferWithLength:4096 options:0] autorelease]; NEED(t && p && k && f && a && o);
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder]; [c setComputePipelineState:k]; [c setBuffer:a offset:0 atIndex:0]; [c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [c setComputePipelineState:f]; [c setBuffer:o offset:0 atIndex:0]; [c dispatchThreads:MTLSizeMake(77, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [c endEncoding];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))]; [e setRenderPipelineState:p]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexBuffer:uni(0, 1, 1) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:a indirectBufferOffset:0]; [e endEncoding]; end(cb); is(t, 8, 8, 0, 255, 255, "indirect draw");
+    const uint32_t *r = o.contents; if (r[76] != 76 * 76 || r[77] != 0) bad("77 threads: %u then %u", r[76], r[77]);
+}
+static void t_views(void)
+{
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1), s = tex(MTLPixelFormatRGBA8Unorm, 2, 1, 1); id p = pipe(@"vs", @"ft", nil); NEED(t && s && p); uint8_t c[16]; for (unsigned i = 0; i < 4; i++) { c[i * 4] = 200; c[i * 4 + 1] = 100; c[i * 4 + 2] = 50; c[i * 4 + 3] = 255; } [s replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:c bytesPerRow:8];
+    id<MTLTexture> v = [[s newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleOne)] autorelease], l = [[s newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB] autorelease]; NEED(v && l);
+    id<MTLSamplerState> sm = [[dev newSamplerStateWithDescriptor:[[[MTLSamplerDescriptor alloc] init] autorelease]] autorelease]; for (unsigned i = 0; i < 2; i++) { id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))]; [e setRenderPipelineState:p]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexBuffer:uni(1, 1, 1) offset:0 atIndex:1]; [e setFragmentTexture:i ? l : v atIndex:0]; [e setFragmentSamplerState:sm atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb); is(t, 8, 8, i ? 147 : 50, i ? 32 : 200, i ? 8 : 0, i ? "sRGB view" : "channel order"); }
+}
+static void t_targets(void)
+{
+    id<MTLTexture> a = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1), b = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id p = pipe(@"vs", @"f2", ^(MTLRenderPipelineDescriptor *d) { d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm; }); NEED(a && b && p); MTLRenderPassDescriptor *d = pass(a, MTLClearColorMake(0, 0, 0, 1)); d.colorAttachments[1].texture = b; d.colorAttachments[1].storeAction = MTLStoreActionStore; d.colorAttachments[1].loadAction = MTLLoadActionClear;
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:d]; id<MTLRenderCommandEncoder> e1 = [pe renderCommandEncoder], e2 = [pe renderCommandEncoder]; NEED(e1 && e2); id<MTLRenderCommandEncoder> es[2] = { e2, e1 };
+    for (unsigned i = 0; i < 2; i++) { id<MTLRenderCommandEncoder> e = es[i]; [e setRenderPipelineState:p]; [e setVertexBuffer:tri(0) offset:0 atIndex:0]; [e setVertexBuffer:i ? uni(1, 0, 0) : uni(0, 1, 0) offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; } [pe endEncoding]; end(cb); is(a, 8, 8, 0, 255, 0, "the second sub-encoder is on top"); is(b, 8, 8, 255, 0, 255, "second target");
+}
+static void t_events(void)
+{
+    id<MTLSharedEvent> ev = [[dev newSharedEvent] autorelease]; NEED(ev); MTLSharedEventListener *ls = [[[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(0, 0)] autorelease]; dispatch_semaphore_t s = dispatch_semaphore_create(0); __block uint64_t got = 0; [ev notifyListener:ls atValue:5 block:^(id<MTLSharedEvent> e, uint64_t v) { got = v; dispatch_semaphore_signal(s); }];
+    id<MTLCommandBuffer> a = [queue commandBuffer]; [a encodeSignalEvent:ev value:4]; [a commit]; id<MTLCommandBuffer> b = [queue commandBuffer]; [b encodeWaitForEvent:ev value:4]; [b encodeSignalEvent:ev value:5]; const double t0 = now(); [b commit]; const double waited = now() - t0; [b waitUntilCompleted]; if (dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 2000000000)) || got != 5 || ev.signaledValue != 5) bad("listener got %llu, the event stands at %llu", got, ev.signaledValue); if (waited > .5) bad("commit waited %.1f s", waited);
+}
+static void t_library(void)
+{
+    NSError *e = nil; id<MTLLibrary> l = [dev newLibraryWithSource:@"this is not a shader" options:nil error:&e]; if (l || !e) bad("nonsense compiled"); MTLFunctionConstantValues *v = [[[MTLFunctionConstantValues alloc] init] autorelease]; bool red = true; [v setConstantValue:&red type:MTLDataTypeBool atIndex:0]; id<MTLFunction> f = [[lib newFunctionWithName:@"fk" constantValues:v error:&e] autorelease]; NEED(f);
+    MTLRenderPipelineDescriptor *d = [[[MTLRenderPipelineDescriptor alloc] init] autorelease]; d.vertexFunction = fn(@"vs"); d.fragmentFunction = f; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; id p = [[dev newRenderPipelineStateWithDescriptor:d error:&e] autorelease]; NEED(p); id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))]; [en setRenderPipelineState:p]; [en setVertexBuffer:tri(0) offset:0 atIndex:0]; [en setVertexBuffer:uni(1, 1, 1) offset:0 atIndex:1]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding]; end(cb); is(t, 8, 8, 255, 0, 0, "function constant");
+}
+static void t_objects(void)
+{
+    MTLHeapDescriptor *h = [[[MTLHeapDescriptor alloc] init] autorelease]; h.size = 1 << 20; id<MTLHeap> heap = [[dev newHeapWithDescriptor:h] autorelease]; NEED(heap); NEED([[heap newBufferWithLength:1000 options:0] autorelease]); if (heap.usedSize == 0 || heap.usedSize > heap.size) bad("heap used %lu", (unsigned long)heap.usedSize); id<MTLFence> f = [[dev newFence] autorelease]; NEED(f);
+    MTLTextureDescriptor *d = [[[MTLTextureDescriptor alloc] init] autorelease]; d.textureType = MTLTextureType3D; d.width = d.height = d.depth = 4; d.pixelFormat = MTLPixelFormatR8Unorm; id<MTLTexture> v = [[dev newTextureWithDescriptor:d] autorelease]; NEED(v); uint8_t in[4 * 32], out[64]; for (unsigned i = 0; i < sizeof in; i++) in[i] = (uint8_t)(i * 5); [v replaceRegion:MTLRegionMake3D(0, 0, 0, 4, 4, 4) mipmapLevel:0 slice:0 withBytes:in bytesPerRow:4 bytesPerImage:32]; [v getBytes:out bytesPerRow:4 bytesPerImage:16 fromRegion:MTLRegionMake3D(0, 0, 0, 4, 4, 4) mipmapLevel:0 slice:0]; for (unsigned z = 0; z < 4; z++) if (memcmp(out + z * 16, in + z * 32, 16)) { bad("3D plane %u", z); break; }
+}
+/* a lit, textured, turning scene of N cubes with depth and 4 samples: how many frames a second */
+static void t_scene(void)
+{
+    enum { SIZE = 1024, CUBES = 400, FRAMES = 60 }; struct V { float p[3], uv[2], n[3]; } v[36]; unsigned k = 0; for (unsigned f = 0; f < 6; f++) { const unsigned ax = f / 2, b = (ax + 1) % 3, c = (ax + 2) % 3; const float s = f & 1 ? 1 : -1; const float q[6][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 } }; for (unsigned i = 0; i < 6; i++, k++) { v[k].p[ax] = s; v[k].p[b] = q[i][0]; v[k].p[c] = q[i][1]; v[k].uv[0] = q[i][0] * .5f + .5f; v[k].uv[1] = q[i][1] * .5f + .5f; v[k].n[ax] = s; v[k].n[b] = v[k].n[c] = 0; } }
+    id<MTLTexture> ms = tex(MTLPixelFormatRGBA8Unorm, SIZE, 4, 1), z = tex(MTLPixelFormatDepth32Float, SIZE, 4, 1), t = tex(MTLPixelFormatRGBA8Unorm, SIZE, 1, 1), s = tex(MTLPixelFormatRGBA8Unorm, 64, 1, 7); uint32_t px[4096]; for (unsigned i = 0; i < 4096; i++) px[i] = ((i / 8 ^ i / 512) & 1) ? 0xffffffff : 0xff808080; [s replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:px bytesPerRow:256];
+    id p = pipe(@"vm", @"ft", ^(MTLRenderPipelineDescriptor *d) { d.sampleCount = 4; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor]; vd.attributes[0].format = MTLVertexFormatFloat3; vd.attributes[0].bufferIndex = 0; vd.attributes[1].format = MTLVertexFormatFloat2; vd.attributes[1].offset = 12; vd.attributes[1].bufferIndex = 0; vd.attributes[2].format = MTLVertexFormatFloat3; vd.attributes[2].offset = 20; vd.attributes[2].bufferIndex = 0; vd.layouts[0].stride = sizeof v[0]; d.vertexDescriptor = vd; });
+    MTLDepthStencilDescriptor *dd = [[[MTLDepthStencilDescriptor alloc] init] autorelease]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES; id<MTLDepthStencilState> ds = [[dev newDepthStencilStateWithDescriptor:dd] autorelease]; MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.mipFilter = MTLSamplerMipFilterLinear; id<MTLSamplerState> sm = [[dev newSamplerStateWithDescriptor:sd] autorelease]; id<MTLBuffer> vb = [[dev newBufferWithBytes:v length:sizeof v options:0] autorelease]; NEED(ms && z && t && s && p && ds && sm && vb);
+    { id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder]; [b generateMipmapsForTexture:s]; [b endEncoding]; end(cb); } const double t0 = now(); double encode = 0; id<MTLCommandBuffer> last = nil;
+    for (unsigned f = 0; f < FRAMES; f++) @autoreleasepool { const double e0 = now(); MTLRenderPassDescriptor *d = pass(ms, MTLClearColorMake(.05, .05, .1, 1)); d.colorAttachments[0].resolveTexture = t; d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; d.depthAttachment.texture = z; d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = 1; d.depthAttachment.storeAction = MTLStoreActionDontCare; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+        [e setRenderPipelineState:p]; [e setDepthStencilState:ds]; [e setCullMode:MTLCullModeBack]; [e setFrontFacingWinding:MTLWindingCounterClockwise]; [e setVertexBuffer:vb offset:0 atIndex:0]; [e setFragmentTexture:s atIndex:0]; [e setFragmentSamplerState:sm atIndex:0];
+        for (unsigned i = 0; i < CUBES; i++) { const float a = f * .05f + i, c = cosf(a), n = sinf(a), x = (i % 20) - 9.5f, y = (i / 20) - 9.5f, g = .35f; struct U u = { { g * c * .1f, g * n * n * .1f, g * n * c * .02f, 0, 0, g * c * .1f, -g * n * .02f, 0, -g * n * .1f, g * c * n * .1f, g * c * c * .02f, 0, x * .1f, y * .1f, .5f, 1 }, { .5f + .5f * sinf(i), .5f + .5f * sinf(i * 2.f), .8f, 1 } }; [e setVertexBytes:&u length:sizeof u atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:36]; }
+        [e endEncoding]; [cb commit]; encode += now() - e0; [last waitUntilCompleted]; [last release]; last = [cb retain]; }
+    [last waitUntilCompleted]; if (last.status != MTLCommandBufferStatusCompleted) bad("%s", last.error.localizedDescription.UTF8String); [last release]; const double dt = now() - t0; printf("     %u frames of %u cubes at %ux%u, 4 samples: %.1f frames/s, %.1f ms of processor time each\n", FRAMES, CUBES, SIZE, SIZE, FRAMES / dt, encode * 1000 / FRAMES);
+    unsigned lit = 0; for (unsigned i = 0; i < 1024; i++) { uint8_t c[4]; [t getBytes:c bytesPerRow:4 fromRegion:MTLRegionMake2D((i % 32) * 32 + 16, (i / 32) * 32 + 16, 1, 1) mipmapLevel:0]; lit += c[0] > 40; } if (lit < 50) bad("only %u of 1024 points show a cube", lit);
+    if (getenv("MTLTEST_RAW")) { NSMutableData *raw = [NSMutableData dataWithLength:SIZE * SIZE * 4]; [t getBytes:raw.mutableBytes bytesPerRow:SIZE * 4 fromRegion:MTLRegionMake2D(0, 0, SIZE, SIZE) mipmapLevel:0]; [raw writeToFile:@(getenv("MTLTEST_RAW")) atomically:NO]; }
+}
+
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "scene", t_scene } };
+@interface NSObject (Port)
+- (id)initWithAcceleratorPort:(io_service_t)port;
+@end
+int main(int n, char **a)
+{
+    @autoreleasepool {
+        setvbuf(stdout, NULL, _IOLBF, 0); const char *bundle = NULL; int at = 1; if (n > 2 && !strcmp(a[1], "-b")) { bundle = a[2]; at = 3; } const char *only = n > at ? a[at] : NULL;
+        if (bundle) {
+            char path[1024]; snprintf(path, sizeof path, "%s/SweetNativeMetal", bundle); if (!dlopen(path, RTLD_NOW)) { printf("%s\n", dlerror()); return 2; } Class c = objc_getClass("SweetNativeMetalDevice"); io_iterator_t it = 0; io_service_t s = 0; const char *plugin = getenv("MTLTEST_SERVICE") ?: "AGXAccelerator";
+            IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(plugin), &it); if (it) s = IOIteratorNext(it); if (!c || !s) { printf("class %p, service %s %x\n", (void *)c, plugin, s); return 2; } dev = [[c alloc] initWithAcceleratorPort:s];
+        } else dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { puts("no device"); return 2; } printf("device %s, Apple2 %d Apple3 %d Apple4 %d Apple5 %d\n", dev.name.UTF8String, [dev supportsFamily:MTLGPUFamilyApple2], [dev supportsFamily:MTLGPUFamilyApple3], [dev supportsFamily:MTLGPUFamilyApple4], [dev supportsFamily:MTLGPUFamilyApple5]);
+        queue = [dev newCommandQueue]; NSError *e = nil; const double t0 = now(); lib = [dev newLibraryWithSource:source options:nil error:&e]; printf("shader text %s in %.0f ms%s%s\n", lib ? "compiled" : "NOT compiled", (now() - t0) * 1000, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); if (!queue || !lib) return 2;
+        for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) @autoreleasepool { if (only && strcmp(only, tests[i].name)) continue; test = tests[i].name; const unsigned f0 = failed; tests[i].run(); if (failed == f0) { passed++; printf("ok   %s\n", test); } }
+        printf("%u passed, %u failures\n", passed, failed); return failed != 0;
+    }
+}

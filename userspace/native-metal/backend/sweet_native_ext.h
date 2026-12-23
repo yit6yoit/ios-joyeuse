@@ -37,7 +37,7 @@ int rwa_command_poll(struct rwa_device *, uint64_t, bool, char *, size_t);
 /* 26c: levels/layers (may be NULL = level 0, layer 0) are the colour attachments' MTLRenderPass level/slice */
 int rwa_clear(struct rwa_device *, struct rwa_texture *const *, unsigned, unsigned,
               const float [8][4], struct rwa_texture *, const float *, const unsigned *,
-              const unsigned *levels, const unsigned *layers, char *, size_t);
+              const unsigned *levels, const unsigned *layers, unsigned depth_level, unsigned depth_layer, char *, size_t);
 /* MTLLoadActionDontCare / MTLStoreActionDontCare: the contents of these colour targets are not needed (from here on
  * until something writes them), so the tile memory is neither filled from nor written back to them. Whole
  * one-level one-layer textures only; others are left alone. Always succeeds. */
@@ -56,6 +56,26 @@ int rwa_fill_buffer(struct rwa_device *, struct rwa_buffer *, size_t offset, siz
  * shares the parent's resource (a reference of its own). NULL and a sentence when the range is outside. */
 struct rwa_texture *rwa_texture_view(struct rwa_texture *parent, unsigned first_level, unsigned levels,
                                      unsigned first_layer, unsigned layers, char *, size_t);
+/* 3D: a view with a pixel format, a type and a channel order of its own. format/type 0 = the parent's; swizzle
+ * holds MTLTextureSwizzle values or is NULL. */
+struct rwa_texture *rwa_texture_view_as(struct rwa_texture *parent, unsigned pixel_format, unsigned type, bool has_type,
+                                        unsigned first_level, unsigned levels, unsigned first_layer, unsigned layers,
+                                        const uint8_t swizzle[4], char *, size_t);
+/* MTLStoreActionMultisampleResolve and friends: the samples of src become one value per texel of dst. */
+int rwa_resolve(struct rwa_device *, struct rwa_texture *src, unsigned src_layer, struct rwa_texture *dst,
+                unsigned dst_level, unsigned dst_layer, char *, size_t);
+/* -copyFromBuffer:...toTexture: and back. aspect 0 = the whole texel, 1 = depth, 2 = stencil of a combined format. */
+struct rwa_buffer_image {
+   struct rwa_buffer *buffer; size_t offset, row_bytes, image_bytes;
+   struct rwa_texture *texture; unsigned slice, level, origin[3], size[3], aspect;
+};
+int rwa_copy_buffer_image(struct rwa_device *, const struct rwa_buffer_image *, bool to_texture, char *, size_t);
+/* Visibility results: begin counts the samples that pass from here on; end stores the count (64 bits). */
+int rwa_visibility_begin(struct rwa_device *, char *, size_t);
+int rwa_visibility_end(struct rwa_device *, struct rwa_buffer *, size_t offset, char *, size_t);
+/* The contents of a buffer at this point of the commands (indirect dispatch arguments). */
+int rwa_buffer_peek(struct rwa_device *, struct rwa_buffer *, size_t offset, size_t size, void *, char *, size_t);
+bool rwa_pixel_format_usable(struct rwa_device *, unsigned pixel_format, unsigned samples, bool render, bool write);
 unsigned rwa_texture_levels(const struct rwa_texture *);
 unsigned rwa_texture_slices(const struct rwa_texture *);
 #ifdef __cplusplus

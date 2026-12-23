@@ -109,6 +109,22 @@ int rwa_render_draw(struct rwa_render *render,const struct rwa_draw *draw,char *
 {
    uint64_t began=native_now_ns();
    render->device->native_buffer_writes=false;
+   struct rwa_draw direct;
+   if(draw->native_indirect) {
+      uint32_t a[5]={0};
+      const unsigned words=draw->index_buffer?5:4;
+      if(!native_peek(render->device,draw->native_indirect,draw->native_indirect_offset,words*4,a)) {
+         say(why,n,"the arguments of an indirect draw lie outside their buffer");return -1;
+      }
+      direct=*draw;direct.native_indirect=NULL;
+      direct.vertex_count=a[0];direct.instance_count=a[1];
+      if(!a[0] || !a[1])return 0;
+      if(draw->index_buffer) {
+         direct.index_buffer_offset+=(size_t)a[2]*(draw->index_type?4:2);
+         direct.base_vertex=(int)a[3];direct.base_instance=a[4];
+      } else {direct.vertex_start=a[2];direct.base_instance=a[3];}
+      draw=&direct;
+   }
    int result=native_render_draw(render,draw,why,n);
    if(render->device->native_buffer_writes)
       native_invalidate_constants(render->device);
@@ -256,14 +272,14 @@ void rwa_discard(struct rwa_device *d,struct rwa_texture *const *color,unsigned 
 }
 int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned count,unsigned mask,
                const float values[8][4],struct rwa_texture *depth,const float *z,const unsigned *s,
-               const unsigned *levels,const unsigned *layers,char *why,size_t n)
+               const unsigned *levels,const unsigned *layers,unsigned zlevel,unsigned zlayer,char *why,size_t n)
 {
    if(!d || d->lost || count>8 || (mask>>count)){say(why,n,"invalid clear attachments");return -1;}
    for(unsigned i=0;i<count;i++)if(mask&(1u<<i)) {
       if(!color || !color[i]){say(why,n,"clear attachment %u is missing",i);return -1;}
       struct pipe_resource *res=color[i]->res;
-      if(!(res->bind&PIPE_BIND_RENDER_TARGET) || util_format_is_pure_integer(res->format)) {
-         say(why,n,"interface: clear requires a floating-point or normalized render target");return -1;
+      if(!(res->bind&PIPE_BIND_RENDER_TARGET)) {
+         say(why,n,"clear attachment %u is not a render target",i);return -1;
       }
       const unsigned lv=levels?levels[i]:0,ly=layers?layers[i]:0,alv=lv+color[i]->native_base_level;
       if(alv>res->last_level){say(why,n,"clear attachment %u level %u is beyond its %u levels",i,alv,res->last_level+1);return -1;}
@@ -271,6 +287,9 @@ int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned cou
       if(!surface){say(why,n,"failed to create clear surface");return -1;}
       union pipe_color_union value;
       memcpy(value.f,values[i],sizeof(value.f));
+      const enum pipe_format cf=native_view_format(color[i]);
+      if(util_format_is_pure_uint(cf))for(unsigned c=0;c<4;c++)value.ui[c]=values[i][c]>0?(uint32_t)values[i][c]:0;
+      else if(util_format_is_pure_sint(cf))for(unsigned c=0;c<4;c++)value.i[c]=(int32_t)values[i][c];
       d->pipe->clear_render_target(d->pipe,surface,&value,0,0,u_minify(res->width0,alv),u_minify(res->height0,alv),false);
       pipe_surface_reference(&surface,NULL);
    }
@@ -281,9 +300,11 @@ int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned cou
       if((z&&!format_has_depth(res->format)) || (s&&!format_has_stencil(res->format))) {
          say(why,n,"depth/stencil clear aspect absent from format");return -1;
       }
-      struct pipe_surface *surface=native_render_surface(depth);
+      if(zlevel+depth->native_base_level>res->last_level){say(why,n,"clear of depth level %u of %u",zlevel,res->last_level+1);return -1;}
+      struct pipe_surface *surface=zlevel||zlayer?native_render_surface_at(depth,zlevel,zlayer):native_render_surface(depth);
       if(!surface){say(why,n,"failed to create depth clear surface");return -1;}
-      d->pipe->clear_depth_stencil(d->pipe,surface,flags,z?*z:0,s?*s:0,0,0,res->width0,res->height0,false);
+      d->pipe->clear_depth_stencil(d->pipe,surface,flags,z?*z:0,s?*s:0,0,0,u_minify(res->width0,zlevel+depth->native_base_level),
+                                   u_minify(res->height0,zlevel+depth->native_base_level),false);
       pipe_surface_reference(&surface,NULL);
    }
    return d->in_command?0:finish_or_say_why(d,true,"clear",why,n);
@@ -384,6 +405,168 @@ int rwa_fill_buffer(struct rwa_device *d,struct rwa_buffer *buf,size_t off,size_
    d->pipe->clear_buffer(d->pipe,buf->res,(unsigned)off,(unsigned)size,&value,1);
    native_invalidate_constants(d);d->native_buffer_writes=true;
    return d->in_command?0:finish_or_say_why(d,true,"buffer fill",why,n);
+}
+
+int rwa_resolve(struct rwa_device *d,struct rwa_texture *src,unsigned src_layer,struct rwa_texture *dst,unsigned dst_level,
+                unsigned dst_layer,char *why,size_t n)
+{
+   if(!d || d->lost || !src || !dst || !src->res || !dst->res){say(why,n,"resolve: invalid textures");return -1;}
+   struct pipe_resource *s=src->res,*t=dst->res;
+   dst_level+=dst->native_base_level;dst_layer+=dst->native_base_layer;src_layer+=src->native_base_layer;
+   if(dst_level>t->last_level){say(why,n,"resolve: level %u of %u",dst_level,t->last_level+1);return -1;}
+   const unsigned w=MIN2(s->width0,u_minify(t->width0,dst_level)),h=MIN2(s->height0,u_minify(t->height0,dst_level));
+   const bool zs=format_is_depth_stencil(s->format);
+   struct pipe_blit_info b;memset(&b,0,sizeof b);
+   b.src.resource=s;b.src.level=0;b.src.format=native_view_format(src);native_box(&b.src.box,0,0,src_layer,w,h,1);
+   b.dst.resource=t;b.dst.level=dst_level;b.dst.format=native_view_format(dst);native_box(&b.dst.box,0,0,dst_layer,w,h,1);
+   b.mask=zs?util_format_get_mask(s->format)&util_format_get_mask(t->format):PIPE_MASK_RGBA;
+   b.filter=PIPE_TEX_FILTER_NEAREST;
+   d->pipe->blit(d->pipe,&b);
+   static unsigned told;
+   if(told++<6)fprintf(stderr,"SweetNativeMetal: resolve %ux%u %u samples %s -> %s level %u slice %u\n",w,h,s->nr_samples,
+                       util_format_short_name(s->format),util_format_short_name(t->format),dst_level,dst_layer);
+   return d->in_command?0:finish_or_say_why(d,true,"resolve",why,n);
+}
+int rwa_copy_buffer_image(struct rwa_device *d,const struct rwa_buffer_image *c,bool to_texture,char *why,size_t n)
+{
+   if(!d || d->lost || !c->buffer || !c->texture || !c->texture->res){say(why,n,"blit: invalid buffer/texture copy");return -1;}
+   if(!c->size[0] || !c->size[1] || !c->size[2])return 0;
+   struct pipe_resource *res=c->texture->res;
+   if(res->nr_samples>1){say(why,n,"blit: a multisample texture has no buffer copy");return -1;}
+   struct pipe_box box;
+   const unsigned level=c->level+c->texture->native_base_level;
+   if(level>res->last_level){say(why,n,"blit: level %u of %u",level,res->last_level+1);return -1;}
+   const bool volume=res->target==PIPE_TEXTURE_3D,line=res->target==PIPE_TEXTURE_1D_ARRAY;
+   const unsigned slice=c->slice+c->texture->native_base_layer;
+   const unsigned lw=u_minify(res->width0,level),lh=u_minify(res->height0,level);
+   /* Metal takes a region up to the block-aligned size of the level */
+   unsigned w=c->size[0],h=c->size[1];
+   if(c->origin[0]>=lw || c->origin[1]>=lh || (volume?c->origin[2]+c->size[2]>u_minify(res->depth0,level)
+                                                     :slice+c->size[2]>res->array_size)) {
+      say(why,n,"blit: region at %u,%u,%u of a %ux%u level",c->origin[0],c->origin[1],c->origin[2],lw,lh);return -1;
+   }
+   w=MIN2(w,lw-c->origin[0]);h=MIN2(h,lh-c->origin[1]);
+   native_box(&box,c->origin[0],line?slice:c->origin[1],volume?c->origin[2]:line?0:slice,w,h,c->size[2]);
+   const enum pipe_format f=res->format;
+   const bool combined=format_has_depth(f)&&format_has_stencil(f);
+   const unsigned texel=combined?(c->aspect==2?1:4):util_format_get_blocksize(f);
+   const size_t line_bytes=combined?(size_t)w*texel:util_format_get_stride(f,w);
+   const unsigned rows=combined?h:util_format_get_nblocksy(f,h);
+   const size_t row=c->row_bytes?c->row_bytes:line_bytes,image=c->image_bytes?c->image_bytes:row*rows;
+   const size_t need=(size_t)(c->size[2]-1)*image+(size_t)(rows-1)*row+line_bytes;
+   if(c->offset>c->buffer->size || need>c->buffer->size-c->offset) {
+      say(why,n,"blit: %zu bytes at %zu of a buffer of %zu",need,c->offset,c->buffer->size);return -1;
+   }
+   struct pipe_box bb;native_box(&bb,(int)c->offset,0,0,(int)need,1,1);
+   struct pipe_transfer *bx=NULL,*tx=NULL;
+   uint8_t *bm=d->pipe->buffer_map(d->pipe,c->buffer->res,0,to_texture?PIPE_MAP_READ:PIPE_MAP_WRITE,&bb,&bx);
+   if(!bm){say(why,n,"blit: the buffer would not map");return -1;}
+   int rc=0;
+   if(to_texture && !combined) {
+      d->pipe->texture_subdata(d->pipe,res,level,PIPE_MAP_WRITE,&box,bm,row,image);
+   } else {
+      uint8_t *tm=d->pipe->texture_map(d->pipe,res,level,to_texture?PIPE_MAP_READ_WRITE:PIPE_MAP_READ,&box,&tx);
+      if(!tm){say(why,n,"blit: the texture would not map");rc=-1;}
+      else {
+         for(unsigned z=0;z<c->size[2];z++)for(unsigned y=0;y<rows;y++) {
+            uint8_t *bp=bm+z*image+(size_t)y*row,*tp=tm+(size_t)z*tx->layer_stride+(size_t)y*tx->stride;
+            if(!combined)memcpy(bp,tp,line_bytes);
+            else for(unsigned i=0;i<w;i++) {   /* Z32_FLOAT_S8X24: float, then the stencil byte */
+               uint8_t *t=tp+(size_t)i*8+(c->aspect==2?4:0);
+               if(to_texture)memcpy(t,bp+(size_t)i*texel,texel);else memcpy(bp+(size_t)i*texel,t,texel);
+            }
+         }
+         d->pipe->texture_unmap(d->pipe,tx);
+      }
+   }
+   d->pipe->buffer_unmap(d->pipe,bx);
+   if(!to_texture){native_invalidate_constants(d);d->native_buffer_writes=true;}
+   static unsigned told;
+   if(told++<8)fprintf(stderr,"SweetNativeMetal: blit buffer %s texture %ux%ux%u level %u slice %u %s\n",to_texture?"->":"<-",
+                       w,h,c->size[2],c->level,c->slice,util_format_short_name(f));
+   if(rc)return rc;
+   return d->in_command?0:finish_or_say_why(d,true,"buffer/texture copy",why,n);
+}
+int rwa_visibility_begin(struct rwa_device *d,char *why,size_t n)
+{
+   if(!d || d->lost)return -1;
+   if(d->native_query){d->pipe->end_query(d->pipe,d->native_query);d->pipe->destroy_query(d->pipe,d->native_query);d->native_query=NULL;}
+   d->native_query=d->pipe->create_query(d->pipe,PIPE_QUERY_OCCLUSION_COUNTER,0);
+   if(!d->native_query || !d->pipe->begin_query(d->pipe,d->native_query)) {
+      say(why,n,"no occlusion query");return -1;
+   }
+   return 0;
+}
+int rwa_visibility_end(struct rwa_device *d,struct rwa_buffer *b,size_t offset,char *why,size_t n)
+{
+   if(!d || !d->native_query)return 0;
+   struct pipe_query *q=d->native_query;d->native_query=NULL;
+   d->pipe->end_query(d->pipe,q);
+   int rc=0;
+   if(b && offset<=b->size && b->size-offset>=8) {
+      if(d->pipe->get_query_result_resource && !d->software) {
+         d->pipe->get_query_result_resource(d->pipe,q,0,PIPE_QUERY_TYPE_U64,0,b->res,(unsigned)offset);
+         d->native_buffer_writes=true;native_invalidate_constants(d);
+      } else {
+         union pipe_query_result r;memset(&r,0,sizeof r);
+         d->pipe->get_query_result(d->pipe,q,true,&r);
+         memcpy((char *)b->map+offset,&r.u64,8);
+      }
+   } else {say(why,n,"a visibility result at %zu of a buffer of %zu bytes",offset,b?b->size:0);rc=-1;}
+   d->pipe->destroy_query(d->pipe,q);
+   return rc;
+}
+int rwa_buffer_peek(struct rwa_device *d,struct rwa_buffer *b,size_t offset,size_t size,void *out,char *why,size_t n)
+{
+   if(d && !d->lost && native_peek(d,b,offset,size,out))return 0;
+   say(why,n,"%zu bytes at %zu lie outside their buffer",size,offset);return -1;
+}
+bool rwa_pixel_format_usable(struct rwa_device *d,unsigned f,unsigned samples,bool render,bool write)
+{
+   const struct rwa_pixel_format *p=pixel_format(f);
+   if(!p)return false;
+   const bool zs=format_is_depth_stencil(p->pipe);
+   const unsigned q=samples>1?samples:0;
+   return d->screen->is_format_supported(d->screen,p->pipe,PIPE_TEXTURE_2D,q,q,
+      (render?(zs?PIPE_BIND_DEPTH_STENCIL:PIPE_BIND_RENDER_TARGET):0)|(write?PIPE_BIND_SHADER_IMAGE:0)|PIPE_BIND_SAMPLER_VIEW);
+}
+
+struct rwa_texture *rwa_texture_view_as(struct rwa_texture *p,unsigned pixel_format_mtl,unsigned type,bool has_type,
+                                        unsigned first_level,unsigned levels,unsigned first_layer,unsigned layers,
+                                        const uint8_t swizzle[4],char *why,size_t n)
+{
+   const struct rwa_pixel_format *f=NULL;
+   if(pixel_format_mtl && p && pixel_format_mtl!=p->shape.pixel_format) {
+      f=pixel_format(pixel_format_mtl);
+      if(!f){say(why,n,"view: pixel format %u is %s",pixel_format_mtl,pixel_format_refusal(pixel_format_mtl));return NULL;}
+      const enum pipe_format from=native_view_format(p);
+      const bool aspect=from==PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
+         (f->pipe==PIPE_FORMAT_X32_S8X24_UINT || f->pipe==PIPE_FORMAT_Z32_FLOAT);
+      if(!aspect && util_format_get_blocksizebits(f->pipe)!=util_format_get_blocksizebits(from)) {
+         say(why,n,"view: %s over %s, which has texels of another size",f->name,p->format_name);return NULL;
+      }
+   }
+   struct rwa_texture *v=rwa_texture_view(p,first_level,levels,first_layer,layers,why,n);
+   if(!v)return NULL;
+   if(f) {
+      v->native_format=f->pipe==PIPE_FORMAT_Z32_FLOAT&&v->res->format!=PIPE_FORMAT_Z32_FLOAT?v->res->format:f->pipe;
+      v->format_name=f->name;v->shape.pixel_format=pixel_format_mtl;
+   }
+   if(has_type) {
+      v->shape.type=type;
+      if(type==RWA_TYPE_CUBE || type==RWA_TYPE_CUBE_ARRAY)v->shape.array_length=MAX2(layers/6,1);
+      if(type==RWA_TYPE_2D || type==RWA_TYPE_1D){v->native_layers=1;v->layers=1;v->shape.array_length=1;}
+   }
+   if(swizzle) {
+      static const uint8_t map[6]={PIPE_SWIZZLE_0,PIPE_SWIZZLE_1,PIPE_SWIZZLE_X,PIPE_SWIZZLE_Y,PIPE_SWIZZLE_Z,PIPE_SWIZZLE_W};
+      uint8_t old[4];memcpy(old,v->native_swizzle,4);const bool had=v->native_swizzled;
+      for(unsigned i=0;i<4;i++) {
+         uint8_t s=swizzle[i]<6?map[swizzle[i]]:PIPE_SWIZZLE_X+i;
+         v->native_swizzle[i]=s<=PIPE_SWIZZLE_W&&had?old[s]:s;
+      }
+      v->native_swizzled=true;
+   }
+   return v;
 }
 
 struct rwa_texture *rwa_texture_view(struct rwa_texture *p,unsigned first_level,unsigned levels,unsigned first_layer,

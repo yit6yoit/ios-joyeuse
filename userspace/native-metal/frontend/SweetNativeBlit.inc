@@ -98,38 +98,45 @@
 	work->blitDstOffset = range.location; work->blitBytes = range.length; work->blitValue = value;
 	[self nativeRecord:work];
 }
-/* Buffer <-> texture copies are not implemented yet: said once each, the command buffer goes on. */
-- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
-            sourceSize:(MTLSize)size toTexture:(id)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)dorg
+/* MTLBlitOption: 1 = the depth, 2 = the stencil of a combined format */
+- (void)nativeCopy:(unsigned)kind buffer:(id)buffer offset:(NSUInteger)o row:(NSUInteger)bpr image:(NSUInteger)bpi texture:(id)t slice:(NSUInteger)s
+             level:(NSUInteger)l origin:(MTLOrigin)org size:(MTLSize)size options:(NSUInteger)options
 {
-	(void)src; (void)so; (void)bpr; (void)bpi; (void)size; (void)dst; (void)ds; (void)dl; (void)dorg;
-	static unsigned told; if (told++ < 4) rw_print("blit: buffer -> texture copy is not implemented (dropped)\n");
+	if (buffer == nil || t == nil || size.width == 0 || size.height == 0 || size.depth == 0) return;
+	SweetNativeMetalWork *work = [SweetNativeMetalWork new];
+	work->nativeBlit = kind; work->color[0] = buffer; work->color[1] = t;
+	work->blitSrcOffset = o; work->blitRowBytes = bpr; work->blitImageBytes = bpi; work->blitDstSlice = (unsigned)s; work->blitDstLevel = (unsigned)l;
+	work->blitDstOrigin[0] = (unsigned)org.x; work->blitDstOrigin[1] = (unsigned)org.y; work->blitDstOrigin[2] = (unsigned)org.z;
+	work->blitSize[0] = (unsigned)size.width; work->blitSize[1] = (unsigned)size.height; work->blitSize[2] = (unsigned)size.depth;
+	work->blitAspect = options & 1 ? 1 : options & 2 ? 2 : 0;
+	[self nativeRecord:work];
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
             sourceSize:(MTLSize)size toTexture:(id)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
      destinationOrigin:(MTLOrigin)dorg options:(NSUInteger)options
 {
-	(void)options;
-	[self copyFromBuffer:src sourceOffset:so sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:size toTexture:dst
-	    destinationSlice:ds destinationLevel:dl destinationOrigin:dorg];
+	[self nativeCopy:5 buffer:src offset:so row:bpr image:bpi texture:dst slice:ds level:dl origin:dorg size:size options:options];
 }
-- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
-             sourceSize:(MTLSize)size toBuffer:(id)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
-destinationBytesPerImage:(NSUInteger)bpi
+- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
+            sourceSize:(MTLSize)size toTexture:(id)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+     destinationOrigin:(MTLOrigin)dorg
 {
-	(void)src; (void)ss; (void)sl; (void)so; (void)size; (void)dst; (void)dof; (void)bpr; (void)bpi;
-	static unsigned told; if (told++ < 4) rw_print("blit: texture -> buffer copy is not implemented (dropped)\n");
+	[self nativeCopy:5 buffer:src offset:so row:bpr image:bpi texture:dst slice:ds level:dl origin:dorg size:size options:0];
 }
 - (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
              sourceSize:(MTLSize)size toBuffer:(id)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
 destinationBytesPerImage:(NSUInteger)bpi options:(NSUInteger)options
 {
-	(void)options;
-	[self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:size toBuffer:dst destinationOffset:dof
-	   destinationBytesPerRow:bpr destinationBytesPerImage:bpi];
+	[self nativeCopy:6 buffer:dst offset:dof row:bpr image:bpi texture:src slice:ss level:sl origin:so size:size options:options];
+}
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
+             sourceSize:(MTLSize)size toBuffer:(id)dst destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)bpr
+destinationBytesPerImage:(NSUInteger)bpi
+{
+	[self nativeCopy:6 buffer:dst offset:dof row:bpr image:bpi texture:src slice:ss level:sl origin:so size:size options:0];
 }
 @end
+#include "SweetNative3DParallelImpl.inc"
 static id native_blit_encoder_new(id commandBuffer)
 {
 	SweetNativeMetalBlitEncoder *e = [[SweetNativeMetalBlitEncoder alloc] init];
