@@ -143,12 +143,60 @@ static void sweet_install_fallbacks(void)
 	    covered, count);
 }
 
+/*
+ * Landscape. When backboardd tells CoreAnimation that the display lies sideways, CA::OGL::MetalContext::get_surface
+ * asks the GPU to turn the picture while it is written: a texture with width and height swapped and -setRotation:3
+ * on the ordinary portrait surface. Only Apple's tile hardware can do that. Our driver refused such a target
+ * ("IOSurface texture must match a single 2D plane"), so the display stayed on the last upright frame for as long as
+ * iOS was in landscape. The orientation is only a hint: with "portrait" CoreAnimation turns the layers itself and
+ * draws into the portrait surface as usual. So it always gets the upright value, and whoever asks for the
+ * orientation gets the one that was set.
+ */
+#include <objc/message.h>
+static IMP sweet_ca_set_orientation, sweet_ca_orientation;
+static const char sweet_orientation_key;
+
+static void sweet_set_orientation(id self, SEL _cmd, NSString *want)
+{
+	objc_setAssociatedObject(self, &sweet_orientation_key, want, OBJC_ASSOCIATION_COPY);
+	NSString *give = want;
+	if ([want isEqualToString:@"landscapeLeft"] || [want isEqualToString:@"landscapeRight"]) give = @"portrait";
+	static unsigned told;
+	if (told++ < 8)
+		fprintf(stderr, "SweetNativeMetal[%s %d]: display orientation %s, CoreAnimation gets %s\n", getprogname(), getpid(),
+		    want ? [want UTF8String] : "(nil)", give ? [give UTF8String] : "(nil)");
+	((void (*)(id, SEL, NSString *))sweet_ca_set_orientation)(self, _cmd, give);
+}
+
+static NSString *sweet_orientation(id self, SEL _cmd)
+{
+	NSString *set = objc_getAssociatedObject(self, &sweet_orientation_key);
+	return set ? set : ((NSString *(*)(id, SEL))sweet_ca_orientation)(self, _cmd);
+}
+
+static void sweet_install_orientation(void)
+{
+	if (strcmp(getprogname(), "backboardd")) return;
+	Class c = objc_getClass("CAWindowServerDisplay");
+	Method set = c ? class_getInstanceMethod(c, sel_registerName("setOrientation:")) : NULL;
+	Method get = c ? class_getInstanceMethod(c, sel_registerName("orientation")) : NULL;
+	if (!set || !get) {
+		fprintf(stderr, "SweetNativeMetal: CAWindowServerDisplay orientation not found; landscape will not be drawn\n");
+		return;
+	}
+	sweet_ca_orientation = method_getImplementation(get);
+	sweet_ca_set_orientation = method_getImplementation(set);
+	method_setImplementation(get, (IMP)sweet_orientation);
+	method_setImplementation(set, (IMP)sweet_set_orientation);
+}
+
 @interface SweetMTLArchitectureInstaller : NSObject
 @end
 
 @implementation SweetMTLArchitectureInstaller
 + (void)load
 {
+	sweet_install_orientation();
 	Class device = objc_getClass("SweetNativeMetalDevice");
 	SEL sel = sel_registerName("targetDeviceArchitecture");
 	if (device == Nil) {
