@@ -1,0 +1,912 @@
+From: ios-joyeuse
+Subject: [PATCH] the GPU for apps, not only for the compositor (joyeuse 0129)
+
+Only backboardd and AegirPoster could open the GPU, so no app, no WebGL page and
+no 3D wallpaper ever had one.
+
+- kern.sweet_gpu_apps / kern.sweet_gpu_names say who gets it: the listed programs
+  (Safari's GPU process, the 3D wallpapers) and installed apps; can be changed
+  while the phone runs, and with boot arguments.
+- 3 GiB of GPU addresses instead of 2, handed out as windows of up to 512 MiB; when
+  they run out, the app that has been in the background longest is ended.
+- An access to an address nothing is mapped at is reported and the GPU goes on, as in
+  Linux's msm driver. It used to cost the whole screen the GPU until the next start.
+- An app has at most 3 jobs waiting, and leaves records and job slots for the
+  compositor. Its end no longer holds the GPU lock while its objects are freed.
+- A job counts as stuck only when none has ended for 8 s.
+- Objects are found by index instead of by scanning, and the whole page table is
+  proved every 1024th change instead of every 64th.
+- The USB file service can read and set kernel settings (SYSCTL).
+
+diff --git a/bsd/dev/sweet_files.c b/bsd/dev/sweet_files.c
+index 0788ff1..70a085f 100644
+--- a/bsd/dev/sweet_files.c
++++ b/bsd/dev/sweet_files.c
+@@ -35,12 +35,15 @@
+ #include <sys/kpi_socket.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
++#include <sys/sysctl.h>
+ #include <netinet/in.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/libkern.h>
+ #include <pexpert/pexpert.h>
+ 
++extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++
+ extern int sweet_vfs_mkdir(const char *path, int mode);
+ extern int sweet_vfs_symlink(const char *target, const char *link);
+ extern int sweet_vfs_unlink(const char *path);
+@@ -269,6 +272,26 @@ sf_handle(socket_t so)
+ 		printf("SWEET FILES: GET %s -> %d\n", line + 4, err);
+ 		return;
+ 	}
++	if (!strncmp(line, "SYSCTL ", 7)) {
++		/* SYSCTL NAME: its raw value; SYSCTL NAME =TEXT or SYSCTL NAME NUMBER sets it */
++		char *name = line + 7, *value = strchr(name, ' ');
++		size_t len = SF_BUF;
++		if (value) {
++			*value++ = 0;
++			int number = (int)strtol(value, NULL, 0);
++			err = *value == '=' ? kernel_sysctlbyname(name, NULL, NULL, value + 1, strlen(value + 1)) :
++			    kernel_sysctlbyname(name, NULL, NULL, &number, sizeof(number));
++			printf("SWEET FILES: SYSCTL %s = %s -> %d\n", name, value, err);
++			sf_reply(so, err, 0, false);
++			return;
++		}
++		err = kernel_sysctlbyname(name, sf_buf, &len, NULL, 0);
++		sf_reply(so, err, err ? 0 : len, true);
++		if (!err) {
++			(void)sf_send(so, sf_buf, len);
++		}
++		return;
++	}
+ 	if (!strcmp(line, "SYNC")) {
+ 		/* flush written files before a forced reboot (0168) */
+ 		int32_t rv = 0;
+diff --git a/iokit/Kernel/arm/SweetNativeAdreno.cpp b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+index 109fa6f..c3372d1 100644
+--- a/iokit/Kernel/arm/SweetNativeAdreno.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+@@ -25,11 +25,37 @@ static uint32_t reg_read(volatile unsigned char *base, unsigned offset)
+  __asm__ volatile("dmb oshld" ::: "memory");
+  return value;
+ }
++extern "C" uint32_t sweet_native_adreno_forgive(uint32_t fsr);   /* SweetNativeAdrenoVM.cpp */
++extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome);
++/* A core register that the GMU's fence may hold back: write again until it went through. */
++static bool core_write(unsigned offset,uint32_t value)
++{
++ for(unsigned us=0;us<1000;us+=10) {
++  __asm__ volatile("dmb oshst" ::: "memory");
++  *reinterpret_cast<volatile uint32_t *>(board.core+offset)=value;
++  __asm__ volatile("dsb sy" ::: "memory");
++  const uint32_t status=reg_read(board.gmu,A618_GMU_AHB_FENCE_STATUS);
++  if(status==UINT32_MAX)return false;
++  if(!(status&1))return true;
++  IODelay(10);
++ }
++ return false;
++}
++/* joyeuse: UCHE_OOB_ACCESS and UCHE_TRAP_INTR: a shader used an address past the end of the GPU's range. The access is dropped; Linux
++ * reports it and goes on. Clears them (RBBM_INT_CLEAR_CMD) and returns the interrupts that are left. */
++static uint32_t forgive_core(uint32_t global)
++{
++ constexpr uint32_t Forgivable=(1u<<24)|(1u<<25);
++ if(!board.mounted || global==UINT32_MAX || !(global&Forgivable))return global;
++ if(!core_write(0x037*4,global&Forgivable))return global;
++ sweet_native_adreno_bad_access(UINT64_MAX,global&Forgivable,0);
++ return reg_read(board.core,0x804);
++}
+ static bool faulted()
+ {
+  const uint32_t irq=reg_read(board.core,0x208c), hw=reg_read(board.core,0x2084);
+- const uint32_t fsr=reg_read(board.smmu,0x8058), gmu=reg_read(board.gmu,0x14648);
+- const uint32_t global=reg_read(board.core,0x804);
++ const uint32_t fsr=sweet_native_adreno_forgive(reg_read(board.smmu,0x8058)), gmu=reg_read(board.gmu,0x14648);
++ const uint32_t global=forgive_core(reg_read(board.core,0x804));
+  const uint32_t errors=(1u<<1)|(1u<<7)|(1u<<9)|(1u<<23)|(1u<<24)|(1u<<25);
+  return global==UINT32_MAX || (global&errors) || irq==UINT32_MAX || (irq&0xf7u) || hw || fsr==UINT32_MAX ||
+      (fsr&0xc00001feu) || gmu==UINT32_MAX || (gmu&(1u<<23));
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 8a6e7bc..ae7b7d5 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -17,6 +17,8 @@
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ #include <sys/signal.h>
++#include <sys/sysctl.h>
++#include <sys/vnode.h>
+ #include "unixnu/NativeAdrenoUserClient.h"
+ extern "C" int sweet_gpu_missed;       /* IOUserClient.cpp */
+ extern "C" void proc_selfname(char *,int);
+@@ -29,7 +31,27 @@ extern "C" volatile uint64_t native_adreno_import_sync_below;
+ extern "C" void sweet_native_adreno_fault_report(const char *why);
+ extern "C" volatile uint32_t native_adreno_pool_stats[8];
+ extern "C" int sweet_panic_restart_armed(void);   // SweetPower.cpp
++extern "C" vnode_t proc_getexecutablevnode(proc_t);
++extern "C" boolean_t task_is_app_suspended(task_t);
++/* joyeuse: who gets the GPU besides backboardd (that was AegirPoster alone, so no app, no WebGL and no 3D wallpaper had one).
++ * kern.sweet_gpu_apps (boot-arg sweetgpuapps): 0 only the names of the list, 1 also apps, 2 every program.
++ * kern.sweet_gpu_names (boot-arg sweetgpunames): program names with commas between them; -NAME keeps a program without a GPU.
++ * An app is a program of an installed .app; its extensions (widgets) count as other programs.
++ * All programs share one GPU address space: each gets a window of it that the kernel maps its buffers in, but the GPU itself does not
++ * stop a shader with a made-up address from reaching another program's buffers.
++ * kern.sweet_gpu_app_jobs: jobs one of them may have waiting, so that the screen waits for at most that many. */
++extern "C" {
++int sweet_gpu_apps=1,sweet_gpu_app_jobs=3,sweet_gpu_bad_accesses=0;
++char sweet_gpu_names[512]="AegirPoster,com.apple.WebKit.GPU,PridePosterExtension,ExtragalacticPoster,mtltest,air_3d_test";
++}
++SYSCTL_DECL(_kern);
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_apps, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_apps, 0, "who gets the GPU");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_app_jobs, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_app_jobs, 0, "GPU jobs an app may have waiting");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_bad_accesses, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gpu_bad_accesses, 0, "GPU accesses to unmapped addresses");
++SYSCTL_STRING(_kern, OID_AUTO, sweet_gpu_names, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_gpu_names, sizeof(sweet_gpu_names), "programs with a GPU");
++class AGXDeviceUserClient;
+ namespace {
++enum : unsigned {MaxSlots=16};
+ struct Backend {
+  NativeAdrenoVm *vm=nullptr;
+  NativeAdrenoSubmit *submit=nullptr;
+@@ -47,21 +69,51 @@ struct Backend {
+  bool free_drains=false;   // sweetfreedrain=1: freeing any object waits for the whole GPU, as before v26
+  bool legacy_jobs=false;   // a job that holds only its IBs was submitted: frees must drain
+  bool wait_unlocked=true;   // sweetwaitlock=1: WaitFence spins with the lock held, as before 0144
+- /* Slot 0 is backboardd's original window. Extra slots are separate 256 MiB
+-  * windows of the same 2 GiB arena above it, each with its own queue range
+- * (joyeuse: from 0x80000000; the kernel's SQE, ring and fence live at 0x70000000),
+-  * so one client's IOVAs can never collide with another's. */
+- bool slot_open[4]={false,false,false,false};
+- unsigned extra_slots=3;
++ /* Slot 0 is backboardd's original window. Every other client has a slot (its own queue range) and a window of the
++  * same arena that no other client's overlaps. */
++ AGXDeviceUserClient *slot[MaxSlots]={};
++ unsigned extra_slots=MaxSlots-1;
++ /* joyeuse: the first 4 GiB in pieces of 64 MiB, a bit for each one taken. Never free: below the arena, backboardd's 768 MiB at
++  * 0x40000000, the kernel's SQE, ring and fence at 0x70000000 and the screen copy's window at 0xb0000000 (SweetNativeAdrenoVM.cpp). */
++ uint64_t windows=UINT64_C(0x0000f0001fffffff);
+ } backend;
+-enum : uint64_t {ExtraWindowStart=0x80000000,ExtraWindowBytes=0x10000000};
+-/* Processes that receive a Metal device besides backboardd. AegirPoster (the
+- * configured iOS 16 wallpaper) aborts without one; sweetm2extra=0 disables. */
+-bool extra_client(const char *name)
++enum : uint64_t {WindowPiece=0x4000000};
++enum : unsigned {AppPieces=8,SmallPieces=2};   // 512 and 128 MiB asked for
++/* A free run of count pieces, or 64 when there is none. */
++unsigned window_find(unsigned count)
++{
++ for(unsigned at=0;at+count<=64;++at)if(!(backend.windows&(((UINT64_C(1)<<count)-1)<<at)))return at;
++ return 64;
++}
++enum GpuUse {GpuNone,GpuSmall,GpuBig,GpuApp};
++/* What a program may have: nothing, a small window (posters, tests), a big one, or a big one as an app that may be ended in the
++ * background when the windows run out. */
++GpuUse gpu_use(const char *name)
+ {
+- static const char *const names[]={"AegirPoster"};
+- for(const char *n:names)if(!strcmp(name,n))return true;
+- return false;
++ const size_t length=strlen(name);
++ for(const char *at=sweet_gpu_names;*at;) {
++  const char *end=at;
++  while(*end && *end!=',')++end;
++  const bool no=*at=='-';
++  const char *word=at+(no?1:0);
++  if(length && (size_t)(end-word)==length && !strncmp(word,name,length))
++   return no?GpuNone:!strcmp(name,"com.apple.WebKit.GPU")?GpuBig:GpuSmall;
++  at=*end?end+1:end;
++ }
++ if(sweet_gpu_apps<1)return GpuNone;
++ static const char bundles[]="/private/var/containers/Bundle/Application/";
++ char *path=(char *)IOMallocData(MAXPATHLEN);
++ if(!path)return GpuNone;
++ int bytes=MAXPATHLEN;
++ path[0]=0;
++ vnode_t program=proc_getexecutablevnode(current_proc());
++ if(program) {
++  if(vn_getpath(program,path,&bytes))path[0]=0;
++  vnode_put(program);
++ }
++ const bool app=!strncmp(path,bundles,sizeof bundles-1) && !strnstr(path,".appex/",MAXPATHLEN);
++ IOFreeData(path,MAXPATHLEN);
++ return app?GpuApp:sweet_gpu_apps>1?GpuSmall:GpuNone;
+ }
+ // Release/acquire publishes the completed backend to the framebuffer workloop.
+ static bool presentation_ready=false;
+@@ -84,7 +136,18 @@ bool healthy()
+ IOReturn quiesce()
+ {
+  if(!healthy())return kIOReturnIOError;
+- IOReturn result=backend.submit->waitAll(&backend.clock,1000000);
++ /* joyeuse: an app's picture may take the GPU long. It is stuck only when no job has ended for 8 s (this was 1 s for all). */
++ IOReturn result;
++ uint32_t done=backend.ring->completedFence();
++ uint64_t since=backend.clock.now_us(backend.clock.cookie);
++ for(;;) {
++  result=backend.submit->waitAll(&backend.clock,250000);
++  if(result!=kIOReturnTimeout)break;
++  if(!healthy())return kIOReturnIOError;
++  const uint64_t now=backend.clock.now_us(backend.clock.cookie);
++  if(backend.ring->completedFence()!=done) {done=backend.ring->completedFence();since=now;}
++  else if(now-since>=8000000)break;
++ }
+  if(!result)result=backend.ring->drainA6xx(&backend.clock,1000000);
+  if(result) {
+   // 0130 hardware: the backend was lost here (no faulted() term) right after
+@@ -98,6 +161,14 @@ IOReturn quiesce()
+  return result;
+ }
+ }
++/* joyeuse: called with the lock held for every access the GPU had to drop (SweetNativeAdrenoVM.cpp, SweetNativeAdreno.cpp). */
++extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome)
++{
++ const int n=++sweet_gpu_bad_accesses;
++ if(n<=40 || n%1000==0)
++  IOLog("SWEET RENDER: bad GPU access %d at %#llx status=%#x syndrome=%#x, last job by %s (%u of %u done); going on\n",n,address,status,
++    syndrome,last_submitter,backend.ring?backend.ring->completedFence():0,backend.ring?backend.ring->lastSubmitted():0);
++}
+ /* The panel is CPU-copied, unlike a display engine that consumes a GPU fence.
+  * Hold the shared submission/VM gate across quiescence and the source copy so
+  * another submit cannot overwrite its source during the CPU read. This waits
+@@ -304,10 +375,18 @@ class AGXDeviceUserClient : public IOUserClient {
+  task_t task_=TASK_NULL;
+  bool mounted_=false,closed_=false;
+  unsigned slot_=0;
++ uint64_t pieces_=0;   // of backend.windows
+  NativeAdrenoAbiDeviceInfo info_{};   // this client's window; outlives core_
+  unsigned trace_calls_=0,trace_errors_=0;
++ char name_[33]={};
++ void ended();
+ public:
+- bool mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot);
++ bool app_=false,ending_=false;
++ int pid_=0;
++ uint64_t used_us_=0;
++ const char *name() const {return name_;}
++ bool suspended() const {return task_is_app_suspended(task_);}
++ bool mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot,unsigned first,unsigned count);
+  IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
+      IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;
+  IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+@@ -329,14 +408,24 @@ public:
+      IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+ };
+ OSDefineMetaClassAndStructors(AGXAccelerator,IOAcceleratorES)
+-bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot)
++/* The client is gone: its slot and window are free again. Lock held. */
++void AGXDeviceUserClient::ended()
++{
++ mounted_=false;
++ if(backend.slot[slot_]==this)backend.slot[slot_]=nullptr;
++ backend.windows&=~pieces_;pieces_=0;
++ if(!slot_)backend.opened=false;
++}
++bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDictionary *properties,unsigned slot,unsigned first,unsigned count)
+ {
+  if(!IOUserClient::initWithTask(task,securityID,type,properties))return false;
+- task_=task;slot_=slot;info_=backend.info;
++ task_=task;slot_=slot;info_=backend.info;pid_=proc_selfpid();
++ proc_selfname(name_,sizeof name_);
++ used_us_=backend.clock.now_us(backend.clock.cookie);
+  if(slot) {
+-  info_.va_start=ExtraWindowStart+(uint64_t)(slot-1)*ExtraWindowBytes;
+-  info_.va_size=ExtraWindowBytes;
+-  if(info_.va_start<backend.info.va_start+backend.info.va_size)return false;
++  if(!count || first+count>64)return false;
++  info_.va_start=first*(uint64_t)WindowPiece;
++  info_.va_size=count*(uint64_t)WindowPiece;
+  }
+  core_=new NativeAdrenoUserClient;
+  if(!core_)return false;
+@@ -351,7 +440,10 @@ bool AGXDeviceUserClient::mount(task_t task,void *securityID,UInt32 type,OSDicti
+   if(closed!=kIOReturnSuccess)backend.lost=true;
+   return false;
+  }
+- mounted_=true;return true;
++ mounted_=true;
++ if(slot) {pieces_=((UINT64_C(1)<<count)-1)<<first;backend.windows|=pieces_;}
++ backend.slot[slot]=this;
++ return true;
+ }
+ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+     OSDictionary *properties,IOUserClient **handler)
+@@ -359,32 +451,62 @@ IOReturn AGXAccelerator::newUserClient(task_t task,void *securityID,UInt32 type,
+  if(!handler)return kIOReturnBadArgument;
+  *handler=nullptr;
+  if(type!=0x4147 || task!=current_task())return kIOReturnUnsupported;
+- char name[32]={};proc_selfname(name,sizeof name);
++ char name[33]={};proc_selfname(name,sizeof name);
+  const bool compositor=!strcmp(name,"backboardd");
+- if(!compositor && !(backend.extra_slots && extra_client(name)))return kIOReturnNotPrivileged;
++ const GpuUse use=compositor?GpuNone:gpu_use(name);
++ if(!compositor && (!backend.extra_slots || use==GpuNone)) {
++  static unsigned refusals=0;   // who else asks
++  if(refusals<64) {++refusals;IOLog("SWEET RENDER: %s asked for the GPU: not in kern.sweet_gpu_names\n",name);}
++  return kIOReturnNotPrivileged;
++ }
+  IOLockLock(backend.lock);
+  static unsigned open_traces=0;
+  if(open_traces<16) {++open_traces;IOLog("SWEET RENDER: %s open type=%#x\n",name,type); }
+- unsigned slot=0;
++ unsigned slot=0,first=64,count=0;
+  if(compositor) {
+   if(backend.opened || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnBusy;}
+  } else {
+-  for(slot=1;slot<=backend.extra_slots && backend.slot_open[slot];++slot) {}
+-  if(slot>backend.extra_slots || !healthy()) {
+-   IOLog("SWEET RENDER: %s refused: no free extra Metal slot\n",name);
+-   IOLockUnlock(backend.lock);return kIOReturnBusy;
++  const unsigned wanted=use==GpuSmall?SmallPieces:AppPieces;
++  for(unsigned round=0;;++round) {
++   if(!healthy()) {IOLockUnlock(backend.lock);return kIOReturnBusy;}
++   for(slot=1;slot<=backend.extra_slots && backend.slot[slot];++slot) {}
++   first=64;
++   if(slot<=backend.extra_slots)for(count=wanted;count;count/=2)if((first=window_find(count))<64)break;
++   if(first<64 && (count>=wanted/2 || round>=2))break;
++   /* No room, or little: the app that has not drawn for longest is in the background (one that draws nothing for 10 s and is
++    * not suspended only goes when there is no room at all). End it as iOS does when memory runs out. */
++   AGXDeviceUserClient *oldest=nullptr;
++   const uint64_t now=backend.clock.now_us(backend.clock.cookie);
++   for(unsigned i=1;round<2 && i<MaxSlots;++i) {
++    AGXDeviceUserClient *c=backend.slot[i];
++    if(!c || !c->app_ || c->ending_ || now-c->used_us_<10000000 || (first<64 && !c->suspended()))continue;
++    if(!oldest || c->used_us_<oldest->used_us_)oldest=c;
++   }
++   if(!oldest) {
++    if(first<64)break;
++    IOLog("SWEET RENDER: %s refused: no free slot or window (windows %#llx)\n",name,backend.windows);
++    IOLockUnlock(backend.lock);return kIOReturnBusy;
++   }
++   oldest->ending_=true;
++   unsigned at=0;
++   for(unsigned i=1;i<MaxSlots;++i)if(backend.slot[i]==oldest)at=i;
++   IOLog("SWEET RENDER: %s needs a window: ending %s[%d], idle for %llu s\n",name,oldest->name(),oldest->pid_,(now-oldest->used_us_)/1000000);
++   proc_signal(oldest->pid_,SIGKILL);
++   for(unsigned i=0;i<300 && backend.slot[at]==oldest;++i) {   // compares the pointer only
++    IOLockUnlock(backend.lock);sweet_nap_us(10000);IOLockLock(backend.lock);
++   }
+   }
+  }
+  auto client=new AGXDeviceUserClient;
+- if(!client || !client->mount(task,securityID,type,properties,slot) || !client->attach(this) || !client->start(this)) {
++ if(!client || !client->mount(task,securityID,type,properties,slot,first,count) || !client->attach(this) || !client->start(this)) {
+   if(client)client->release();
+   IOLockUnlock(backend.lock);return kIOReturnNoResources;
+  }
++ client->app_=use==GpuApp;
+  if(compositor)backend.opened=true;
+- backend.slot_open[slot]=true;*handler=client;
++ *handler=client;
+  IOLog("SWEET RENDER: %s client connected ABI=%u slot=%u window=%#llx+%#llx\n",name,NativeAdrenoAbiVersion,
+-   slot,slot?ExtraWindowStart+(uint64_t)(slot-1)*ExtraWindowBytes:backend.info.va_start,
+-   slot?(uint64_t)ExtraWindowBytes:backend.info.va_size);
++   slot,slot?first*(uint64_t)WindowPiece:backend.info.va_start,slot?count*(uint64_t)WindowPiece:backend.info.va_size);
+  IOLockUnlock(backend.lock);return kIOReturnSuccess;
+ }
+ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory)
+@@ -428,7 +550,8 @@ extern "C" bool sweet_bind_current_thread(int cpu)
+ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *args,
+     IOExternalMethodDispatch *,OSObject *,void *)
+ {
+- if(selector==NativeAdrenoMethodSubmitResources)sweet_bind_current_thread(7);
++ /* joyeuse: the compositor has the last core for itself; apps share the other fast one with the short copy to the panel */
++ if(selector==NativeAdrenoMethodSubmitResources)sweet_bind_current_thread(slot_?6:7);
+  if(!args || args->scalarInputCount || args->scalarOutputCount || args->structureOutputDescriptor)return kIOReturnBadArgument;
+  // Large residency lists arrive via IOKit's out-of-line descriptor. Snapshot
+  // once before validation; never dispatch directly from mutable task memory.
+@@ -500,6 +623,18 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+  lock_timed();
+  if(!mounted_ || closed_ || !healthy()) {IOLockUnlock(backend.lock);return kIOReturnNotReady;}
+  const uint64_t began=backend.clock.now_us(backend.clock.cookie);
++ used_us_=began;
++ if(slot_) {
++  /* joyeuse: the compositor must not wait behind a long queue of an app's pictures, nor run out of records: the driver waits for
++   * its own oldest job when it hears "busy". */
++  if(selector==NativeAdrenoMethodSubmitResources || selector==NativeAdrenoMethodSubmit) {
++   const unsigned most=sweet_gpu_app_jobs<1?1u:sweet_gpu_app_jobs>12?12u:(unsigned)sweet_gpu_app_jobs;
++   if(backend.submit->retireCompleted()==kIOReturnSuccess &&
++      backend.submit->rangeCount(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues)>=most) {IOLockUnlock(backend.lock);return kIOReturnBusy;}
++  }
++  if(selector==NativeAdrenoMethodBoMap && (backend.vm->objectCount()+1024>NativeAdrenoVmMaxObjects ||
++     backend.vm->spanCount()+16384>backend.vm->spanCapacity())) {IOLockUnlock(backend.lock);return kIOReturnNoResources;}
++ }
+  uint64_t quiesce_us=0;
+  IOReturn result=kIOReturnSuccess;
+  // BoFree must not unmap while legacy jobs (which hold only their IBs) may
+@@ -543,7 +678,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+  if(selector==NativeAdrenoMethodBoMap) {
+   static unsigned maps=0;
+   if(++maps<=4 || maps%256==0 || result)
+-   IOLog("SWEET RENDER: map %u objects=%lu/4128 spans=%lu/%lu total_us=%llu result=%#x\n",maps,
++   IOLog("SWEET RENDER: map %u objects=%lu spans=%lu/%lu total_us=%llu result=%#x\n",maps,
+     (unsigned long)backend.vm->objectCount(),(unsigned long)backend.vm->spanCount(),
+     (unsigned long)backend.vm->spanCapacity(),backend.clock.now_us(backend.clock.cookie)-began,result);
+  }
+@@ -595,8 +730,28 @@ IOReturn AGXDeviceUserClient::clientClose()
+  IOLockLock(backend.lock);
+  if(closed_) {IOLockUnlock(backend.lock);return kIOReturnSuccess;}
+  closed_=true;
+- IOReturn error=mounted_?quiesce():kIOReturnSuccess;
+- if(!error && mounted_)error=core_->releaseAll(&backend.clock,1000000);
++ IOReturn error=kIOReturnSuccess;
++ if(mounted_) {
++  /* joyeuse: with the lock free between the steps, or the screen stands still while an app ends: first its own jobs (stuck when none
++   * ended for 8 s), then its objects, a few at a time. What is left after that is little. */
++  retain();
++  uint32_t done=backend.ring->completedFence();
++  uint64_t since=backend.clock.now_us(backend.clock.cookie);
++  while(healthy() && backend.submit->retireCompleted()==kIOReturnSuccess &&
++        backend.submit->rangeOutstanding(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues)) {
++   const uint64_t now=backend.clock.now_us(backend.clock.cookie);
++   if(backend.ring->completedFence()!=done) {done=backend.ring->completedFence();since=now;}
++   else if(now-since>=8000000)break;
++   IOLockUnlock(backend.lock);sweet_nap_us(500);IOLockLock(backend.lock);
++  }
++  if(healthy() && !backend.submit->rangeOutstanding(slot_*NativeAdrenoAbiMaxQueues,NativeAdrenoAbiMaxQueues))
++   for(size_t at=0;at<core_->objectLimit() && core_->releaseSome(8,&at)==kIOReturnSuccess && at<core_->objectLimit() && healthy();) {
++    IOLockUnlock(backend.lock);sweet_nap_us(200);IOLockLock(backend.lock);
++   }
++  error=quiesce();
++  if(!error)error=core_->releaseAll(&backend.clock,1000000);
++  release();
++ }
+  if(error) {
+   backend.lost=true;
+   char why[64];snprintf(why,sizeof why,"client close %#x slot=%u",error,slot_);
+@@ -604,9 +759,8 @@ IOReturn AGXDeviceUserClient::clientClose()
+   // Keep uncertain GPU resources and their bookkeeping alive for this boot.
+   retain();
+  } else {
+-  mounted_=false;backend.slot_open[slot_]=false;
+-  if(!slot_)backend.opened=false;
+-  if(slot_)IOLog("SWEET RENDER: extra Metal slot %u closed\n",slot_);
++  if(mounted_ && slot_)IOLog("SWEET RENDER: slot %u (%s) closed\n",slot_,name_);
++  if(mounted_)ended();
+  }
+  IOLockUnlock(backend.lock);
+  terminate();return error;
+@@ -618,6 +772,7 @@ void AGXDeviceUserClient::free()
+    // Partial open/start failure: no GPU job was submitted, but do not discard
+    // an object that still owns resources on a failed close.
+    if(core_->close()!=kIOReturnSuccess) {backend.lost=true;core_=nullptr;}
++   else ended();
+   }
+   if(core_) {delete core_;core_=nullptr;}
+  }
+@@ -694,8 +849,12 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+  } else IOLog("SWEET GLES: native A618 transport published; Metal discovery disabled for GLES boot\n");
+  provider->setProperty("model","Adreno 618");
+  provider->setProperty("NativeAdrenoABI",NativeAdrenoAbiVersion,32);
+- int extra=3;PE_parse_boot_argn("sweetm2extra",&extra,sizeof(extra));
+- backend.extra_slots=extra<0?0u:(extra>3?3u:(unsigned)extra);
++ int extra=MaxSlots-1;PE_parse_boot_argn("sweetm2extra",&extra,sizeof(extra));
++ backend.extra_slots=extra<0?0u:(extra>=(int)MaxSlots?MaxSlots-1:(unsigned)extra);
++ PE_parse_boot_argn("sweetgpuapps",&sweet_gpu_apps,sizeof(sweet_gpu_apps));
++ char names[sizeof sweet_gpu_names]={};
++ if(PE_parse_boot_argn("sweetgpunames",names,sizeof(names)-1) && names[0])strlcpy(sweet_gpu_names,names,sizeof(sweet_gpu_names));
++ IOLog("SWEET RENDER: the GPU is for backboardd, %s%s\n",sweet_gpu_names,sweet_gpu_apps>1?" and all others":sweet_gpu_apps==1?" and apps":"");
+  int import_sync=0;PE_parse_boot_argn("sweetimportsync",&import_sync,sizeof(import_sync));
+  native_adreno_import_sync=import_sync!=0;
+  uint32_t below_kib=2048;PE_parse_boot_argn("sweetimportmin",&below_kib,sizeof(below_kib));
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+index 064cf15..b92d504 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -14,8 +14,9 @@ extern "C" int sweet_native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *
+     const NativeAdrenoRingClock *,int (*)(void *),int (*)(void *,uint32_t,uint32_t *),const NativeAdrenoAbiDeviceInfo *);
+ 
+ namespace {
+-constexpr unsigned PollBudget=100000, TableBytes=0x404000;
+-constexpr uint64_t ArenaStart=0x40000000, ArenaBytes=0x80000000;
++/* joyeuse: 3 GiB up to the 4 GiB end of the 32-bit input range (2 GiB before), for the windows of apps: 1 + 3 + 1536 table pages. */
++constexpr unsigned PollBudget=100000, TableBytes=0x608000;
++constexpr uint64_t ArenaStart=0x40000000, ArenaBytes=0xc0000000;
+ struct BootVm {
+  NativeAdrenoMemory tables,firmware,ring,fence;
+  NativeAdrenoVm vm;
+@@ -30,10 +31,15 @@ struct BootVm {
+  uint64_t handles[3]{};
+  bool attempted=false,ready=false,connected=false,faultWriteQuirk=false;
+ } state;
++int read32(void *,size_t offset,uint32_t *value);
++}
++extern "C" uint32_t sweet_native_adreno_forgive(uint32_t fsr);
++namespace {
+ int read32(void *,size_t offset,uint32_t *value)
+ {
+  if(!value || (offset&3) || offset>0xfffc)return 1;
+  *value=state.hardware.registers.read(state.hardware.registers.cookie,(uint32_t)offset);
++ if(offset==0x8058)*value=sweet_native_adreno_forgive(*value);
+  return *value==UINT32_MAX;
+ }
+ int read64(void *,size_t offset,uint64_t *value)
+@@ -83,6 +89,25 @@ int translate(uint64_t iova,uint64_t *physical)
+  return ETIMEDOUT;
+ }
+ }
++/* joyeuse: a shader that reads or writes an address nothing is mapped at (an app's mistake) ends here as a translation, access or
++ * permission fault. The context ends such an access with an error and goes on (SCTLR.CFCFG 0, HUPCF 1), as Linux's does, whose msm
++ * driver only reports it. Before, one such access cost the whole screen the GPU until the next start. Takes the raw status, reports
++ * and clears a forgivable fault and returns what is left of it; everything else stays a fault. */
++extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome);
++extern "C" uint32_t sweet_native_adreno_forgive(uint32_t fsr)
++{
++ constexpr uint32_t Any=0xc00001fe,Forgivable=(1u<<31)|(1u<<3)|(1u<<2)|(1u<<1);
++ if(!state.connected || fsr==UINT32_MAX || !(fsr&Any) || (fsr&Any&~Forgivable) || !(fsr&0xe))return fsr;
++ const auto &r=state.hardware.registers;
++ const uint64_t address=state.hardware.read64(r.cookie,0x8060);
++ const uint32_t syndrome=r.read(r.cookie,0x8068);
++ r.write(r.cookie,0x8058,fsr);
++ barrier(nullptr);
++ sweet_native_adreno_bad_access(address,fsr,syndrome);
++ const uint32_t after=r.read(r.cookie,0x8058);
++ /* another one since: the next look takes it */
++ return after==UINT32_MAX || ((after&Any)&~Forgivable)?after:after&~Any;
++}
+ extern "C" int sweet_native_adreno_prepare_vm(const a618_smmu_io *hardware,
+     const a618_dma_region *memory,a618_smmu_result *result)
+ {
+@@ -156,7 +181,7 @@ extern "C" int sweet_native_adreno_prepare_vm(const a618_smmu_io *hardware,
+  status=ArmSmmu4KAttachStreams(&state.io,&state.streams,&stream,1,0,&state.config,&routes);
+  if(status)return failed("stream attachment",(IOReturn)status);
+  NativeAdrenoVmRegion region={&state.tables,&state.arena,&state.live};
+- error=state.vm.attach(&state.io,&state.config,&state.streams,&region,nullptr,65536,PollBudget);
++ error=state.vm.attach(&state.io,&state.config,&state.streams,&region,nullptr,131072,PollBudget);
+  if(error)return failed("VM attachment",error);
+  NativeAdrenoMemory *objects[]={&state.firmware,&state.ring,&state.fence};
+  const unsigned offsets[]={A618_CP_SQE_OFFSET,A618_CP_RING_OFFSET,A618_CP_FENCE_OFFSET};
+@@ -193,7 +218,7 @@ extern "C" int sweet_native_adreno_prepare_vm(const a618_smmu_io *hardware,
+ /*
+  * 0246: kernel-owned GPU mappings for the framebuffer's GPU present copy (SweetFramebuffer.cpp), in
+  * 0xb0000000..0xc0000000 of the arena: above backboardd's window, the CP firmware/ring/fence at 0x70000000 and
+- * the three 256 MiB extra client windows from 0x80000000, so no client IOVA can collide with them. Taken under
++ * apart from the windows of the other clients (SweetNativeAdrenoClient.cpp), so no client IOVA can collide with them. Taken under
+  * the same gate as the userclient's BO maps and submissions. task != NULL: pin address..+bytes of that task
+  * (kernel_task for an IOSurface's kernel mapping); task == NULL: a physically contiguous range with its own CPU
+  * mapping (the scanout buffers in ABL's splash region). The caller unmaps only after its GPU work completed.
+diff --git a/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c b/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c
+index a400d3f..b412a83 100644
+--- a/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c
++++ b/iokit/Kernel/arm/unixnu/ArmSmmu4KLive.c
+@@ -1,6 +1,9 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "ArmSmmu4KLive.h"
+ #define PAGE UINT64_C(4096)
++/* joyeuse: an update that proves the whole region reads every descriptor of it twice (17 ms per walk of 2 GiB, with the GPU lock held).
++ * Every 64th made drawing stop for a frame or two whenever a program loaded its textures. */
++#define WHOLE_EVERY UINT64_C(1024)
+ #define PA_MASK UINT64_C(0x0000fffffffff000)
+ 
+ static int output_width(unsigned bits)
+@@ -399,7 +402,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
+      * and its new one after it, the existing ranges are still sorted, disjoint and in budget, and the changes conflict with none of
+      * them. The ranges were each checked as changes when they were added, and the tables were last proved whole at most 63 updates ago.
+      * A whole-region walk read every descriptor of a 2 GiB aperture four times per update (int-143: 10 ms per buffer map). */
+-    const int whole=(state->generation&63)==0;
++    const int whole=(state->generation&(WHOLE_EVERY-1))==0;
+     r->whole_verification=whole?1u:0u;
+     size_t leaves=0;
+     status=validate_ranges_checked(a,before,count,&leaves,whole);if(status!=ArmSmmu4KSuccess)return status;
+@@ -519,7 +522,7 @@ ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatch(const ArmSmmu4KIo *io,unsigned b
+     if(change_upper>1)return ArmSmmu4KArgument;
+     const ArmSmmu4KLiveRegion *target=change_upper?upper:lower,*peer=change_upper?lower:upper;
+     if(!target || !target->state)return ArmSmmu4KArgument;
+-    ArmSmmu4KStatus status=context_metadata(context,lower,upper,(target->state->generation&63)==0);if(status)return status;
++    ArmSmmu4KStatus status=context_metadata(context,lower,upper,(target->state->generation&(WHOLE_EVERY-1))==0);if(status)return status;
+     return update(target->arena,target->state,io,bank,context,visibility,target->ranges,target->count,
+         peer,changes,change_count,map,budget,r);
+ }
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
+index 1cfe0bf..d2ef824 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.cpp
+@@ -82,6 +82,10 @@ bool NativeAdrenoSubmit::rangeOutstanding(uint32_t first,uint32_t count) const
+     for(const auto &job:jobs_)if(job.active && job.queue-first<count)return true;
+     return false;
+ }
++size_t NativeAdrenoSubmit::rangeCount(uint32_t first,uint32_t count) const
++{
++    size_t n=0;for(const auto &job:jobs_)if(job.active && job.queue-first<count)++n;return n;
++}
+ size_t NativeAdrenoSubmit::outstanding() const
+ {
+     size_t count=0;for(const auto &job:jobs_)if(job.active)++count;return count;
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
+index 6cc87ea..87f6058 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoSubmit.h
+@@ -41,7 +41,7 @@ class NativeAdrenoSubmit final {
+         NativeAdrenoSubmitResource *resources=nullptr;
+         uint32_t queue=0;
+         bool active=false;
+-    } jobs_[8];
++    } jobs_[16];   /* joyeuse: 8 before; one app must not leave the compositor without a slot */
+     NativeAdrenoVm *vm_=nullptr;
+     NativeAdrenoRing *ring_=nullptr;
+     NativeAdrenoSubmitStats stats_{};
+@@ -72,6 +72,7 @@ public:
+     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
+      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. */
+     bool rangeOutstanding(uint32_t first,uint32_t count) const;
++    size_t rangeCount(uint32_t first,uint32_t count) const;   /* how many jobs of those queues are outstanding */
+     IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+     /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or
+      * job slots just because nobody called wait(). */
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
+index bb5d5d8..1299bca 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.cpp
+@@ -24,8 +24,9 @@ static void noteImport(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t ad
+ #include <string.h>
+ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
+ {
+-    if(handle)for(size_t i=0;i<entry_count_;++i)if(entries_[i].used && entries_[i].handle==handle)return &entries_[i];
+-    return nullptr;
++    /* joyeuse: a handle's low bits are its entry, as the VM's */
++    const size_t i=(size_t)(handle&((UINT64_C(1)<<NativeAdrenoVmHandleBits)-1));
++    return handle && entries_ && i<entry_count_ && entries_[i].used && entries_[i].handle==handle?&entries_[i]:nullptr;
+ }
+ void NativeAdrenoUserClient::clear(Entry &entry)
+ {
+@@ -35,7 +36,7 @@ void NativeAdrenoUserClient::clear(Entry &entry)
+ }
+ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
+ {
+-    for(size_t i=0;i<entry_count_;++i)if(!entries_[i].used)return &entries_[i];
++    for(size_t i=hint_;i<entry_count_;++i)if(!entries_[i].used) {hint_=i;return &entries_[i];}
+     return nullptr;
+ }
+ size_t NativeAdrenoUserClient::liveObjects() const
+@@ -63,7 +64,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
+     memset(entries_,0,sizeof(Entry)*NativeAdrenoClientMaxObjects);
+     entry_count_=NativeAdrenoClientMaxObjects;
+     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
+-    next_handle_=1;open_=true;submitted_=false;
++    next_handle_=1;open_=true;submitted_=false;hint_=0;
+     queues_[0]={0,true};
+     /* Each client is a new GPU context for the CP: its first submission clears the BR/BV synchronization state. */
+     ring_->requestContextReset();
+@@ -109,6 +110,21 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
+     for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)queues_[i]=Queue{};
+     return close();
+ }
++IOReturn NativeAdrenoUserClient::releaseSome(size_t count,size_t *at)
++{
++    if(!at)return kIOReturnBadArgument;
++    if(!open_)return kIOReturnNotReady;
++    for(;*at<entry_count_;++*at) {
++        Entry &entry=entries_[*at];
++        if(!entry.used)continue;
++        if(!count--)return kIOReturnSuccess;
++        entry.mapping_leases=0;
++        NativeAdrenoAbiBoFree request{entry.handle};
++        const IOReturn status=freeBo(&request);
++        if(status)return status;
++    }
++    return kIOReturnSuccess;
++}
+ NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
+ {
+     if(!open_ || !token || token>entry_count_)return nullptr;
+@@ -169,7 +185,7 @@ IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
+         }
+         return status==kIOReturnUnsupported?kIOReturnUnsupported:status;
+     }
+-    entry->used=true;entry->handle=next_handle_++;entry->token=(uint32_t)(entry-entries_)+1;
++    entry->used=true;entry->handle=(next_handle_++<<NativeAdrenoVmHandleBits)|(uint64_t)(entry-entries_);entry->token=(uint32_t)(entry-entries_)+1;
+     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+     reply->handle=entry->handle;
+     return kIOReturnSuccess;
+@@ -194,7 +210,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
+         if(entry->memory.release()!=kIOReturnSuccess) {entry->used=true;entry->unreleasable=true;}
+         return status;
+     }
+-    entry->used=true;entry->handle=next_handle_++;entry->token=(uint32_t)(entry-entries_)+1;
++    entry->used=true;entry->handle=(next_handle_++<<NativeAdrenoVmHandleBits)|(uint64_t)(entry-entries_);entry->token=(uint32_t)(entry-entries_)+1;
+     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+     reply->handle=entry->handle;
+     return kIOReturnSuccess;
+@@ -257,6 +273,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
+     const IOReturn release=entry->memory.release();
+     if(release)return release;
+     clear(*entry);
++    if((size_t)(entry-entries_)<hint_)hint_=(size_t)(entry-entries_);
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
+index 5a058b4..ea7af59 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoUserClient.h
+@@ -47,6 +47,7 @@ class NativeAdrenoUserClient final {
+     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
+     uint64_t next_handle_=1;
+     bool open_=false;
++    size_t hint_=0;   /* no entry below it is free */
+     Entry *find(uint64_t);
+     Entry *free();
+     static void clear(Entry &);
+@@ -69,6 +70,10 @@ public:
+     /* Connection teardown: waits for every outstanding job, then unmaps and frees every object, closes every queue and
+      * closes the client. The first failure stops it and leaves what remains live; nothing is forced. */
+     IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
++    /* joyeuse: gives back up to count objects from *at on (their jobs must have ended), so that the end of a program with thousands of
++     * them does not keep the lock for seconds. *at reaches objectLimit() when all are gone; then releaseAll() ends the client. */
++    IOReturn releaseSome(size_t count,size_t *at);
++    size_t objectLimit() const {return entry_count_;}
+     /* Backing object of a token returned by cpuMap while its lease is held (clientMemoryForType); null otherwise. */
+     NativeAdrenoMemory *memoryForToken(uint32_t token);
+     IOReturn submitResources(const NativeAdrenoAbiSubmitResources *,NativeAdrenoAbiSubmitReply *);
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp
+index b54610c..f2e7fba 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.cpp
+@@ -93,7 +93,7 @@ ArmSmmu4KStatus NativeAdrenoVm::observeStreamsOnly() const
+  * table transaction (int-159: a map read the owned routes before and after its transaction, 0.4 ms of its 1.7 ms). */
+ ArmSmmu4KStatus NativeAdrenoVm::observeCheap()
+ {
+-    if(++since_audit_>=64) {since_audit_=0;return observe();}
++    if(++since_audit_>=1024) {since_audit_=0;return observe();}
+     return ArmSmmu4KSuccess;
+ }
+ IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)
+@@ -222,8 +222,11 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
+     }
+     return kIOReturnSuccess;
+ }
+-NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle)
+-{if(handle && mappings_)for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i)if(mappings_[i].handle==handle && mappings_[i].memory)return &mappings_[i];return nullptr;}
++NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle) const
++{
++    const size_t i=(size_t)(handle&((UINT64_C(1)<<NativeAdrenoVmHandleBits)-1));
++    return handle && mappings_ && i<NativeAdrenoVmMaxObjects && mappings_[i].handle==handle && mappings_[i].memory?&mappings_[i]:nullptr;
++}
+ /* The n ranges just past the table's end (one mapping's spans, consecutive in IOVA and all in one gap) take their sorted place. */
+ void NativeAdrenoVm::insert(size_t n,unsigned upper)
+ {
+@@ -246,12 +249,12 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+     if(native_adreno_force_wb)writeback=1;
+     PhaseClock clock;
+     IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability);if(checked)return checked;
+-    if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
++    if(next_handle_>(UINT64_MAX>>NativeAdrenoVmHandleBits))return kIOReturnNoResources;
+     clock.lap(0,5); /* Previously omitted preflight; map slot 5 was unused. */
+     ArmSmmu4KStatus status=observeCheap();if(status)return fail(status);
+     clock.lap(0,1);
+     checked=memory->holdForDevice();if(checked)return checked;
+-    Mapping *record=nullptr;for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i)if(!mappings_[i].memory){record=&mappings_[i];break;}
++    Mapping *record=nullptr;for(size_t i=hint_;i<NativeAdrenoVmMaxObjects;++i)if(!mappings_[i].memory){record=&mappings_[i];hint_=i;break;}
+     if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
+     *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0};++objects_;
+     if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
+@@ -274,7 +277,9 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+     clock.lap(0,3);
+     insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
+     clock.lap(0,4);clock.done(0,memory->bytes());
+-    record->handle=next_handle_++;*handle=record->handle;result_.complete=true;return kIOReturnSuccess;
++    record->handle=(next_handle_++<<NativeAdrenoVmHandleBits)|(uint64_t)(record-mappings_);*handle=record->handle;
++    if((size_t)(record-mappings_)>=top_)top_=(size_t)(record-mappings_)+1;
++    result_.complete=true;return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+ {
+@@ -317,7 +322,10 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+     clock.lap(1,4);
+     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+     clock.lap(1,5);clock.done(1,record->memory->bytes());
+-    *record={};--objects_;result_.complete=true;return kIOReturnSuccess;
++    *record={};--objects_;result_.complete=true;
++    if((size_t)(record-mappings_)<hint_)hint_=(size_t)(record-mappings_);
++    while(top_ && !mappings_[top_-1].memory)--top_;
++    return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoVm::describe(uint64_t handle,uint64_t *iova,size_t *bytes,
+     unsigned *permissions) const
+@@ -325,8 +333,8 @@ IOReturn NativeAdrenoVm::describe(uint64_t handle,uint64_t *iova,size_t *bytes,
+     if(!iova || !bytes || !permissions)return kIOReturnBadArgument;
+     *iova=0;*bytes=0;*permissions=0;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(size_t m=0;mappings_ && m<NativeAdrenoVmMaxObjects;++m)if(mappings_[m].handle==handle && mappings_[m].memory) {
+-        const Mapping &mapping=mappings_[m];
++    if(const Mapping *found=find(handle)) {
++        const Mapping &mapping=*found;
+         *iova=mapping.iova;*bytes=mapping.memory->bytes();*permissions=mapping.permissions;
+         return mapping.mapped_spans==mapping.spans?kIOReturnSuccess:kIOReturnNotReady;
+     }
+@@ -370,7 +378,7 @@ IOReturn NativeAdrenoVm::acquireHandle(uint64_t handle)
+ IOReturn NativeAdrenoVm::publishMapped()
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i) {
++    for(size_t i=0;i<top_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory)continue;
+         if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
+@@ -386,7 +394,7 @@ IOReturn NativeAdrenoVm::publishMapped()
+ IOReturn NativeAdrenoVm::acquireImported()
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i) {
++    for(size_t i=0;i<top_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite) || !kernelMaintainsImport(m.memory))continue;
+         if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
+@@ -400,7 +408,7 @@ IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dra
+     *cached=*dram=~0u;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     if(iova&3)return kIOReturnBadArgument;
+-    for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i) {
++    for(size_t i=0;i<top_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+         const size_t offset=(size_t)(iova-m.iova);
+@@ -423,7 +431,7 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
+ {
+     if(!reset)return kIOReturnBadArgument;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i) {
++    for(size_t i=0;i<top_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory)continue;
+         const IOReturn status=m.memory->reassertWriteCombined(reset);
+@@ -437,7 +445,7 @@ IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,u
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     if(!native_adreno_line_audit)return kIOReturnUnsupported;
+     if(!bytes || iova>UINT64_MAX-bytes)return kIOReturnBadArgument;
+-    for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i) {
++    for(size_t i=0;i<top_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+         if(!m.memory->writeCombined())return kIOReturnSuccess;   /* maintained before every submission anyway */
+@@ -466,7 +474,7 @@ IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) con
+ {
+     if(!out || !attached_ || poisoned_)return kIOReturnBadArgument;
+     for(size_t k=0;k<count;++k)out[k]=0;
+-    for(size_t i=0;i<NativeAdrenoVmMaxObjects;++i) {
++    for(size_t i=0;i<top_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory || !m.memory->mapping() || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+         const size_t offset=(size_t)(iova-m.iova);
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
+index 631db60..cf13856 100644
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoVm.h
+@@ -26,7 +26,9 @@ struct NativeAdrenoVmResult {
+  * only the owned streams. Uncertain resources require independent real reset.
+  * No VM may be advertised to apps until per-client isolation, submission
+  * validation/protection, genuine IRQ fences and reset are implemented. */
+-enum : size_t {NativeAdrenoVmMaxObjects=4128};
++/* joyeuse: room for the compositor and several apps. A handle carries its record's index in the low bits, so finding one is a single look
++ * (it was a scan of every record, for every object of every submission). */
++enum : size_t {NativeAdrenoVmMaxObjects=12320,NativeAdrenoVmHandleBits=14};
+ /* Board hook for sampleWord(): reads one aligned word of physical memory through a fresh uncached mapping; 0 on success. */
+ extern "C" int (*native_adreno_dram_read32)(uint64_t physical,uint32_t *value);
+ /* The board's reader through the kernel's cacheable physical aperture (null on the host: the BO's own mapping is read). */
+@@ -52,6 +54,7 @@ class NativeAdrenoVm final {
+     size_t capacity_=0,lower_count_=0,upper_count_=0,objects_=0;
+     unsigned budget_=0;
+     uint64_t next_handle_=1;
++    size_t top_=0,hint_=0;   /* records at and above top_, and none below hint_, are free */
+     bool attached_=false,poisoned_=false,distrust_write_combined_=false;
+     NativeAdrenoVmResult result_{};
+     ArmSmmu4KLiveRegion region(unsigned) const;
+@@ -62,7 +65,7 @@ class NativeAdrenoVm final {
+     ArmSmmu4KStatus observeCheap();
+     unsigned since_audit_=0;
+     IOReturn fail(ArmSmmu4KStatus);
+-    Mapping *find(uint64_t);
++    Mapping *find(uint64_t) const;
+     void insert(size_t,unsigned);
+     void erase(size_t,size_t,unsigned);
+     IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned) const;
+@@ -87,7 +90,7 @@ public:
+      * zeros from an IB whose table entry and DRAM were both correct, after the address had been mapped to other pages before). */
+     IOReturn invalidateTlb();
+     /* Jobs that still hold this mapping (0 when unknown). */
+-    unsigned jobsHolding(uint64_t handle) {const Mapping *m=find(handle);return m?m->jobs:0;}
++    unsigned jobsHolding(uint64_t handle) const {const Mapping *m=find(handle);return m?m->jobs:0;}
+     /* Cleans and invalidates the CPU caches over every mapped BO (whole objects; imported ones through their physical pages), so
+      * no CPU cache line can hold data the GPU should see or hide what it wrote. Lines are physically tagged, so this also reaches
+      * lines a user mapping of the same pages left behind. int-070 runs it before every submission. */
