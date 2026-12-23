@@ -343,9 +343,9 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         ]))
 
     # bluetoothd starts only when this node has local-mac-address; 3 = H4BC, the value of a real iPhone X. The
-    # kernel's driver (bsd/dev/sweet_bt.c, sweetbt=1) takes the chip's firmware from here (DC28088/ios-sweet).
+    # kernel's driver (bsd/dev/sweet_bt.c, sweetbt=1) takes the chip's firmware from here; joyeuse's chip reports ROM version 0x32 (DC28088/ios-sweet).
     if bt_fw is not None:
-        fw = [(f'fw-{f}', open(os.path.join(bt_fw, f), 'rb').read()) for f in ('crbtfw21.tlv', 'crnv21.bin')]
+        fw = [(f'fw-{f}', open(os.path.join(bt_fw, f), 'rb').read()) for f in ('crbtfw32.tlv', 'crnv32.bin')]
         arm_io.children.append(node('bluetooth', [
             ph(),
             ('device_type', cstr('bluetooth')),
