@@ -424,10 +424,23 @@ static void t_gather_compare(void)
    /* order of a gather: (0,1), (1,1), (1,0), (0,0); LessEqual: the value against the texel */
    is4(t, 8, 8, 255, 0, 255, "0.5 <= .9, .1, .8, .2");
 }
+static void t_over_buffer(void)
+{  /* a texture whose texels are a buffer's bytes: read what was written into the buffer, find in the buffer what was drawn */
+   if (soft) { printf("SKIP %s: not in the software renderer\n", test); skipped++; return; }
+   struct rwa_buffer *b = rwa_buffer_create_alone(dev, 16384, why, sizeof why), *small = buf(NULL, 4096); NEED(b && small);
+   if ((uintptr_t)rwa_buffer_map(b) % 4096) bad("a buffer of its own begins at %p", rwa_buffer_map(b));
+   struct rwa_render *show = pipe1("v_buffer", "f_texture"), *fill = pipe1("v_buffer", "f_color"); NEED(show && fill);
+   for (unsigned i = 0; i < 2; i++) { struct rwa_buffer *at = i ? small : b; uint8_t *m = rwa_buffer_map(at);
+      struct rwa_texture *o = rwa_texture_over_buffer(dev, &(struct rwa_texture_shape){ .pixel_format = RGBA8, .type = T2D, .width = 12, .height = 16, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 1 | 4 }, at, 256, 64, why, sizeof why), *t = tex(RGBA8, T2D, W, 0, 0, 0); NEED(o && t);
+      for (unsigned n = 0; n < 12 * 16; n++) memcpy(m + 256 + n / 12 * 64 + n % 12 * 4, (uint8_t[4]){ 200, 100, 50, 255 }, 4); NEED(clear(t, 0, 0, 0, NULL, 0, 0));
+      struct D y = { .vb = { full(0), uni(1, 1, 1, 1) }, .ft = { o }, .fs = { smp(0, 0, 0, 0) } }; DRAW(show, y, t, 3, 3); is4(t, 8, 8, 200, 100, 50, "the buffer's bytes as a texture");
+      struct D x = { .vb = { full(0), uni(0, 1, 0, 1) } }; DRAW(fill, x, o, 3, 3); NEED(rwa_finish(dev, why, sizeof why) == 0);
+      const uint8_t *q = m + 256 + 15 * 64 + 11 * 4; if (q[0] != 0 || q[1] != 255 || q[2] != 0) bad("drawn into the buffer: %u %u %u", q[0], q[1], q[2]); }
+}
 static const struct { const char *name; void (*run)(void); } tests[] = {
    { "cull", t_cull }, { "lines", t_lines }, { "depth", t_depth }, { "depth-only", t_depth_only }, { "slices", t_slices }, { "vertex-texture", t_vertex_texture }, { "points", t_points }, { "attributes", t_attributes }, { "strip-restart", t_strip_restart }, { "indirect", t_indirect },
    { "copies", t_copies }, { "views", t_views }, { "targets", t_targets }, { "unbound", t_unbound }, { "border", t_border }, { "mips", t_mips }, { "shader", t_shader_things }, { "layered", t_layered }, { "formats", t_formats }, { "samples", t_samples }, { "visibility", t_visibility }, { "compute", t_compute }, { "cube", t_cube }, { "levels", t_levels },
-   { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset }, { "pvrtc", t_pvrtc }, { "gather-compare", t_gather_compare },
+   { "math", t_math }, { "pointers", t_pointers }, { "lanes", t_lanes }, { "clip", t_clip }, { "unset", t_unset }, { "pvrtc", t_pvrtc }, { "gather-compare", t_gather_compare }, { "over-buffer", t_over_buffer },
 };
 int main(int n, char **a)
 {
