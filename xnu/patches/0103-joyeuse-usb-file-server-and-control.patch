@@ -18,7 +18,7 @@ diff --git a/bsd/dev/sweet_files.c b/bsd/dev/sweet_files.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_files.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,383 @@
 +/*
 + * File server for the running iOS root, over USB Ethernet: TCP
 + * 192.168.7.2:2223 (on the Mac: 127.0.0.1:2223 through FlameBridge,
@@ -197,6 +197,9 @@ new file mode 100644
 +	vfs_context_t ctx = vfs_context_kernel();
 +	vnode_t vp = NULLVP;
 +	int err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, mode & 07777, 0, &vp, ctx);
++	if (!err) {
++		err = vnode_setsize(vp, 0, 0, ctx);     /* vnode_open leaves O_TRUNC to its caller */
++	}
 +	uint64_t off = 0;
 +	while (off < size) {
 +		size_t chunk = (size_t)MIN((uint64_t)SF_BUF, size - off);
@@ -539,6 +542,24 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  }
  
  static void
+@@ -854,3 +858,4 @@
++	bool bound = false;
+ 	socket_t so = NULL;
+ 	struct sockaddr_in to;
+ 	uint64_t pos = sweet_log_position();
+@@ -877,6 +882,12 @@
+ 			so = NULL;
+ 			continue;
+ 		}
++		if (!bound) {
++			/* answers from a fixed port pass the PC's firewall once the PC has sent one datagram to it */
++			struct sockaddr_in me = { .sin_len = sizeof(me), .sin_family = AF_INET, .sin_port = htons(5140) };
++			(void)sock_bind(so, (struct sockaddr *)&me);
++			bound = true;
++		}
+ 		uint32_t n;
+ 		while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
+ 			struct iovec iov = { .iov_base = chunk, .iov_len = n };
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c

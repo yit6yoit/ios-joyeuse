@@ -1,0 +1,119 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: graphics power without a touch rail vote; raw storage reads
+
+The rail checks before GPU power-up waited for the L11C touch vote. With the
+Novatek panel (sweettouch=0) that vote never comes, so graphics stayed off:
+"CX preconditions failed errno=35". Reading /dev/rufsroot0 from a program
+panicked: memcpy to the program's address instead of copyout.
+sweetgpudelay=N: seconds before graphics starts (default 60).
+
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -81,6 +81,16 @@
+ static bool rh_poisoned;
+ static bool rh_touch_ready; /* protected by rh_lock; ARC reads run after L11C */
+ 
++/* joyeuse with the Novatek panel: sweettouch=0, the L11C vote never comes and nothing has to wait for it */
++static bool
++rh_touch_settled(void)
++{
++	int touch = 1;
++
++	PE_parse_boot_argn("sweettouch", &touch, sizeof(touch));
++	return rh_touch_ready || touch == 0;
++}
++
+ static uint32_t
+ rh_read(vm_offset_t base, uint32_t off)
+ {
+@@ -747,7 +757,7 @@
+ 		printf("SWEET RPMH: previous uncertain transaction; refusing ARC read\n");
+ 		goto out;
+ 	}
+-	if (!rh_touch_ready) {
++	if (!rh_touch_settled()) {
+ 		/* A failed experiment must not block the first touch-power vote. */
+ 		error = EAGAIN;
+ 		printf("SWEET RPMH: ARC read deferred: L11C has not completed\n");
+@@ -789,7 +799,7 @@
+ 	unsigned count = 0;
+ 	if (rh_poisoned)
+ 		goto out;
+-	if (!rh_touch_ready) {
++	if (!rh_touch_settled()) {
+ 		error = EAGAIN;
+ 		goto out;
+ 	}
+@@ -945,7 +955,7 @@
+ 		printf("SWEET RPMH: previous uncertain transaction; refusing ARC raise\n");
+ 		goto out;
+ 	}
+-	if (!rh_touch_ready) {
++	if (!rh_touch_settled()) {
+ 		error = EAGAIN;
+ 		printf("SWEET RPMH: ARC raise deferred: L11C has not completed\n");
+ 		goto out;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -413,6 +413,25 @@
+ 	return 0;
+ }
+ 
++/*
++ * read()/write() of /dev/rufsroot0 (physio) leave the program's own address in the buffer. The strategy routine
++ * runs in that program's context, so copyin/copyout reach it; a plain memcpy panics.
++ */
++static int
++ufs_buf_copy(caddr_t buffer, void *kernel, uint32_t bytes, bool to_buffer)
++{
++	if ((vm_offset_t)buffer < VM_MIN_KERNEL_ADDRESS) {
++		return to_buffer ? copyout(kernel, CAST_USER_ADDR_T(buffer), bytes) :
++		       copyin(CAST_USER_ADDR_T(buffer), kernel, bytes);
++	}
++	if (to_buffer) {
++		memcpy(buffer, kernel, bytes);
++	} else {
++		memcpy(kernel, buffer, bytes);
++	}
++	return 0;
++}
++
+ static void
+ sweet_ufs_strategy(buf_t bp)
+ {
+@@ -452,7 +471,7 @@
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
+-				memcpy(vaddr + done, (const char *)bounce + skip, want);
++				error = ufs_buf_copy(vaddr + done, (char *)bounce + skip, want, true);
+ 			}
+ 		} else {
+ 			/* Partial device blocks at either end: read, merge, write back. */
+@@ -460,7 +479,9 @@
+ 				error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			}
+ 			if (!error) {
+-				memcpy((char *)bounce + skip, vaddr + done, want);
++				error = ufs_buf_copy(vaddr + done, (char *)bounce + skip, want, false);
++			}
++			if (!error) {
+ 				error = ufs_write_blocks(su.first_block + lba, blocks);
+ 			}
+ 		}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -780,7 +780,9 @@
+ 	static const char *const names[] = { "mx.lvl", "cx.lvl", "gfx.lvl" };
+ 
+ 	/* Touch normally votes L11C at 45 s. The RPMh API also checks completion. */
+-	clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
++	uint32_t wait_s = 60;           /* sweetgpudelay=N */
++	PE_parse_boot_argn("sweetgpudelay", &wait_s, sizeof(wait_s));
++	clock_interval_to_deadline(MIN(MAX(wait_s, 1), 600), NSEC_PER_SEC, &deadline);
+ 	(void)assert_wait_deadline(&sleep_chan, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	if (stage >= 4) {
