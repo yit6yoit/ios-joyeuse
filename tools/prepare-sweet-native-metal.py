@@ -1942,6 +1942,129 @@ def adapt_level_views(donor, frontend):
 ''')
     frontend.write_text(s)
 
+def adapt_discards(donor, frontend):
+    # QuartzCore's second colour target (and several first ones) are scratch: MTLLoadActionDontCare and
+    # MTLStoreActionDontCare. The donor stored and reloaded everything, so on a tiling GPU every full-screen pass
+    # moved both targets through memory twice. SWEET_DISCARD in sweet-native-env: 0 = keep everything (old way),
+    # 1 (default) = textures of our own, 2 = also skip the load of IOSurface targets.
+    s=frontend.read_text()
+    s=replace(s,'    BOOL nativeClearOnly, nativeBarrier;\n',
+        '    BOOL nativeClearOnly, nativeBarrier;\n'
+        '    unsigned nativeDiscard;   /* colour targets whose contents end here */\n')
+    s=replace(s,'    float _nativeClearColors[8][4];\n',
+        '    float _nativeClearColors[8][4];\n'
+        '    unsigned _nativeDiscardLoad, _nativeDiscardStore, _nativeOwnTargets;\n')
+    s=replace(s,'@implementation SweetNativeMetalRenderEncoder {\n',r'''/* SWEET_DISCARD, see adapt_discards */
+static int native_discard_mode(void)
+{
+    static int mode=-1;
+    if(mode<0){const char *e=getenv("SWEET_DISCARD");mode=e&&*e?atoi(e):1;}
+    return mode;
+}
+/* The first passes with a new combination of target, load and store action, once each. */
+static void native_pass_seen(unsigned i,id<MTLTexture> t,NSUInteger load,NSUInteger store,bool surface)
+{
+    static uint64_t seen[96];static unsigned count;
+    static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+    const uint64_t key=(uint64_t)[t width]<<40|(uint64_t)[t height]<<16|(uint64_t)(load&15)<<8|(store&15)<<4|(surface?8:0)|i;
+    bool fresh=true;
+    pthread_mutex_lock(&lock);
+    for(unsigned k=0;k<count;k++)if(seen[k]==key)fresh=false;
+    if(fresh&&count<96)seen[count++]=key;else fresh=false;
+    pthread_mutex_unlock(&lock);
+    if(fresh)rw_print("pass target %u: %lux%lu format %lu load %lu store %lu%s\n",i,(unsigned long)[t width],
+                      (unsigned long)[t height],(unsigned long)[t pixelFormat],(unsigned long)load,(unsigned long)store,
+                      surface?" IOSurface":"");
+}
+
+@implementation SweetNativeMetalRenderEncoder {
+''')
+    s=replace(s,'\t\t_color[i] = texture;\n','''\t\t_color[i] = texture;
+        {
+            const bool surface=[(id<MTLTexture>)texture iosurface]!=NULL || [(id<MTLTexture>)texture parentTexture]!=nil;
+            const NSUInteger la=[attachment loadAction],sa=[attachment storeAction];
+            native_pass_seen(i,texture,la,sa,surface);
+            if(!surface)_nativeOwnTargets|=1u<<i;
+            if(la==MTLLoadActionDontCare && (!surface || native_discard_mode()>1))_nativeDiscardLoad|=1u<<i;
+            if(sa==MTLStoreActionDontCare && !surface)_nativeDiscardStore|=1u<<i;
+        }
+''')
+    s=replace(s,'''- (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
+{
+\t(void)action; (void)index;
+}''','''- (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index
+{
+    if(index>=8)return;
+    if(action==MTLStoreActionDontCare && (_nativeOwnTargets&(1u<<index)))_nativeDiscardStore|=1u<<index;
+    else _nativeDiscardStore&=~(1u<<index);
+}
+- (void)nativeRecordDiscard:(unsigned)mask
+{
+    if(!mask || native_discard_mode()<1)return;
+    SweetNativeMetalWork *work=[SweetNativeMetalWork new];work->nativeDiscard=mask;
+    work->colorCount=_colorCount;for(unsigned i=0;i<8;i++)work->color[i]=_color[i];
+    [_commandBuffer recordWork:work];[work release];
+}''')
+    # the pass begins: right after its targets are known
+    s=replace(s,'\tMTLRenderPassDepthAttachmentDescriptor *za = [descriptor depthAttachment];\n',
+'''    /* the same texture bound twice is never scratch */
+    for(unsigned i=0;i<_colorCount;i++)for(unsigned j=0;j<_colorCount;j++)
+        if(i!=j && _color[i]!=nil && _color[i]==_color[j]){_nativeDiscardLoad=0;_nativeDiscardStore=0;_nativeOwnTargets=0;}
+    [self nativeRecordDiscard:_nativeDiscardLoad];
+\tMTLRenderPassDepthAttachmentDescriptor *za = [descriptor depthAttachment];
+''')
+    s=replace(s,'''        _nativeClearMask=0;_clearsDepth=NO;_clearsStencil=NO;
+    }
+    [super endEncoding];''','''        _nativeClearMask=0;_clearsDepth=NO;_clearsStencil=NO;
+    }
+    [self nativeRecordDiscard:_nativeDiscardStore];_nativeDiscardStore=0;
+    [super endEncoding];''')
+    s=replace(s,'        if(work->nativeBarrier) {\n','''        if(work->nativeDiscard) {
+            struct rwa_texture *targets[8]={0};
+            for(unsigned i=0;i<work->colorCount;i++)targets[i]=[work->color[i] mesaTexture];
+            rwa_discard([[_queue device] mesaDevice],targets,work->colorCount,work->nativeDiscard);
+            continue;
+        }
+        if(work->nativeBarrier) {
+''')
+    frontend.write_text(s)
+
+def adapt_xr10(donor, frontend):
+    # MTLPixelFormatBGRA10_XR/BGR10_XR (552-555): extended range on Apple's displays. This panel shows 8 bit sRGB, so
+    # layers and pipelines asking for them get BGRA8 (values clamped to 0..1). AegirPoster (the Astronomy wallpapers)
+    # sets one on its CAMetalLayer without asking, and the exception ended it in an endless restart loop.
+    p=donor/'tools/mesa/air/air_metal.c';s=p.read_text()
+    s=replace(s,'''   if (mtl >= 40 && mtl <= 43 && !packed16_served())
+      return NULL;
+''','''   if (mtl >= 40 && mtl <= 43 && !packed16_served())
+      return NULL;
+   if (mtl >= 552 && mtl <= 555)
+      mtl = (mtl & 1) ? 81 : 80;
+''')
+    p.write_text(s)
+    s=frontend.read_text()
+    s=replace(s,'    _gpu=IO_OBJECT_NULL;\n    char nativeWhy[512]={0};\n',
+        '    native_layer_formats();\n    _gpu=IO_OBJECT_NULL;\n    char nativeWhy[512]={0};\n')
+    s=replace(s,'@implementation SweetNativeMetalDevice\n','''static void (*native_layer_set_format)(id,SEL,NSUInteger);
+static void native_layer_format(id self,SEL sel,NSUInteger format)
+{
+    if(format>=552 && format<=555)format=(format&1)?81:80;
+    native_layer_set_format(self,sel,format);
+}
+static void native_layer_formats(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        Class layer=NSClassFromString(@"CAMetalLayer");
+        Method m=layer!=nil?class_getInstanceMethod(layer,@selector(setPixelFormat:)):NULL;
+        if(m!=NULL)native_layer_set_format=(void(*)(id,SEL,NSUInteger))method_setImplementation(m,(IMP)native_layer_format);
+    });
+}
+
+@implementation SweetNativeMetalDevice
+''')
+    frontend.write_text(s)
+
 def serialize_methods(path):
     s=path.read_text()
     support='''
@@ -2115,6 +2238,8 @@ def main():
     adapt_level_views(args.donor, frontend)
     adapt_glass_debug(args.donor)
     adapt_bicubic_sampler(args.donor)
+    adapt_discards(args.donor, frontend)
+    adapt_xr10(args.donor, frontend)
     serialize_methods(frontend)
     print('Prepared native Sweet Metal sources:',args.donor)
 

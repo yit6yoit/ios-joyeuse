@@ -244,6 +244,16 @@ int rwa_command_poll(struct rwa_device *d,uint64_t fence,bool give_up,char *why,
       say(why,n,"waiting for a command buffer's GPU fence failed (errno %d)",e);
    return -1;
 }
+void rwa_discard(struct rwa_device *d,struct rwa_texture *const *color,unsigned count,unsigned mask)
+{
+   if(!d || d->lost || !color)return;
+   for(unsigned i=0;i<count && i<8;i++) {
+      if(!(mask&(1u<<i)) || !color[i] || !color[i]->res)continue;
+      struct pipe_resource *res=color[i]->res;
+      if(res->target!=PIPE_TEXTURE_2D || res->last_level || res->array_size>1 || res->nr_samples>1)continue;
+      d->pipe->invalidate_resource(d->pipe,res);
+   }
+}
 int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned count,unsigned mask,
                const float values[8][4],struct rwa_texture *depth,const float *z,const unsigned *s,
                const unsigned *levels,const unsigned *layers,char *why,size_t n)

@@ -219,6 +219,46 @@ def adapt_tex_prefetch(mesa):
 """)
     p.write_text('#include <stdlib.h>\n'+text)
 
+def adapt_unused_targets(mesa):
+    # QuartzCore binds a second colour target (its scratch/coverage target) to nearly every pass and masks it off in
+    # most pipelines. Stock Mesa still runs every such draw with two targets. Count only the targets a draw can write
+    # (shader output present and a non-zero write mask). SWEET_ALL_TARGETS=1 in sweet-native-env = old way.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';text=p.read_text()
+    text=exact(text,"""   if (blend->use_dual_src_blend)
+      nr++;
+
+   OUT_PKT4(ring, REG_A6XX_RB_FS_OUTPUT_CNTL0, 2);
+""","""   if (blend->use_dual_src_blend)
+      nr++;
+
+   static int sweet_all_targets = -1;
+   if (sweet_all_targets < 0)
+      sweet_all_targets = getenv("SWEET_ALL_TARGETS") != NULL;
+   if (!sweet_all_targets && !blend->use_dual_src_blend) {
+      unsigned used = 0;
+      for (unsigned i = 0; i < nr; i++) {
+         const struct pipe_rt_blend_state *rt =
+            &blend->base.rt[blend->base.independent_blend_enable ? i : 0];
+         if (pfb->cbufs[i] && rt->colormask && (prog->mrt_components & (0xfu << (i * 4))))
+            used = i + 1;
+      }
+      nr = used;
+   }
+
+   OUT_PKT4(ring, REG_A6XX_RB_FS_OUTPUT_CNTL0, 2);
+""")
+    text=exact(text,"""   mrt_components &= prog->mrt_components;
+""","""   mrt_components &= prog->mrt_components;
+   if (nr < 8)
+      mrt_components &= (1u << (nr * 4)) - 1;
+""")
+    p.write_text('#include <stdlib.h>\n'+text)
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_context.cc';text=p.read_text()
+    text=exact(text,"""                         FD_DIRTY_PROG | FD_DIRTY_BLEND_DUAL,
+                      BIT(FD6_GROUP_PROG_FB_RAST));""","""                         FD_DIRTY_PROG | FD_DIRTY_BLEND_DUAL | FD_DIRTY_BLEND,
+                      BIT(FD6_GROUP_PROG_FB_RAST));""")
+    p.write_text(text)
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -237,6 +277,7 @@ def prepare_mesa(donor,archive):
     adapt_submit_merging(mesa)
     adapt_tex_prefetch(mesa)
     adapt_disk_cache(mesa)
+    adapt_unused_targets(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()

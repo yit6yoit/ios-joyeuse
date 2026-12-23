@@ -38,6 +38,10 @@ int rwa_command_poll(struct rwa_device *, uint64_t, bool, char *, size_t);
 int rwa_clear(struct rwa_device *, struct rwa_texture *const *, unsigned, unsigned,
               const float [8][4], struct rwa_texture *, const float *, const unsigned *,
               const unsigned *levels, const unsigned *layers, char *, size_t);
+/* MTLLoadActionDontCare / MTLStoreActionDontCare: the contents of these colour targets are not needed (from here on
+ * until something writes them), so the tile memory is neither filled from nor written back to them. Whole
+ * one-level one-layer textures only; others are left alone. Always succeeds. */
+void rwa_discard(struct rwa_device *, struct rwa_texture *const *, unsigned count, unsigned mask);
 /* MTLBlitCommandEncoder primitives (26c: the donor had no blit encoder, so QuartzCore's copies were dropped).
  * Origins/sizes are {x, y, z}; slice is the array layer (or cube face). Inside a command transaction they are
  * recorded on the context; outside one they finish before returning. */
