@@ -101,10 +101,11 @@ kernel void k_image16(texture2d<float, access::write> t [[texture(0)]], ushort2 
 
 // what the translator learnt on 2026-12-23; the expected numbers are worked out in air_3d_test.c
 struct VClip { float4 pos [[position]]; float4 color; float cut [[clip_distance]] [2]; };
-vertex VClip v_clip(uint id [[vertex_id]], const device VIn *v [[buffer(0)]], constant Uni &u [[buffer(1)]]) {
-    VClip o; o.pos = u.mvp * float4(v[id].pos); o.color = u.color; o.cut[0] = o.pos.x; o.cut[1] = o.pos.y + 0.5; return o;
+vertex VClip v_clip(uint id [[vertex_id]], constant packed_float4 *pos [[buffer(0)]], constant Uni &u [[buffer(1)]]) {
+    VClip o; o.pos = u.mvp * float4(pos[id]); o.color = u.color; o.cut[0] = o.pos.x; o.cut[1] = o.pos.y + 0.5; return o;
 }
-fragment float4 f_clip(VClip in [[stage_in]]) { return in.color; }
+struct FClip { float4 color; };
+fragment float4 f_clip(FClip in [[stage_in]]) { return in.color; }
 fragment float4 f_unset(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
     return is_null_texture(t) ? float4(0, 1, 0, 1) : t.sample(s, in.uv);
 }
@@ -116,7 +117,7 @@ kernel void k_math(device const float *in [[buffer(0)]], device float *out [[buf
     o[14] = tan(x); o[15] = ldexp(x, 3);
     float4 v = float4(x / 4, -x / 4, 0.25, 0.6);
     w[0] = pack_float_to_unorm4x8(v); w[1] = pack_float_to_snorm4x8(v); w[2] = pack_float_to_unorm2x16(v.zw); w[3] = pack_float_to_snorm2x16(v.xy);
-    w[4] = pack_float_to_unorm10a2(v); w[5] = hadd(i * 77u, 9u); w[6] = rhadd(i * 77u, 8u); w[7] = uint(mad_sat(int(i) << 24, int(i) + 100, 5)); w[8] = mulhi(i << 28, 0x12345u);
+    w[4] = pack_float_to_unorm10a2(v); w[5] = hadd(i * 77u, 9u); w[6] = rhadd(i * 77u, 8u); w[7] = uint(madsat(int(i) << 24, int(i) + 100, 5)); w[8] = mulhi(i << 28, 0x12345u);
     w[9] = mad24(int(i), -3, 7); w[10] = uint(rhadd(-int(i), 2)); w[11] = subsat(i, 3u);
     o[16] = unpack_unorm10a2_to_float(w[4]).x; o[17] = unpack_unorm10a2_to_float(w[4]).w; o[18] = unpack_unorm2x16_to_float(w[2]).y; o[19] = unpack_snorm4x8_to_float(w[1]).y;
     o[20] = unpack_snorm2x16_to_float(w[3]).x; o[21] = unpack_unorm4x8_to_float(w[0]).z;
