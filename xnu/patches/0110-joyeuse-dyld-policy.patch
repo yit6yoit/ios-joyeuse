@@ -1,0 +1,60 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: dyld may load an app's own frameworks
+
+dyld got no answer from the AMFI policy and refused every @rpath library:
+"security policy does not allow @ path expansion". No app with frameworks of
+its own could start. Rules from ios-flame 0114.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -451,23 +451,38 @@
+ 	}
+ }
+ 
+-/* dyld op0x5a asks which DYLD_* settings may be honored. Scope the
+- * permissive experimental policy to backboardd on explicit GLES boots. */
++/*
++ * Policy "AMFI", call 0x5a (amfi_check_dyld_policy_self, arg = {u64 input flags, u64 *output flags}): dyld asks what the
++ * process may do and takes an error as "nothing". Then every @rpath/@executable_path/@loader_path load fails
++ * ("security policy does not allow @ path expansion"): all apps with frameworks of their own, Books for example.
++ * @ paths always; DYLD_* variables, fallback paths, interposing, failed insertions and embedded variables unless the
++ * process is restricted or FairPlay encrypted, as on a development device. Rules and bits from ios-flame 0114.
++ */
+ static int
+-sweet_gles_dyld_policy(__unused struct proc *p, int call, user_addr_t arg)
++sweet_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
+ {
+-    int enabled=0;
+-    char name[32]={0};proc_selfname(name,sizeof(name));
+-    if (call!=0x5a || !PE_parse_boot_argn("sweetgles",&enabled,sizeof(enabled)) ||
+-        enabled!=1 || strcmp(name,"backboardd")) return ENOPOLICY;
+-    uint64_t request[2], flags=0x7b;
+-    if (copyin(arg,request,sizeof(request)) || !request[1]) return EFAULT;
+-    return copyout(&flags,(user_addr_t)request[1],sizeof(flags));
++	struct {
++		uint64_t input;
++		user_addr_t output;
++	} q;
++	uint64_t flags = 1u << 0;       /* AMFI_DYLD_OUTPUT_ALLOW_AT_PATH */
++
++	if (call != 0x5a) {
++		return ENOPOLICY;
++	}
++	const int error = copyin(arg, &q, sizeof(q));
++	if (error || q.output == 0) {
++		return error ? error : EFAULT;
++	}
++	if ((q.input & ((1u << 1) | (1u << 2))) == 0) {
++		flags |= 0xfa;
++	}
++	return copyout(&flags, q.output, sizeof(flags));
+ }
+ 
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
+-	.mpo_policy_syscall = sweet_gles_dyld_policy,
++	.mpo_policy_syscall = sweet_amfi_syscall,
+ };
+ 
+ /*

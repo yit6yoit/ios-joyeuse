@@ -1,0 +1,471 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: the whole iPhone X frame is scaled onto the panel (sweetfb_scale=1)
+
+iOS draws 1125x2436, the panel has 1080x2400. Its middle was shown: 22 columns
+missing on each side (the q and p keys), touches up to 22 pixels off. The GPU
+now scales each finished frame, smoothed, into a panel-size buffer that the CPU
+copies to the panel; without the GPU the CPU takes the nearest pixel.
+Kernel GPU mappings, submission and the 2D blit from DC28088/ios-sweet 0246.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -46,6 +46,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+@@ -62,6 +63,10 @@
+ extern "C" bool sweet_bind_current_thread(int cpu);
+ extern "C" void sweet_sched_take_stats(uint64_t *little_us, uint64_t *big_us, uint64_t *pulls, uint64_t *leaves);
+ extern "C" void sweet_native_adreno_sample_busy(void);
++extern "C" void *sweet_native_adreno_kmap(void *task, uint64_t address, uint64_t physical, size_t bytes, uint64_t iova, int writable);
++extern "C" int sweet_native_adreno_kunmap(void *cookie);
++extern "C" int sweet_native_adreno_submit_async(const uint32_t *words, unsigned count, unsigned *fence);
++extern "C" int sweet_native_adreno_fence_wait(unsigned fence, unsigned timeout_us);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ /* MDP INTF timing engines (sweet DT qcom,sde-intf-off 0x6b000.. from
+@@ -141,6 +146,19 @@
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
++	/* joyeuse 0109 (sweetfb_scale=1): the whole 1125x2436 frame is scaled onto the panel. The GPU does it, smoothed,
++	 * into fScaled (panel size); before the GPU runs, or if it fails, the CPU takes the nearest pixel. */
++	bool          fScale, fGpuBroken;
++	uint16_t     *fScaleCol;                /* panel column -> column of the frame */
++	IOBufferMemoryDescriptor *fScaled;
++	uint32_t      fScaledRow;
++	void         *fScaledMap, *fScratchMap, *fScratch;
++	struct GpuSrc {SweetSurface *surface; void *map; uint64_t iova, used;} fGpuSrc[4];
++	uint64_t      fGpuUse, fStatsGpuCopies, fStatsGpuUs, fStatsCpuScales;
++	void scaleSetup(void);
++	bool presentScaled(SweetSurface *s, bool drawnByGpu);
++	uint64_t gpuSourceIova(SweetSurface *s);
++	bool gpuScale(SweetSurface *s);
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -262,6 +280,7 @@
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	scaleSetup();
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -864,13 +883,13 @@
+  * IOMemoryDescriptor coherent-I/O shortcut is only a barrier on this kernel.
+  * Surface descriptors remain prepared/pinned for the retained surface's life.
+  * CIVAC preserves dirty neighbouring bytes on partially used source pages. */
+-static IOReturn sweet_fb_acquire(SweetSurface *s,uint64_t first,uint64_t last)
++static IOReturn sweet_fb_acquire_memory(IOMemoryDescriptor *memory,uint64_t first,uint64_t last)
+ {
+  const uint64_t start=first&~UINT64_C(4095),end=(last+4095)&~UINT64_C(4095);
+- if(last<=first || end<last || end>s->memory->getLength())return kIOReturnBadArgument;
++ if(last<=first || end<last || end>memory->getLength())return kIOReturnBadArgument;
+  for(uint64_t offset=start;offset<end;) {
+   IOByteCount span=0;
+-  const uint64_t physical=s->memory->getPhysicalSegment(offset,&span,kIOMemoryMapperNone);
++  const uint64_t physical=memory->getPhysicalSegment(offset,&span,kIOMemoryMapperNone);
+   uint64_t bytes=span<end-offset?span:end-offset;
+   if(!physical || !bytes || ((physical|bytes)&4095))return kIOReturnUnsupported;
+   const IOReturn result=NativeAdrenoMaintainPhysicalPages(physical,(size_t)bytes,NativeAdrenoCleanInvalidate);
+@@ -879,6 +898,10 @@
+  }
+  return kIOReturnSuccess;
+ }
++static IOReturn sweet_fb_acquire(SweetSurface *s,uint64_t first,uint64_t last)
++{
++ return sweet_fb_acquire_memory(s->memory,first,last);
++}
+ 
+ /* Find the running DSI timing engine (INTF_1/INTF_2) and measure its line
+  * period from the hardware frame counter. Any inconsistency leaves the copy
+@@ -1136,6 +1159,16 @@
+ 			w = (int32_t)s->width;
+ 			h = (int32_t)s->height;
+ 		}
++		if (fScale && sx == 0 && sy == 0 && dx == 0 && dy == 0 && w == (int32_t)fLogicalW && h == (int32_t)fLogicalH &&
++		    s->width >= fLogicalW && s->height >= fLogicalH && bpe == 4) {
++			if (!presentScaled(s, gate.state > 0)) {
++				IOLockLock(fLock);
++				fDirty = true;
++				IOLockUnlock(fLock);
++			}
++			s->release();
++			continue;
++		}
+ 		if (sx < 0 || sy < 0) {
+ 			sx = sy = 0;
+ 		}
+@@ -1210,6 +1243,255 @@
+ 	}
+ }
+ 
++/*
++ * joyeuse 0109: iOS lays its screens out for the iPhone X, 1125x2436; this panel has 1080x2400. Showing the middle cut
++ * 22 columns off each side (the q and p keys) and put touches up to 22 pixels beside what they hit. Kernel GPU
++ * addresses (SweetNativeAdrenoVM.cpp, kernel window): the panel-size buffer, a scratch page for the CCU flush
++ * timestamps, and up to four frames of CoreAnimation, each holding a reference until evicted. The kernel mappings
++ * and the 2D blit are those of DC28088/ios-sweet 0246; the copy to the panel stays with the CPU here.
++ */
++#define SWEET_GPU_SCALED_IOVA   0xb0000000ULL
++#define SWEET_GPU_SCRATCH_IOVA  0xb1f00000ULL
++#define SWEET_GPU_SRC_IOVA      0xb2000000ULL
++#define SWEET_GPU_SRC_SLOT      0x02000000ULL
++
++void
++AppleCLCD::scaleSetup(void)
++{
++	int on = 1;
++	PE_parse_boot_argn("sweetfb_scale", &on, sizeof(on));
++	if (!on || (fLogicalW == fWidth && fLogicalH == fHeight)) {
++		return;
++	}
++	fScaleCol = (uint16_t *)IOMallocData(fWidth * sizeof(uint16_t));
++	if (fScaleCol == NULL) {
++		return;
++	}
++	for (uint32_t x = 0; x < fWidth; x++) {
++		fScaleCol[x] = (uint16_t)(((2 * x + 1) * fLogicalW) / (2 * fWidth));
++	}
++	fScaledRow = (fWidth * 4 + 63) & ~63u;
++	const size_t bytes = ((size_t)fScaledRow * fHeight + 16383) & ~(size_t)16383;
++	fScaled = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, 16384);
++	fScratch = IOMallocAligned(16384, 16384);
++	if (fScaled == NULL || fScratch == NULL || fScaled->prepare(kIODirectionInOut) != kIOReturnSuccess) {
++		fGpuBroken = true;      /* the CPU path needs neither */
++	} else {
++		bzero(fScaled->getBytesNoCopy(), bytes);
++		bzero(fScratch, 16384);
++	}
++	fScale = true;
++	IOLog("SWEET FB: %ux%u scaled onto %ux%u, GPU buffer %s\n", fLogicalW, fLogicalH, fWidth, fHeight, fGpuBroken ? "missing" : "ready");
++}
++
++/* Present thread only. False: nothing was shown, present this frame again. */
++bool
++AppleCLCD::presentScaled(SweetSurface *s, bool drawnByGpu)
++{
++	const uintptr_t src = s->kernelAddress();
++	const uint64_t last = (uint64_t)s->offset + (uint64_t)(fLogicalH - 1) * s->bytesPerRow + (uint64_t)fLogicalW * 4;
++	uintptr_t from = 0;
++
++	if (src == 0 || s->memory == NULL || s->elementWidth != 1 || s->elementHeight != 1 || last > s->memory->getLength()) {
++		return true;            /* nothing to show; the same check drops such a frame in the unscaled path */
++	}
++	if (drawnByGpu && !fGpuBroken) {
++		const uint64_t began = mach_absolute_time();
++		if (gpuScale(s) && sweet_fb_acquire_memory(fScaled, 0, (uint64_t)fScaledRow * fHeight) == kIOReturnSuccess) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++			from = (uintptr_t)fScaled->getBytesNoCopy();
++			fStatsGpuCopies++;
++			fStatsGpuUs += ns / NSEC_PER_USEC;
++			if (fStatsGpuCopies == 1 || fStatsGpuCopies % 3000 == 0) {
++				IOLog("SWEET FB: frames scaled by the GPU %llu, %llu us each; by the CPU %llu\n", fStatsGpuCopies,
++				    fStatsGpuUs / fStatsGpuCopies, fStatsCpuScales);
++			}
++		}
++	}
++	if (from == 0 && drawnByGpu && sweet_fb_acquire(s, s->offset, last) != kIOReturnSuccess) {
++		return false;
++	}
++	if (drawnByGpu) {
++		beamWait(fHeight);
++	}
++	const uint64_t copy_began = mach_absolute_time();
++	for (uint32_t y = 0; y < fHeight; y++) {
++		uint32_t *to = (uint32_t *)(fPixels + (uintptr_t)y * fRowBytes);
++		if (from != 0) {
++			memcpy(to, (const void *)(from + (uintptr_t)y * fScaledRow), fWidth * 4);
++			continue;
++		}
++		const uint32_t *row = (const uint32_t *)(src + s->offset +
++		    (uintptr_t)(((2 * y + 1) * fLogicalH) / (2 * fHeight)) * s->bytesPerRow);
++		for (uint32_t x = 0; x < fWidth; x++) {
++			to[x] = row[fScaleCol[x]];
++		}
++	}
++	if (from == 0) {
++		fStatsCpuScales++;
++	}
++	uint64_t copy_ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - copy_began, &copy_ns);
++	__atomic_add_fetch(&fStatsCopyUs, copy_ns / NSEC_PER_USEC, __ATOMIC_RELAXED);
++	const uint64_t line = copy_ns / fHeight;
++	fCopyRowNs = fCopyRowNs ? (fCopyRowNs * 3 + line) / 4 : line;
++	return true;
++}
++
++uint64_t
++AppleCLCD::gpuSourceIova(SweetSurface *s)
++{
++	unsigned victim = 0;
++	for (unsigned k = 0; k < 4; k++) {
++		if (fGpuSrc[k].surface == s && fGpuSrc[k].map != NULL) {
++			fGpuSrc[k].used = ++fGpuUse;
++			return fGpuSrc[k].iova;
++		}
++		if (fGpuSrc[k].used < fGpuSrc[victim].used) {
++			victim = k;
++		}
++	}
++	const uint64_t length = s->memory != NULL ? s->memory->getLength() : 0;
++	const uintptr_t kva = s->kernelAddress();
++	const uint64_t bytes = (length + 4095) & ~4095ULL;
++	if (kva == 0 || (kva & 4095) || bytes == 0 || bytes > SWEET_GPU_SRC_SLOT ||
++	    OSDynamicCast(IOBufferMemoryDescriptor, s->memory) == NULL) {
++		return 0;       /* only kernel-allocated (IOBufferMemoryDescriptor) surfaces */
++	}
++	GpuSrc &slot = fGpuSrc[victim];
++	if (slot.map != NULL) {
++		if (sweet_native_adreno_kunmap(slot.map) != 0) {
++			fGpuBroken = true;      /* mapping retained: do not reuse the slot or the GPU path */
++			return 0;
++		}
++		slot.map = NULL;
++		OSSafeReleaseNULL(slot.surface);
++	}
++	const uint64_t iova = SWEET_GPU_SRC_IOVA + victim * SWEET_GPU_SRC_SLOT;
++	void *map = sweet_native_adreno_kmap(kernel_task, kva, 0, (size_t)bytes, iova, 0);
++	if (map == NULL) {
++		return 0;
++	}
++	s->retain();
++	slot.surface = s;
++	slot.map = map;
++	slot.iova = iova;
++	slot.used = ++fGpuUse;
++	return iova;
++}
++
++
++static inline uint32_t
++sweet_pm4_parity(uint32_t v)
++{
++	return (0x9669u >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1;
++}
++static inline uint32_t
++sweet_pm4_type4(uint32_t reg, uint32_t count)
++{
++	return 0x40000000u | count | (sweet_pm4_parity(count) << 7) | ((reg & 0x3ffff) << 8) | (sweet_pm4_parity(reg) << 27);
++}
++static inline uint32_t
++sweet_pm4_type7(uint32_t opcode, uint32_t count)
++{
++	return 0x70000000u | count | (sweet_pm4_parity(count) << 15) | ((opcode & 0x7f) << 16) | (sweet_pm4_parity(opcode) << 23);
++}
++
++/* Present thread only. True: the whole frame of `s` is scaled into fScaled and the GPU finished. */
++bool
++AppleCLCD::gpuScale(SweetSurface *s)
++{
++	if (s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 || (s->bytesPerRow & 63) ||
++	    (s->offset & 63) || s->width == 0 || s->height == 0 || s->width > 0x7fff || s->height > 0x7fff) {
++		return false;
++	}
++	if (fScaledMap == NULL) {
++		fScaledMap = sweet_native_adreno_kmap(kernel_task, (uintptr_t)fScaled->getBytesNoCopy(), 0,
++		    (size_t)fScaled->getLength(), SWEET_GPU_SCALED_IOVA, 1);
++		fScratchMap = sweet_native_adreno_kmap(kernel_task, (uintptr_t)fScratch, 0, 16384, SWEET_GPU_SCRATCH_IOVA, 1);
++		/* nothing of the zeroes written at the start may be evicted over what the GPU writes */
++		if (fScaledMap == NULL || fScratchMap == NULL ||
++		    sweet_fb_acquire_memory(fScaled, 0, fScaled->getLength()) != kIOReturnSuccess) {
++			IOLog("SWEET FB: no GPU mapping for the scaled frame; the CPU scales\n");
++			fGpuBroken = true;
++			return false;
++		}
++	}
++	const uint64_t src = gpuSourceIova(s);
++	if (src == 0) {
++		return false;
++	}
++	const uint64_t srcAddr = src + s->offset;
++	const uint64_t dst = SWEET_GPU_SCALED_IOVA;
++	const uint64_t ts = SWEET_GPU_SCRATCH_IOVA;
++	const uint32_t sw = fLogicalW, sh = fLogicalH;
++	uint32_t w[96];
++	unsigned n = 0;
++#define EV(e) do { w[n++] = sweet_pm4_type7(0x46, 1); w[n++] = (e); } while (0)
++#define EVTS(e) do { w[n++] = sweet_pm4_type7(0x46, 4); w[n++] = (e); w[n++] = (uint32_t)ts; w[n++] = (uint32_t)(ts >> 32); w[n++] = 1; } while (0)
++#define WFI() do { w[n++] = sweet_pm4_type7(0x26, 0); } while (0)
++#define REG(r, c) do { w[n++] = sweet_pm4_type4((r), (c)); } while (0)
++	/* emit_setup: flush + invalidate CCU colour/depth, bypass CCU layout for BLIT_OP_SCALE (a618: one CCU, 64 KiB
++	 * sysmem depth cache -> colour at 0x10000: RB_CCU_CNTL COLOR_OFFSET field = 0x10 << 23). */
++	EVTS(29);               /* PC_CCU_FLUSH_COLOR_TS */
++	EVTS(28);               /* PC_CCU_FLUSH_DEPTH_TS */
++	EV(25);                 /* PC_CCU_INVALIDATE_COLOR */
++	EV(24);                 /* PC_CCU_INVALIDATE_DEPTH */
++	EV(49);                 /* CACHE_INVALIDATE: the source was written by the 3D pipe */
++	WFI();
++	REG(0x8e07, 1); w[n++] = 0x08000000;    /* RB_CCU_CNTL */
++	/* emit_blit_texture: source / destination rectangles */
++	REG(0x8401, 4); w[n++] = 0; w[n++] = (sw - 1) << 8; w[n++] = 0; w[n++] = (sh - 1) << 8;
++	REG(0x8405, 2); w[n++] = 0; w[n++] = (fWidth - 1) | ((fHeight - 1) << 16);
++	/* emit_blit_setup: FMT6_8_8_8_8_UNORM (0x30), R2D_UNORM8 (0x10), mask 0xf, ROTATE_0 */
++	const uint32_t cntl = (0xfu << 20) | (0x30u << 8) | (0x10u << 24);
++	REG(0x8c00, 1); w[n++] = cntl;          /* RB_2D_BLIT_CNTL */
++	REG(0x8400, 1); w[n++] = cntl;          /* GRAS_2D_BLIT_CNTL */
++	REG(0xacc0, 1); w[n++] = (0x30u << 3) | (0xfu << 12);   /* SP_2D_DST_FORMAT */
++	REG(0x8c01, 1); w[n++] = 0;             /* RB_2D_UNKNOWN_8C01 */
++	/* emit_blit_src: linear, WZYX, unk20 | unk22 as Mesa */
++	REG(0xb4c0, 5);
++	w[n++] = 0x30u | (1u << 16) | (1u << 20) | (1u << 22);   /* SP_PS_2D_SRC_INFO */
++	w[n++] = s->width | (s->height << 15);                                               /* SP_PS_2D_SRC_SIZE */
++	w[n++] = (uint32_t)srcAddr; w[n++] = (uint32_t)(srcAddr >> 32);        /* SP_PS_2D_SRC */
++	w[n++] = (s->bytesPerRow >> 6) << 9;                                    /* SP_PS_2D_SRC_PITCH */
++	/* emit_blit_dst */
++	REG(0x8c17, 4);
++	w[n++] = 0x30u;                                                         /* RB_2D_DST_INFO */
++	w[n++] = (uint32_t)dst; w[n++] = (uint32_t)(dst >> 32);                 /* RB_2D_DST */
++	w[n++] = fScaledRow >> 6;                                                /* RB_2D_DST_PITCH */
++	/* emit_blit_fini (a6xx gen1: RB_DBG_ECO_CNTL and its blit value are both 0x04100000) */
++	WFI();
++	REG(0x8e04, 1); w[n++] = 0x04100000;
++	w[n++] = sweet_pm4_type7(0x2c, 1); w[n++] = 3;  /* CP_BLIT BLIT_OP_SCALE */
++	WFI();
++	REG(0x8e04, 1); w[n++] = 0x04100000;
++	EVTS(29);               /* the blit's colour writes reach memory before the ring fence */
++	WFI();
++#undef EV
++#undef EVTS
++#undef WFI
++#undef REG
++	unsigned fence = 0;
++	int error = sweet_native_adreno_submit_async(w, n, &fence);
++	if (error == 0) {
++		error = sweet_native_adreno_fence_wait(fence, 200000);
++	}
++	if (error != 0) {
++		static unsigned logged;
++		if (logged++ < 8) {
++			IOLog("SWEET FB: scaling on the GPU: submit/wait failed %d (fence %u, %u words); %s\n", error, fence, n,
++			    error == ETIMEDOUT || error == EIO ? "GPU copy off" : "CPU copy for this frame");
++		}
++		if (error == ETIMEDOUT || error == EIO) {
++			fGpuBroken = true;
++		}
++		return false;
++	}
++	return true;
++}
++
+ bool
+ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+diff --git a/iokit/Kernel/arm/SweetNativeAdreno.cpp b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+--- a/iokit/Kernel/arm/SweetNativeAdreno.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+@@ -115,6 +115,37 @@
+  IOLog("SWEET NATIVE ADRENO: A618 ring adopt status=%#x ready=%u; kernel-only, no renderer\n",result,board.mounted);
+  return board.mounted?0:EIO;
+ }
++/* 0246: kernel submission without the synchronous wait, for the framebuffer's GPU present copy. User work queued
++ * ahead of the copy can take longer than sweet_native_adreno_submit's 10 ms, and a timeout there unmounts the board.
++ * The caller waits with sweet_native_adreno_fence_wait (gate taken per poll only); a failure never unmounts. */
++extern "C" int sweet_native_adreno_submit_async(const uint32_t *words,unsigned count,unsigned *fence)
++{
++ if(!words || !count || count>4096 || !fence)return EINVAL;
++ *fence=0;
++ if(!board.mounted || !native_lock)return ENXIO;
++ IOLockLock(native_lock);
++ uint32_t issued=0;
++ const IOReturn result=board.mounted?native_ring.submit(words,count,&issued):kIOReturnNotReady;
++ IOLockUnlock(native_lock);
++ if(result!=kIOReturnSuccess)return result==kIOReturnNoResources?EBUSY:EIO;
++ *fence=issued;
++ return 0;
++}
++extern "C" int sweet_native_adreno_fence_wait(unsigned fence,unsigned timeout_us)
++{
++ if(!fence)return EINVAL;
++ if(!native_lock)return ENXIO;
++ const uint64_t start=now_us(nullptr);
++ for(;;) {
++  IOLockLock(native_lock);
++  const NativeAdrenoRingFence state=native_ring.observeFence(fence,nullptr,0,nullptr);
++  IOLockUnlock(native_lock);
++  if(state==NativeAdrenoRingFenceComplete)return 0;
++  if(state!=NativeAdrenoRingFenceTimeout)return EIO;
++  if(now_us(nullptr)-start>=timeout_us)return ETIMEDOUT;
++  IODelay(25);
++ }
++}
+ /* Private synchronous kernel submission. Caller owns immutable PM4 words;
+  * the ring copies them before WPTR. Never wire to an unchecked userclient.
+  * Timeout retains allocations and marks the adapter unusable; no retry. */
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -190,6 +190,58 @@
+      ArenaStart,ArenaBytes,state.tables.spans()[0].physical,state.live.tables.table_pages,result->translated);
+  return 0;
+ }
++/*
++ * 0246: kernel-owned GPU mappings for the framebuffer's GPU present copy (SweetFramebuffer.cpp), in
++ * 0xb0000000..0xc0000000 of the arena: above backboardd's window, the CP firmware/ring/fence at 0x70000000 and
++ * the three 256 MiB extra client windows from 0x80000000, so no client IOVA can collide with them. Taken under
++ * the same gate as the userclient's BO maps and submissions. task != NULL: pin address..+bytes of that task
++ * (kernel_task for an IOSurface's kernel mapping); task == NULL: a physically contiguous range with its own CPU
++ * mapping (the scanout buffers in ABL's splash region). The caller unmaps only after its GPU work completed.
++ */
++static IOLock *sweet_kernel_gate;
++namespace {
++constexpr uint64_t KernelWindowStart=0xb0000000,KernelWindowEnd=0xc0000000;
++struct SweetKernelMap {NativeAdrenoMemory memory;uint64_t handle=0;};
++}
++extern "C" void *sweet_native_adreno_kmap(void *task,uint64_t address,uint64_t physical,size_t bytes,uint64_t iova,int writable)
++{
++ if(!state.ready || !state.connected || !sweet_kernel_gate || !address || !bytes || (bytes&4095) || (iova&4095) ||
++    iova<KernelWindowStart || bytes>KernelWindowEnd-KernelWindowStart || iova>KernelWindowEnd-bytes)return nullptr;
++ SweetKernelMap *m=new SweetKernelMap;
++ if(!m)return nullptr;
++ IOLockLock(sweet_kernel_gate);
++ IOReturn error=task?m->memory.importTask(task,address,bytes,36,bytes):
++     m->memory.borrowBootStorage(reinterpret_cast<void *>(address),physical,bytes,36);
++ const IOReturn backing=error;
++ if(!error)error=state.vm.map(&m->memory,0,iova,ArmSmmu4KRead|(writable?ArmSmmu4KWrite:0u),0,2,&m->handle);
++ const bool mapped=!error;
++ if(!error)error=state.vm.invalidateTlb();
++ IOLockUnlock(sweet_kernel_gate);
++ if(error) {
++  IOLog("SWEET NATIVE VM: kernel map %#llx+%#lx (%s) failed=%#x backing=%#x\n",iova,(unsigned long)bytes,
++      task?"task":"physical",error,backing);
++  if(!mapped) {
++   IOLockLock(sweet_kernel_gate);
++   const IOReturn released=backing?kIOReturnSuccess:m->memory.release();
++   IOLockUnlock(sweet_kernel_gate);
++   if(!released)delete m;   /* else retained: ownership uncertain */
++  }
++  return nullptr;
++ }
++ return m;
++}
++extern "C" int sweet_native_adreno_kunmap(void *cookie)
++{
++ SweetKernelMap *m=static_cast<SweetKernelMap *>(cookie);
++ if(!m || !sweet_kernel_gate)return EINVAL;
++ IOLockLock(sweet_kernel_gate);
++ IOReturn error=state.vm.unmap(m->handle);
++ if(!error)error=m->memory.release();
++ IOLockUnlock(sweet_kernel_gate);
++ if(error) {IOLog("SWEET NATIVE VM: kernel unmap failed=%#x; mapping retained\n",error);return EIO;}
++ delete m;
++ return 0;
++}
+ extern "C" int sweet_native_adreno_connect_vm(NativeAdrenoRing *ring,IOLock *gate,const NativeAdrenoRingClock *clock,
+     uintptr_t core,int (*health)(void *),int (*read)(void *,uint32_t,uint32_t *))
+ {
+@@ -201,6 +253,7 @@
+  if(sweet_native_adreno_publish(&state.vm,&state.submit,ring,gate,clock,health,read,&info))
+   return failed("userclient publication",kIOReturnIOError);
+  state.connected=true;
++ sweet_kernel_gate=gate;
+  IOLog("SWEET NATIVE VM: live BO/IB manager connected to compositor userclient\n");
+  return 0;
+ }
