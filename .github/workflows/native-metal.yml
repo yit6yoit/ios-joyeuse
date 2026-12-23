@@ -8,16 +8,21 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
-    timeout-minutes: 100
+    # whichever machine GitHub has first delivers
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      # bison and flex are built from source on this macOS (9 minutes): keep them between runs
+      # bison and flex are built from source on the Intel machines (9 minutes): keep them between runs
       - uses: actions/cache@v4
         id: brew
         with:
           path: ~/brewed
-          key: bison-flex-macos15-intel-1
+          key: bison-flex-${{ matrix.runner }}-1
       - name: Install native compiler build tools
         timeout-minutes: 20
         env:
@@ -40,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: sweet-native-metal-ios16
+          name: sweet-native-metal-${{ matrix.runner }}
           path: |
             userspace/out/native-legacy
             userspace/out/SweetNativeMetal.bundle
@@ -56,5 +61,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: sweet-native-metal-diagnostics
+          name: sweet-native-metal-diagnostics-${{ matrix.runner }}
           path: userspace/diagnostics/native-metal/

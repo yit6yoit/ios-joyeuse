@@ -14,7 +14,7 @@ branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
 | --- | --- |
 | Graphics on the phone's GPU: lists 57 fps, Notification Centre 50, Control Centre 45 | Calls, SMS, mobile data (the modem starts, iOS has no phone service) |
 | Touch, gestures, buttons, screenshots, rotation, haptics, brightness, auto-lock | Camera, flashlight, Face ID, fingerprint, GPS, NFC |
-| Wi-Fi with internet: joins by itself, about 20 Mbit/s down and 16 up; Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
+| Wi-Fi with internet: joins by itself, about 90 Mbit/s down and 49 up (802.11n, 2.4 GHz); Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
 | Speaker, sound engine, motion sensors | Headphones, microphone: untested |
 | Battery level, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
 | About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store opens; installing apps and Apple ID: untested |

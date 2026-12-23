@@ -29,6 +29,7 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0124 | APFS-only commands of the Files extension, answered on HFS+ |
 | 0125 | Slower CPU clocks from 90 °C, lowest from 97 °C: iOS finds no temperature sensors here. Measured: 51 °C in normal use, 79 °C after 95 s with all cores busy. Tested with the limit at 60 °C (first step and return); the lowest step was not reached |
 | 0126 | The signal limits wifid asks the driver for (`RSSI_BOUNDS`). Refused, its threshold stayed 0 and iOS joined no known network by itself |
+| 0127 | Room for 512 frames on the way to `wland` (was 64): an upload's bursts were lost at 802.11n/ac speed |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -46,12 +47,17 @@ check, "sync root" question), copying and data containers all failed for that re
 before `wland` had brought up en0; `scripts/wifi-service.py`), the router's key renewal every 5 minutes went unanswered
 (`userspace/wifi` 0012), and auto-join refused every network (kernel patch 0126).
 
+**Faster Wi-Fi, 2026-12-23.** `wland` r6 joins as 802.11n/ac with two streams and frame aggregation; its packet
+buffers moved out of the slow device mapping (`userspace/wifi` 0013, kernel patch 0127). Measured on 2.4 GHz, 20 MHz: 91 Mbit/s down (was 20), 49 up (was 16);
+80 Mbit/s held for 45 s without a failed packet; `wland` uses a third of one core at that speed. 5 GHz (802.11ac) is in the
+code and was seen in scans, but the router was too far away for it to be chosen, so it has not been measured. If a start with
+the fast rates goes wrong, the next one falls back to 802.11g by itself (`/var/local/wlan-ht.trying`).
+
 ## Next steps
 
 | Step | Needs |
 | --- | --- |
 | Install an app from the App Store, Apple ID | You: your Apple account, Apple's terms |
-| Faster Wi-Fi: `wland` joins as 802.11g (54 Mbit/s on paper, 16-20 measured) | 802.11n/ac rates and frame aggregation in `wland` |
 | Headphones, turning the phone, proximity | You: hands |
 | Start without a PC: `scripts/boot-partition.sh install IMAGE` | Your decision: it writes the `boot` partition |
 | More speed: compressed (UBWC) screen buffers | Work in the kernel's display driver and the graphics plug-in |

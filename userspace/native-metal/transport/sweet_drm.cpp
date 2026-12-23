@@ -917,7 +917,7 @@ extern "C" int sweet_transport_poll_fence(uint64_t fence) {
 }
 
 // Diagnostics without a rebuild: /var/local/sweet-native-env holds KEY=VALUE
-// lines for Mesa (FD_*, IR3_*, MESA_*, GALLIUM_*), applied before freedreno
+// lines for Mesa (FD_*, IR3_*, MESA_*, GALLIUM_*, SWEET_*), applied before freedreno
 // reads them at screen creation. Absent file = no change.
 static void load_debug_environment() {
     static bool loaded=false;
@@ -931,7 +931,7 @@ static void load_debug_environment() {
         char *eq=strchr(line,'=');
         if(!eq || line[0]=='#')continue;
         *eq=0;
-        if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8)) {
+        if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8) && strncmp(line,"SWEET_",6)) {
             fprintf(stderr,"SweetNativeMetal: env file ignores %s\n",line);continue;
         }
         setenv(line,eq+1,1);
