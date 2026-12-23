@@ -8,7 +8,9 @@
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <time.h>
 
 static id<MTLDevice> dev; static id<MTLCommandQueue> queue; static id<MTLLibrary> lib;
@@ -162,7 +164,23 @@ static void t_scene(void)
     if (getenv("MTLTEST_RAW")) { NSMutableData *raw = [NSMutableData dataWithLength:SIZE * SIZE * 4]; [t getBytes:raw.mutableBytes bytesPerRow:SIZE * 4 fromRegion:MTLRegionMake2D(0, 0, SIZE, SIZE) mipmapLevel:0]; [raw writeToFile:@(getenv("MTLTEST_RAW")) atomically:NO]; }
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "scene", t_scene } };
+/* every method Metal's protocols (the private ones too) ask of an object: the ones without an answer would stop the caller */
+static unsigned audit(id o, Protocol *p, NSMutableSet *seen)
+{
+    unsigned n = 0, missing = 0, np = 0; if (!p || [seen containsObject:@(protocol_getName(p))] || !strcmp(protocol_getName(p), "NSObject")) return 0; [seen addObject:@(protocol_getName(p))];
+    for (int required = 1; required >= 0; required--) { struct objc_method_description *m = protocol_copyMethodDescriptionList(p, required, YES, &n); for (unsigned i = 0; i < n; i++) if (![o respondsToSelector:m[i].name]) { printf("     %s %s: %s%s\n", object_getClassName(o), protocol_getName(p), sel_getName(m[i].name), required ? "" : " (optional)"); missing += required; } free(m); }
+    Protocol **ps = (Protocol **)protocol_copyProtocolList(p, &np); for (unsigned i = 0; i < np; i++) missing += audit(o, ps[i], seen); free(ps); return missing;
+}
+static void t_methods(void)
+{
+    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1); id<MTLBuffer> b = tri(0); id p = pipe(@"vs", @"fc", nil), k = [[dev newComputePipelineStateWithFunction:fn(@"ka") error:NULL] autorelease]; id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))]; [r endEncoding]; id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder]; [c endEncoding]; id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl endEncoding]; id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))]; [pe endEncoding]; end(cb);
+    id sm = [[dev newSamplerStateWithDescriptor:[[[MTLSamplerDescriptor alloc] init] autorelease]] autorelease], ds = [[dev newDepthStencilStateWithDescriptor:[[[MTLDepthStencilDescriptor alloc] init] autorelease]] autorelease], ev = [[dev newSharedEvent] autorelease], fe = [[dev newFence] autorelease]; MTLHeapDescriptor *hd = [[[MTLHeapDescriptor alloc] init] autorelease]; hd.size = 65536; id he = [[dev newHeapWithDescriptor:hd] autorelease];
+    const struct { id o; const char *p; } list[] = { { dev, "MTLDevice" }, { queue, "MTLCommandQueue" }, { cb, "MTLCommandBuffer" }, { r, "MTLRenderCommandEncoder" }, { c, "MTLComputeCommandEncoder" }, { bl, "MTLBlitCommandEncoder" }, { pe, "MTLParallelRenderCommandEncoder" }, { t, "MTLTexture" }, { b, "MTLBuffer" }, { p, "MTLRenderPipelineState" }, { k, "MTLComputePipelineState" }, { sm, "MTLSamplerState" }, { ds, "MTLDepthStencilState" }, { ev, "MTLSharedEvent" }, { fe, "MTLFence" }, { he, "MTLHeap" }, { lib, "MTLLibrary" }, { fn(@"vs"), "MTLFunction" } };
+    unsigned missing = 0; for (unsigned i = 0; i < sizeof list / sizeof *list; i++) { if (!list[i].o) { bad("no object for %s", list[i].p); continue; } NSMutableSet *seen = [NSMutableSet set]; char spi[64]; missing += audit(list[i].o, objc_getProtocol(list[i].p), seen); snprintf(spi, sizeof spi, "%sSPI", list[i].p); missing += audit(list[i].o, objc_getProtocol(spi), seen); }
+    printf("     %u required methods have no answer\n", missing);
+}
+
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "scene", t_scene }, { "methods", t_methods } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
