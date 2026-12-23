@@ -245,16 +245,169 @@ native_drawlog_detail(unsigned seq, const void *render, id color0, unsigned star
 		id const *bufs = stage ? fbufs : vbufs;
 		const size_t *offs = stage ? foffs : voffs;
 		const unsigned n = stage ? nfb : nvb;
-		for (unsigned i = 0; i < n && i < 6; i++) {
+		/* 26c: glass draws get every fragment slot up to 7, the whole uniform block (as floats and as halves)
+		 * and tiny buffers (setFragmentBytes of a half, e.g. edr_scale) as raw bytes */
+		const bool glass = strstr(nm.ffn, "glass") != NULL;
+		for (unsigned i = 0; i < n && i < (glass ? 8u : 6u); i++) {
 			if (bufs[i] == nil)
 				continue;
 			const uint8_t *base = (const uint8_t *)[bufs[i] contents];
 			const size_t len = (size_t)[bufs[i] length];
-			if (!base || offs[i] + 32 > len)
+			if (!base || offs[i] >= len)
 				continue;
+			if (offs[i] + 32 > len) {
+				char raw[80] = "";
+				for (size_t k = 0; k < len - offs[i] && k < 16; k++)
+					snprintf(raw + strlen(raw), sizeof(raw) - strlen(raw), "%02x", base[offs[i] + k]);
+				fprintf(stderr, "SweetNativeMetal: DRAWB %u %s%u@%zu raw %s (%zu bytes)\n", seq, stage ? "f" : "v", i,
+				        offs[i], raw, len - offs[i]);
+				continue;
+			}
 			const float *f = (const float *)(base + offs[i]);
 			fprintf(stderr, "SweetNativeMetal: DRAWB %u %s%u@%zu %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
 			        seq, stage ? "f" : "v", i, offs[i], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+			if (glass && stage && offs[i] + 272 <= len) {
+				for (unsigned row = 1; row < 9; row++)
+					fprintf(stderr, "SweetNativeMetal: DRAWB %u f%u+%u %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n", seq, i,
+					        row * 32, f[row * 8], f[row * 8 + 1], f[row * 8 + 2], f[row * 8 + 3], f[row * 8 + 4],
+					        f[row * 8 + 5], f[row * 8 + 6], f[row * 8 + 7]);
+				const __fp16 *hh = (const __fp16 *)(base + offs[i] + 128);
+				char hs[400] = "";
+				for (unsigned k = 0; k < 72; k++)
+					snprintf(hs + strlen(hs), sizeof(hs) - strlen(hs), " %.2f", (float)hh[k]);
+				fprintf(stderr, "SweetNativeMetal: DRAWB %u f%u+128 halves%s\n", seq, i, hs);
+			}
 		}
 	}
+}
+
+/* 26c A/B test (USER: glass grey): /var/local/sweet-glass-noinf present -> before a draw whose fragment function is
+ * a glass shader, +-inf floats in fragment buffer 1's uniform block (GlassBackgroundUniforms, 272 B) become
+ * +-65504 (half max). Hypothesis: inf * 0 = NaN in the translated half math darkens the glass; 65504 * 0 = 0 and
+ * large values still saturate to 1. Checked once a second; counts are logged. */
+static bool
+native_glass_noinf_on(void)
+{
+	static time_t last;
+	static bool on;
+	const time_t now = time(NULL);
+	if (now != last) {
+		struct stat st;
+		last = now;
+		on = stat("/var/local/sweet-glass-noinf", &st) == 0;
+	}
+	return on;
+}
+static void
+native_glass_noinf(const void *render, id const *fbufs, const size_t *foffs, unsigned nfb)
+{
+	if (!native_glass_noinf_on() || nfb < 2 || fbufs[1] == nil)
+		return;
+	pthread_mutex_lock(&native_drawlog_lock);
+	struct native_drawlog_name *e = native_drawlog_slot(render, false);
+	const bool glass = e && strstr(e->ffn, "glass") != NULL;
+	pthread_mutex_unlock(&native_drawlog_lock);
+	if (!glass)
+		return;
+	uint8_t *base = (uint8_t *)[fbufs[1] contents];
+	const size_t len = (size_t)[fbufs[1] length];
+	if (!base || foffs[1] + 272 > len)
+		return;
+	float *f = (float *)(base + foffs[1]);
+	unsigned fixed = 0;
+	for (unsigned k = 0; k < 68; k++)
+		if (isinf(f[k])) {
+			f[k] = f[k] > 0 ? 65504.0f : -65504.0f;
+			fixed++;
+		}
+	static unsigned draws, total;
+	total += fixed;
+	if (++draws <= 4 || (draws & (draws - 1)) == 0)
+		fprintf(stderr, "SweetNativeMetal: glass-noinf %u draws, %u inf floats clamped (%s)\n", draws, total, e->ffn);
+}
+
+/* 26c Glass diagnosis: /var/local/sweet-glass-dump present -> the first three glass draws (fragment function name
+ * contains "glass") write their fragment textures 3 and 4 (before the draw) and colour attachment 0 (after it) to
+ * /var/tmp/glass-<n>-<what>.raw: "SWGD" u32 width, height, Metal pixel format, bytes per pixel, then the rows.
+ * Each dump waits for the GPU first (serialises that frame). backboardd runs as mobile: /var/tmp, not /var/local. */
+static unsigned native_glass_dumps;
+static bool
+native_glass_dump_on(void)
+{
+	static time_t last;
+	static bool on;
+	const time_t now = time(NULL);
+	if (now != last) {
+		struct stat st;
+		last = now;
+		on = stat("/var/local/sweet-glass-dump", &st) == 0;
+		if (!on)
+			native_glass_dumps = 0;
+	}
+	return on;
+}
+static bool
+native_glass_draw(const void *render)
+{
+	pthread_mutex_lock(&native_drawlog_lock);
+	struct native_drawlog_name *e = native_drawlog_slot(render, false);
+	const bool glass = e && strstr(e->ffn, "glass") != NULL;
+	pthread_mutex_unlock(&native_drawlog_lock);
+	return glass;
+}
+/* defined in SweetNativeBlit.inc (needs the mesa table, declared after this file) */
+static void native_glass_write(struct rwa_device *dev, id tex, unsigned n, const char *what);
+/* glass_background(_no_bleed): the variants that read the cached shape map (texture 4); the _sdf ones compute it */
+static bool
+native_glass_map_draw(const void *render)
+{
+	pthread_mutex_lock(&native_drawlog_lock);
+	struct native_drawlog_name *e = native_drawlog_slot(render, false);
+	const bool map = e && strstr(e->ffn, "glass_background") != NULL && strstr(e->ffn, "_sdf") == NULL;
+	pthread_mutex_unlock(&native_drawlog_lock);
+	return map;
+}
+static unsigned
+native_glass_dump_before(struct rwa_device *dev, const void *render, id const *textures, unsigned ntex, id color0)
+{
+	if (!native_glass_dump_on() || native_glass_dumps >= 3 || !native_glass_draw(render))
+		return 0;
+	/* the switch file may hold "WxH": only draws whose fragment texture 4 (the cached shape map) has that size */
+	unsigned fw = 0, fh = 0;
+	FILE *sf = fopen("/var/local/sweet-glass-dump", "r");
+	if (sf) {
+		if (fscanf(sf, "%ux%u", &fw, &fh) != 2)
+			fw = fh = 0;
+		fclose(sf);
+	}
+	if (fw && (ntex <= 4 || textures[4] == nil || [textures[4] width] != fw || [textures[4] height] != fh ||
+	           !native_glass_map_draw(render)))
+		return 0;
+	const unsigned n = ++native_glass_dumps;
+	native_glass_write(dev, color0, n, "rt-before");
+	if (ntex > 3) native_glass_write(dev, textures[3], n, "tex3");
+	if (ntex > 4) native_glass_write(dev, textures[4], n, "tex4");
+	return n;
+}
+static void
+native_glass_dump_after(struct rwa_device *dev, unsigned n, id color0)
+{
+	if (n)
+		native_glass_write(dev, color0, n, "rt-after");
+}
+
+/* A/B diagnosis (dock glass present vs missing at rest): for every logged draw, which colour target object/IOSurface it
+ * goes to, the scissor, the clear mask and the attachment level (the cb pointer separates command buffers). */
+static void
+native_drawlog_where(unsigned seq, const void *cb, id color0, unsigned flags, const unsigned *scissor,
+                     unsigned clear_mask, unsigned level)
+{
+	if (!seq)
+		return;
+	const void *surf = color0 != nil && [color0 respondsToSelector:@selector(iosurface)] ? (const void *)[color0 iosurface] : NULL;
+	char sc[64] = "full";
+	if (flags & 2)
+		snprintf(sc, sizeof(sc), "%u,%u,%ux%u", scissor[0], scissor[1], scissor[2], scissor[3]);
+	fprintf(stderr, "SweetNativeMetal: DRAWW %u cb %p rt %p surf %p sc %s clear %#x lv %u\n", seq, cb, (const void *)color0,
+	        surf, sc, clear_mask, level);
 }

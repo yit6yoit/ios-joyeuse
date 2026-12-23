@@ -246,7 +246,7 @@ int rwa_command_poll(struct rwa_device *d,uint64_t fence,bool give_up,char *why,
 }
 int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned count,unsigned mask,
                const float values[8][4],struct rwa_texture *depth,const float *z,const unsigned *s,
-               char *why,size_t n)
+               const unsigned *levels,const unsigned *layers,char *why,size_t n)
 {
    if(!d || d->lost || count>8 || (mask>>count)){say(why,n,"invalid clear attachments");return -1;}
    for(unsigned i=0;i<count;i++)if(mask&(1u<<i)) {
@@ -255,11 +255,13 @@ int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned cou
       if(!(res->bind&PIPE_BIND_RENDER_TARGET) || util_format_is_pure_integer(res->format)) {
          say(why,n,"interface: clear requires a floating-point or normalized render target");return -1;
       }
-      struct pipe_surface *surface=native_render_surface(color[i]);
+      const unsigned lv=levels?levels[i]:0,ly=layers?layers[i]:0,alv=lv+color[i]->native_base_level;
+      if(alv>res->last_level){say(why,n,"clear attachment %u level %u is beyond its %u levels",i,alv,res->last_level+1);return -1;}
+      struct pipe_surface *surface=(lv||ly)?native_render_surface_at(color[i],lv,ly):native_render_surface(color[i]);
       if(!surface){say(why,n,"failed to create clear surface");return -1;}
       union pipe_color_union value;
       memcpy(value.f,values[i],sizeof(value.f));
-      d->pipe->clear_render_target(d->pipe,surface,&value,0,0,res->width0,res->height0,false);
+      d->pipe->clear_render_target(d->pipe,surface,&value,0,0,u_minify(res->width0,alv),u_minify(res->height0,alv),false);
       pipe_surface_reference(&surface,NULL);
    }
    if(z || s) {
@@ -275,4 +277,123 @@ int rwa_clear(struct rwa_device *d,struct rwa_texture *const *color,unsigned cou
       pipe_surface_reference(&surface,NULL);
    }
    return d->in_command?0:finish_or_say_why(d,true,"clear",why,n);
+}
+
+/*
+ * 26c: MTLBlitCommandEncoder over Gallium. QuartzCore copies the backdrop of a Liquid Glass / blur element out of
+ * the frame it is drawing with a blit, then downsamples and blurs that copy. The donor answered
+ * -blitCommandEncoder with nil, so every copy was a message to nil: the effects sampled a never-written texture
+ * (USER: dock and Control Centre blur missing, the glass grey).
+ */
+/* pipe_box filled by hand (Mesa 25.0.7 has no util/u_box.h on this include path) */
+static void native_box(struct pipe_box *b,int x,int y,int z,int w,int h,int d)
+{
+   memset(b,0,sizeof *b);b->x=x;b->y=y;b->z=z;b->width=w;b->height=h;b->depth=d;
+}
+static unsigned native_layers(const struct pipe_resource *r,unsigned level)
+{
+   return r->target==PIPE_TEXTURE_3D?u_minify(r->depth0,level):r->array_size;
+}
+unsigned rwa_texture_levels(const struct rwa_texture *t){return t&&t->res?(t->native_levels?t->native_levels:t->res->last_level+1):0;}
+unsigned rwa_texture_slices(const struct rwa_texture *t){return t&&t->res?native_layers(t->res,0):0;}
+static unsigned native_blit_told;
+int rwa_copy_texture(struct rwa_device *d,struct rwa_texture *src,unsigned src_slice,unsigned src_level,
+                     const unsigned so[3],const unsigned size[3],struct rwa_texture *dst,unsigned dst_slice,
+                     unsigned dst_level,const unsigned dor[3],char *why,size_t n)
+{
+   if(!d || d->lost || !src || !dst || !src->res || !dst->res){say(why,n,"blit: invalid texture copy");return -1;}
+   struct pipe_resource *s=src->res,*t=dst->res;
+   src_level+=src->native_base_level;src_slice+=src->native_base_layer;   /* 26c views */
+   dst_level+=dst->native_base_level;dst_slice+=dst->native_base_layer;
+   if(src_level>s->last_level || dst_level>t->last_level){say(why,n,"blit: copy level outside the texture");return -1;}
+   if(!size[0] || !size[1] || !size[2])return 0;
+   const unsigned sw=u_minify(s->width0,src_level),sh=u_minify(s->height0,src_level);
+   const unsigned tw=u_minify(t->width0,dst_level),th=u_minify(t->height0,dst_level);
+   if(so[0]+size[0]>sw || so[1]+size[1]>sh || dor[0]+size[0]>tw || dor[1]+size[1]>th){
+      say(why,n,"blit: copy rectangle %ux%u at %u,%u -> %u,%u outside %ux%u / %ux%u",size[0],size[1],so[0],so[1],
+          dor[0],dor[1],sw,sh,tw,th);return -1;
+   }
+   /* 2D arrays and cubes: z is the slice; 3D: z is the depth origin and the slice is 0 */
+   const unsigned sz=s->target==PIPE_TEXTURE_3D?so[2]:src_slice,tz=t->target==PIPE_TEXTURE_3D?dor[2]:dst_slice;
+   struct pipe_box box;native_box(&box,so[0],so[1],sz,size[0],size[1],size[2]);
+   if(s->format==t->format || util_format_get_blocksize(s->format)==util_format_get_blocksize(t->format)) {
+      /* Metal requires copy-compatible formats: a plain byte copy, as Metal defines it */
+      d->pipe->resource_copy_region(d->pipe,t,dst_level,dor[0],dor[1],tz,s,src_level,&box);
+   } else {
+      struct pipe_blit_info b;memset(&b,0,sizeof b);
+      b.src.resource=s;b.src.level=src_level;b.src.format=s->format;b.src.box=box;
+      b.dst.resource=t;b.dst.level=dst_level;b.dst.format=t->format;native_box(&b.dst.box,dor[0],dor[1],tz,size[0],size[1],size[2]);
+      b.mask=util_format_get_mask(t->format);b.filter=PIPE_TEX_FILTER_NEAREST;
+      d->pipe->blit(d->pipe,&b);
+   }
+   if(native_blit_told++<12)
+      fprintf(stderr,"SweetNativeMetal: blit copy %ux%ux%u level %u slice %u (%s) -> level %u slice %u (%s)\n",
+              size[0],size[1],size[2],src_level,src_slice,util_format_short_name(s->format),dst_level,dst_slice,
+              util_format_short_name(t->format));
+   d->native_buffer_writes=true;
+   return d->in_command?0:finish_or_say_why(d,true,"blit copy",why,n);
+}
+int rwa_generate_mipmaps(struct rwa_device *d,struct rwa_texture *tex,char *why,size_t n)
+{
+   if(!d || d->lost || !tex || !tex->res){say(why,n,"blit: invalid mipmap texture");return -1;}
+   struct pipe_resource *r=tex->res;
+   const unsigned base=tex->native_base_level,last=tex->native_levels?base+tex->native_levels-1:r->last_level;
+   for(unsigned l=base+1;l<=last;l++) {
+      struct pipe_blit_info b;memset(&b,0,sizeof b);
+      b.src.resource=r;b.src.level=l-1;b.src.format=r->format;
+      b.dst.resource=r;b.dst.level=l;b.dst.format=r->format;
+      native_box(&b.src.box,0,0,0,u_minify(r->width0,l-1),u_minify(r->height0,l-1),native_layers(r,l-1));
+      native_box(&b.dst.box,0,0,0,u_minify(r->width0,l),u_minify(r->height0,l),native_layers(r,l));
+      b.mask=util_format_get_mask(r->format);
+      b.filter=util_format_is_pure_integer(r->format)?PIPE_TEX_FILTER_NEAREST:PIPE_TEX_FILTER_LINEAR;
+      d->pipe->blit(d->pipe,&b);
+   }
+   static unsigned told;
+   if(told++<6)fprintf(stderr,"SweetNativeMetal: blit mipmaps %ux%u %s, %u levels\n",r->width0,r->height0,
+                       util_format_short_name(r->format),r->last_level+1);
+   return d->in_command?0:finish_or_say_why(d,true,"mipmaps",why,n);
+}
+int rwa_copy_buffer(struct rwa_device *d,struct rwa_buffer *src,size_t so,struct rwa_buffer *dst,size_t dof,
+                    size_t size,char *why,size_t n)
+{
+   if(!d || d->lost || !src || !dst){say(why,n,"blit: invalid buffer copy");return -1;}
+   if(!size)return 0;
+   if(so>src->size || size>src->size-so || dof>dst->size || size>dst->size-dof || size>UINT32_MAX){
+      say(why,n,"blit: buffer copy of %zu bytes outside its buffers",size);return -1;
+   }
+   struct pipe_box box;native_box(&box,(int)so,0,0,(int)size,1,1);
+   d->pipe->resource_copy_region(d->pipe,dst->res,0,(unsigned)dof,0,0,src->res,0,&box);
+   native_invalidate_constants(d);d->native_buffer_writes=true;
+   return d->in_command?0:finish_or_say_why(d,true,"buffer copy",why,n);
+}
+int rwa_fill_buffer(struct rwa_device *d,struct rwa_buffer *buf,size_t off,size_t size,uint8_t value,char *why,size_t n)
+{
+   if(!d || d->lost || !buf){say(why,n,"blit: invalid buffer fill");return -1;}
+   if(!size)return 0;
+   if(off>buf->size || size>buf->size-off || size>UINT32_MAX){say(why,n,"blit: fill outside its buffer");return -1;}
+   d->pipe->clear_buffer(d->pipe,buf->res,(unsigned)off,(unsigned)size,&value,1);
+   native_invalidate_constants(d);d->native_buffer_writes=true;
+   return d->in_command?0:finish_or_say_why(d,true,"buffer fill",why,n);
+}
+
+struct rwa_texture *rwa_texture_view(struct rwa_texture *p,unsigned first_level,unsigned levels,unsigned first_layer,
+                                     unsigned layers,char *why,size_t n)
+{
+   if(!p || !p->res){say(why,n,"view of nothing");return NULL;}
+   const unsigned pl=p->native_levels?p->native_levels:p->res->last_level+1;
+   const unsigned pa=p->native_layers?p->native_layers:(p->layers?p->layers:1);
+   if(!levels || first_level+levels>pl){say(why,n,"view levels %u+%u outside the texture's %u",first_level,levels,pl);return NULL;}
+   if(!layers || first_layer+layers>pa){say(why,n,"view slices %u+%u outside the texture's %u",first_layer,layers,pa);return NULL;}
+   struct rwa_texture *v=malloc(sizeof *v);
+   if(!v){say(why,n,"out of memory for a texture view");return NULL;}
+   *v=*p;
+   v->view=NULL;v->native_surface=NULL;v->res=NULL;
+   pipe_resource_reference(&v->res,p->res);
+   v->native_base_level=p->native_base_level+first_level;v->native_levels=levels;
+   v->native_base_layer=p->native_base_layer+first_layer;v->native_layers=layers;
+   v->layers=layers;
+   v->shape.width=u_minify(p->res->width0,v->native_base_level);
+   v->shape.height=u_minify(p->res->height0,v->native_base_level);
+   v->shape.mip_levels=levels;v->shape.array_length=layers;
+   return v;
 }

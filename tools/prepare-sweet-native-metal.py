@@ -1670,6 +1670,7 @@ ensure_function_encoder(void)
         '\treturn [[SweetNativeMetalRenderPipeline alloc] initWithRedwoodDevice:self\n')
     s=replace(s,'\tif (mesa.render_draw([work->render render], &draw, why, size) != 0) {',
         '\tconst unsigned dl = native_drawlog_next();\n'
+        '\tunsigned gdump = 0;\n'
         '\t{\n'
         '\t\tif (dl)\n'
         '\t\t\tnative_drawlog_draw(dl, [work->render render], (unsigned)work->primitive,\n'
@@ -1683,6 +1684,10 @@ ensure_function_encoder(void)
         '\t\t\t    (unsigned)work->indexType, (size_t)work->indexBufferOffset, work->baseVertex,\n'
         '\t\t\t    work->vertexBuffers, work->vertexBufferOffsets, work->vertexBufferCount,\n'
         '\t\t\t    work->buffers, work->bufferOffsets, work->count);\n'
+        '\t\tnative_drawlog_where(dl, (const void *)self, work->colorCount ? work->color[0] : nil, work->nativeFlags,\n'
+        '\t\t    work->nativeScissor, work->nativeClearMask, work->colorCount ? work->nativeColorLevel[0] : 0);\n'
+        '\t\tnative_glass_noinf([work->render render], work->buffers, work->bufferOffsets, work->count);\n'
+        '\t\tgdump = native_glass_dump_before([[_queue device] mesaDevice], [work->render render], work->textures, work->textureCount, work->colorCount ? work->color[0] : nil);\n'
         '\t}\n'
         '\tif (mesa.render_draw([work->render render], &draw, why, size) != 0) {')
     # iOS 26 (26b6g): -setThreadgroupMemoryLength:atIndex: reaches the dispatch (air_metal.h rwa_bindings
@@ -1714,6 +1719,7 @@ ensure_function_encoder(void)
     # DRAWTIME (frontend/SweetNativeDrawLog.inc, iOS 26 slow frames): a timed draw log flushes and waits per draw.
     s=replace(s,'\t\trw_print("the draw failed: %s\\n", why);\n\t\t[self failWith:why];\n\t\treturn NO;\n\t}\n\treturn YES;\n}\n',
         '\t\trw_print("the draw failed: %s\\n", why);\n\t\t[self failWith:why];\n\t\treturn NO;\n\t}\n'
+        '\tnative_glass_dump_after([[_queue device] mesaDevice], gdump, work->colorCount ? work->color[0] : nil);\n'
         '\tif (dl && native_drawlog_time_on) {\n'
         '\t\tstruct timespec t0, t1;\n'
         '\t\tchar fwhy[256] = {0};\n'
@@ -1732,6 +1738,209 @@ ensure_function_encoder(void)
     # The donor includes structs by hand in two files; only the drawable shim's
     # geometry record remains local. The AIR header itself is shared above.
     return p
+
+def adapt_blit(path):
+    # 26c: a real MTLBlitCommandEncoder (frontend/SweetNativeBlit.inc). The donor answered -blitCommandEncoder
+    # with nil, so QuartzCore's backdrop copies (Liquid Glass, Control Centre, dock blur) were messages to nil
+    # and the effects sampled never-written textures (USER: grey glass, no blur). Copies are recorded as work
+    # and run in order at commit through backend/sweet_native_ext.c (rwa_copy_texture, rwa_generate_mipmaps,
+    # rwa_copy_buffer, rwa_fill_buffer).
+    s=path.read_text()
+    s=replace(s,'    BOOL nativeClearOnly, nativeBarrier;\n',
+        '    BOOL nativeClearOnly, nativeBarrier;\n'
+        '    unsigned nativeBlit;   /* 1 texture copy, 2 mipmaps, 3 buffer copy, 4 buffer fill; color[0]/color[1] = src/dst */\n'
+        '    unsigned blitSrcSlice, blitSrcLevel, blitDstSlice, blitDstLevel, blitSrcOrigin[3], blitSize[3], blitDstOrigin[3];\n'
+        '    size_t blitSrcOffset, blitDstOffset, blitBytes;\n'
+        '    uint8_t blitValue;\n')
+    s=replace(s,'        if(work->nativeBarrier) {\n',
+        '        if(work->nativeBlit) {\n'
+        '            struct rwa_device *md=[[_queue device] mesaDevice];int brc=0;\n'
+        '            switch(work->nativeBlit){\n'
+        '            case 1: brc=rwa_copy_texture(md,[work->color[0] mesaTexture],work->blitSrcSlice,work->blitSrcLevel,work->blitSrcOrigin,\n'
+        '                                         work->blitSize,[work->color[1] mesaTexture],work->blitDstSlice,work->blitDstLevel,\n'
+        '                                         work->blitDstOrigin,why,sizeof why);break;\n'
+        '            case 2: brc=rwa_generate_mipmaps(md,[work->color[0] mesaTexture],why,sizeof why);break;\n'
+        '            case 3: brc=rwa_copy_buffer(md,[work->color[0] mesaBuffer],work->blitSrcOffset,[work->color[1] mesaBuffer],\n'
+        '                                        work->blitDstOffset,work->blitBytes,why,sizeof why);break;\n'
+        '            case 4: brc=rwa_fill_buffer(md,[work->color[0] mesaBuffer],work->blitDstOffset,work->blitBytes,work->blitValue,why,sizeof why);break;\n'
+        '            }\n'
+        '            if(brc){rw_print("the blit failed: %s\\n",why);[self failWith:why];goto done;}\n'
+        '            continue;\n'
+        '        }\n'
+        '        if(work->nativeBarrier) {\n')
+    s=replace(s,'- (id)blitCommandEncoder          { return nil; }',
+        '- (id)blitCommandEncoder          { return native_blit_encoder_new(self); }\n'
+        '- (id)blitCommandEncoderWithDescriptor:(id)descriptor { (void)descriptor; return native_blit_encoder_new(self); }')
+    s=replace(s,'@implementation SweetNativeMetalCommandBuffer {',
+        'static id native_blit_encoder_new(id commandBuffer);\n@implementation SweetNativeMetalCommandBuffer {')
+    s+='\n#include "SweetNativeBlit.inc"\n'
+    path.write_text(s)
+    shutil.copy2(NATIVE/'frontend/SweetNativeBlit.inc',path.parent/'SweetNativeBlit.inc')
+
+def adapt_attachment_levels(donor, frontend):
+    # 26c (USER: Liquid Glass grey): render passes ignored MTLRenderPassColorAttachmentDescriptor.level/.slice and
+    # always drew into mip level 0. QuartzCore's blur builds a mip chain (pass n renders level n, samples level
+    # n-1), so every pass overwrote level 0 with samples of never-written levels: the glass backdrop texture
+    # dumped as all zeros (/var/local/sweet-glass-dump). Draws and clears now target the attachment's level/layer.
+    air=donor/'tools/mesa/air'
+    p=air/'air_metal.h';s=p.read_text()
+    s=replace(s,'    unsigned native_flags; /* bit0 viewport, bit1 scissor, bit2 blend */',
+        '    unsigned native_flags; /* bit0 viewport, bit1 scissor, bit2 blend */\n'
+        '    unsigned native_color_level[8], native_color_layer[8]; /* 26c: attachment level/slice */')
+    p.write_text(s)
+    p=air/'air_metal.c';s=p.read_text()
+    s=replace(s,'static uint64_t native_now_ns(void);\nstatic void native_draw_checkpoint(',
+        'static struct pipe_surface *\n'
+        'native_render_surface_at(struct rwa_texture *texture, unsigned level, unsigned layer)\n'
+        '{\n'
+        '   struct pipe_surface tmpl = { .format = texture->res->format };\n'
+        '   tmpl.u.tex.level = level;\n'
+        '   tmpl.u.tex.first_layer = layer;\n'
+        '   tmpl.u.tex.last_layer = layer;\n'
+        '   return texture->device->pipe->create_surface(texture->device->pipe, texture->res, &tmpl);\n'
+        '}\n\n'
+        'static uint64_t native_now_ns(void);\nstatic void native_draw_checkpoint(')
+    s=replace(s,'''      unsigned tw = t->shape.width;
+      unsigned th = t->shape.height ? t->shape.height : 1;
+      if (i == 0) {''','''      const unsigned lv = draw->native_color_level[i];
+      if (lv > t->res->last_level) {
+         say(why, why_size, "colour attachment %u is level %u of a texture with %u levels", i, lv,
+             t->res->last_level + 1);
+         return -1;
+      }
+      unsigned tw = u_minify(t->shape.width, lv);
+      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, lv);
+      if (i == 0) {''')
+    # Metal renders a pass with attachments of different sizes into the smallest common area (renderTargetWidth/
+    # Height = the minimum); QuartzCore's blur draws into level n of attachment 0 with attachment 1 at full size
+    # (26c: "colour attachment 1 is 256x192 and attachment 0 is 128x96" -> dropped passes -> flicker).
+    s=replace(s,'''      } else if (tw != w || th != h) {
+         say(why, why_size, "colour attachment %u is %ux%u and attachment 0 is %ux%u", i,
+             tw, th, w, h);
+         return -1;
+      }''','''      } else {
+         w = MIN2(w, tw);
+         h = MIN2(h, th);
+      }''')
+    s=replace(s,'''      } else if (tw != w || th != h) {
+         say(why, why_size, "the depth attachment is %ux%u and colour attachment 0 is %ux%u",''','''      } else if (tw < w || th < h) {
+         say(why, why_size, "the depth attachment is %ux%u, smaller than the colour area %ux%u",''')
+    s=replace(s,'      surf[i] = native_render_surface(draw->color[i]);\n',
+        '      surf[i] = (draw->native_color_level[i] || draw->native_color_layer[i])\n'
+        '         ? native_render_surface_at(draw->color[i], draw->native_color_level[i], draw->native_color_layer[i])\n'
+        '         : native_render_surface(draw->color[i]);\n')
+    s=replace(s,'             device->batch_fb.cbufs[i]->texture == fb.cbufs[i]->texture;\n',
+        '             device->batch_fb.cbufs[i]->texture == fb.cbufs[i]->texture &&\n'
+        '             device->batch_fb.cbufs[i]->u.tex.level == fb.cbufs[i]->u.tex.level &&\n'
+        '             device->batch_fb.cbufs[i]->u.tex.first_layer == fb.cbufs[i]->u.tex.first_layer;\n')
+    p.write_text(s)
+    s=frontend.read_text()
+    s=replace(s,'    float nativeClearColors[8][4];\n',
+        '    float nativeClearColors[8][4];\n    unsigned nativeColorLevel[8], nativeColorLayer[8];   /* 26c */\n')
+    s=replace(s,'    float _nativeClearColors[8][4];\n',
+        '    float _nativeClearColors[8][4];\n    unsigned _nativeColorLevel[8], _nativeColorLayer[8];   /* 26c */\n')
+    s=replace(s,'\t\t_color[i] = texture;\n',
+        '\t\t_color[i] = texture;\n'
+        '\t\t_nativeColorLevel[i] = (unsigned)[attachment level];\n'
+        '\t\t_nativeColorLayer[i] = (unsigned)([texture textureType] == MTLTextureType3D ? [attachment depthPlane]\n'
+        '\t\t                                                                         : [attachment slice]);\n')
+    s=replace(s,'    memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);\n    _nativeClearMask=0;',
+        '    memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);\n'
+        '    memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);\n'
+        '    memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);\n    _nativeClearMask=0;')
+    s=replace(s,'work->nativeClearMask=_nativeClearMask;memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);',
+        'work->nativeClearMask=_nativeClearMask;memcpy(work->nativeClearColors,_nativeClearColors,sizeof _nativeClearColors);\n'
+        '        memcpy(work->nativeColorLevel,_nativeColorLevel,sizeof _nativeColorLevel);'
+        'memcpy(work->nativeColorLayer,_nativeColorLayer,sizeof _nativeColorLayer);')
+    s=replace(s,'        .native_flags=work->nativeFlags,\n',
+        '        .native_flags=work->nativeFlags,\n'
+        '        .native_color_level={work->nativeColorLevel[0],work->nativeColorLevel[1],work->nativeColorLevel[2],work->nativeColorLevel[3],\n'
+        '                             work->nativeColorLevel[4],work->nativeColorLevel[5],work->nativeColorLevel[6],work->nativeColorLevel[7]},\n'
+        '        .native_color_layer={work->nativeColorLayer[0],work->nativeColorLayer[1],work->nativeColorLayer[2],work->nativeColorLayer[3],\n'
+        '                             work->nativeColorLayer[4],work->nativeColorLayer[5],work->nativeColorLayer[6],work->nativeColorLayer[7]},\n')
+    s=replace(s,'work->clearsDepth?&work->clearDepth:NULL,work->clearsStencil?&work->clearStencil:NULL,\n                         why,sizeof why)',
+        'work->clearsDepth?&work->clearDepth:NULL,work->clearsStencil?&work->clearStencil:NULL,\n'
+        '                         work->nativeColorLevel,work->nativeColorLayer,why,sizeof why)')
+    frontend.write_text(s)
+
+def adapt_level_views(donor, frontend):
+    # 26c: texture views of a level/layer range (QuartzCore's blur samples and renders single mip levels: "a texture
+    # view is not implemented; nil (format 80 type 2 levels 1+1 ...)" -> the deeper blur and the dock/App Library
+    # glass platters were drawn from nil). A view shares the parent's pipe_resource with a base level/layer that
+    # sampling, image, render-surface, read/write, copy and mipmap paths add (backend rwa_texture_view).
+    air=donor/'tools/mesa/air'
+    p=air/'air_metal.c';s=p.read_text()
+    s=replace(s,'   bool shader_read, shader_write;\n};',
+        '   bool shader_read, shader_write;\n'
+        '   unsigned native_base_level, native_levels, native_base_layer, native_layers;   /* 26c views (0 levels = whole) */\n};')
+    s=replace(s,'            u_sampler_view_default_template(&tmpl, t->res, t->res->format);\n',
+        '            u_sampler_view_default_template(&tmpl, t->res, t->res->format);\n'
+        '            if (t->native_levels) {\n'
+        '               tmpl.u.tex.first_level = t->native_base_level;\n'
+        '               tmpl.u.tex.last_level = t->native_base_level + t->native_levels - 1;\n'
+        '            }\n'
+        '            if (t->native_layers) {\n'
+        '               tmpl.u.tex.first_layer = t->native_base_layer;\n'
+        '               tmpl.u.tex.last_layer = t->native_base_layer + t->native_layers - 1;\n'
+        '            }\n')
+    s=replace(s,'            .u.tex.level = 0,','            .u.tex.level = t->native_base_level,')
+    s=replace(s,'         texture->res, &(struct pipe_surface){ .format = texture->res->format });',
+        '         texture->res, &(struct pipe_surface){ .format = texture->res->format,\n'
+        '            .u.tex.level = texture->native_base_level, .u.tex.first_layer = texture->native_base_layer,\n'
+        '            .u.tex.last_layer = texture->native_base_layer });')
+    s=replace(s,'   tmpl.u.tex.level = level;\n   tmpl.u.tex.first_layer = layer;\n   tmpl.u.tex.last_layer = layer;\n',
+        '   tmpl.u.tex.level = level + texture->native_base_level;\n'
+        '   tmpl.u.tex.first_layer = layer + texture->native_base_layer;\n'
+        '   tmpl.u.tex.last_layer = layer + texture->native_base_layer;\n')
+    s=replace(s,'      if (lv > t->res->last_level) {','      if (lv + t->native_base_level > t->res->last_level) {')
+    s=replace(s,'''                  size_t stride, char *why, size_t why_size)
+{
+   struct pipe_box box;
+   size_t row;
+''','''                  size_t stride, char *why, size_t why_size)
+{
+   struct pipe_box box;
+   size_t row;
+   level += texture->native_base_level;   /* 26c views */
+   layer += texture->native_base_layer;
+''')
+    s=replace(s,'''{
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_box box;
+   size_t row;
+''','''{
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_box box;
+   size_t row;
+   level += texture->native_base_level;   /* 26c views */
+   layer += texture->native_base_layer;
+''')
+    p.write_text(s)
+    s=frontend.read_text()
+    s=replace(s,'\tstatic unsigned refused;\n','''	/* 26c: a level/slice range in the same format (QuartzCore's blur reads and renders single mip levels) */
+	if (format == sf && !_nativeSurface && levels.length >= 1 && (type == _shape.type || (type == 2 && _shape.type == 3))) {
+		char vwhy[256] = { 0 };
+		const unsigned nsl = slices.length ? (unsigned)slices.length : 1;
+		struct rwa_texture *v = rwa_texture_view(_texture, (unsigned)levels.location, (unsigned)levels.length,
+		                                         (unsigned)slices.location, nsl, vwhy, sizeof vwhy);
+		if (v) {
+			struct rwa_texture_shape vs = _shape;
+			vs.width = _shape.width >> levels.location ? _shape.width >> levels.location : 1;
+			vs.height = _shape.height >> levels.location ? _shape.height >> levels.location : 1;
+			vs.mip_levels = (unsigned)levels.length;
+			vs.array_length = nsl;
+			vs.type = (unsigned)type;
+			static unsigned made;
+			if (made++ < 8)
+				rw_print("texture view made: levels %lu+%lu slices %lu+%u of %ux%u -> %ux%u\\n", (unsigned long)levels.location,
+				         (unsigned long)levels.length, (unsigned long)slices.location, nsl, _shape.width, _shape.height, vs.width, vs.height);
+			return [[SweetNativeMetalTexture alloc] initWithRedwoodDevice:_owner texture:v shape:&vs];
+		}
+		rw_print("texture view refused by the backend: %s\\n", vwhy);
+	}
+	static unsigned refused;
+''')
+    frontend.write_text(s)
 
 def serialize_methods(path):
     s=path.read_text()
@@ -1858,6 +2067,42 @@ def adapt_ssbo_offsets(donor):
    }""")
     p.write_text(s)
 
+def adapt_glass_debug(donor):
+    # Diagnostic (off without /var/local/sweet-glass-dbg): bisects the glass_background_no_bleed fragment.
+    air=donor/'tools/mesa/air'
+    shutil.copy2(NATIVE/'backend/air_glass_debug.inc',air/'air_glass_debug.inc')
+    p=air/'air_metal.c';s=p.read_text()
+    s=replace(s,'#include "air_stage_link.inc"\n','#include "air_stage_link.inc"\n#include "air_glass_debug.inc"\n')
+    s=replace(s,"""   slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
+""","""   slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
+   native_glass_debug(fs, render->finfo.entry_point);   /* after the shapes: its extra reads are not the module's */
+""")
+    s=replace(s,"""         views[r->index] = t->view;
+""","""         native_glass_view_log(stage, r->index, t->res, t->view, t);
+         views[r->index] = t->view;
+""")
+    s=replace(s,'#include <time.h>\n','#include <time.h>\n#include <unistd.h>\n')
+    p.write_text(s)
+
+def adapt_bicubic_sampler(donor):
+    # 26cI: with the GPU, SpringBoard's RenderBox builds sampler states with MTLSamplerMinMagFilter 2 (bicubic, which
+    # newer Metal has and A618 does not) and aborts "unable to allocate sampler state" when the device answers nil.
+    # Sample it as linear, the closest filter this GPU has (air_run does the same for filter::bicubic in a shader).
+    p=donor/'tools/mesa/air'/'air_metal.c';s=p.read_text()
+    s=replace(s,"""   if (st->min_filter > RWA_FILTER_LINEAR || st->mag_filter > RWA_FILTER_LINEAR) {
+""","""   /* sweet: MTLSamplerMinMagFilter 2 (bicubic) is sampled as linear; A618 has no bicubic filter */
+   const unsigned sweet_min_filter = st->min_filter == 2 ? RWA_FILTER_LINEAR : st->min_filter;
+   const unsigned sweet_mag_filter = st->mag_filter == 2 ? RWA_FILTER_LINEAR : st->mag_filter;
+   if (sweet_min_filter > RWA_FILTER_LINEAR || sweet_mag_filter > RWA_FILTER_LINEAR) {
+""")
+    s=replace(s,"""      .min_img_filter = st->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+""","""      .min_img_filter = sweet_min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+""")
+    s=replace(s,"""      .mag_img_filter = st->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+""","""      .mag_img_filter = sweet_mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+""")
+    p.write_text(s)
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('donor',type=Path,help='disposable export of the pinned donor')
@@ -1865,6 +2110,11 @@ def main():
     adapt_backend(args.donor)
     adapt_ssbo_offsets(args.donor)
     frontend=adapt_frontend(args.donor)
+    adapt_blit(frontend)
+    adapt_attachment_levels(args.donor, frontend)
+    adapt_level_views(args.donor, frontend)
+    adapt_glass_debug(args.donor)
+    adapt_bicubic_sampler(args.donor)
     serialize_methods(frontend)
     print('Prepared native Sweet Metal sources:',args.donor)
 

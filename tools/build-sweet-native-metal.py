@@ -173,6 +173,52 @@ def kernel_abi_header():
         if required not in header.read_text():raise SystemExit('Kernel ABI header lost '+required)
     return header
 
+def adapt_disk_cache(mesa):
+    # 26c: the donor turns the ir3 disk cache off on Apple (no GNU build id in a Mach-O library), so every shader variant was compiled
+    # on backboardd's render thread at its first draw after each start (spindump timeline: ir3/NIR/SHA1 inside 30-100 ms render stretches).
+    # Key the cache on this build instead: a random id written into the source at build time, so a new build never reuses old shaders.
+    import uuid
+    p=mesa/'src/freedreno/ir3/ir3_disk_cache.c';text=p.read_text()
+    needle="""#ifdef __APPLE__
+   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
+   return;
+#else"""
+    if text.count(needle)!=1:raise SystemExit('ir3 disk cache Apple stub changed')
+    text=text.replace(needle,"""#ifdef __APPLE__
+   {
+      /* Sweet: no GNU build id in Mach-O; key the cache on this library's own build */
+      static const char id[] = "sweet-native-%s";
+      const char *renderer = fd_dev_name(compiler->dev_id);
+      struct mesa_sha1 c;
+      uint8_t h[20];
+      char timestamp[41];
+      _mesa_sha1_init(&c);
+      _mesa_sha1_update(&c, id, sizeof(id) - 1);
+      _mesa_sha1_final(&c, h);
+      _mesa_sha1_format(timestamp, h);
+      compiler->disk_cache = disk_cache_create(renderer, timestamp, ir3_shader_debug_hash_key());
+      return;
+   }
+#else"""%uuid.uuid4().hex)
+    p.write_text(text)
+
+def adapt_tex_prefetch(mesa):
+    # 26c: the FS pre-dispatch texture fetch reads 0 for glass_background_no_bleed's shape map (dock and Search-pill
+    # glass vanish after a home-screen scroll); the same read as an ordinary sam (nudged coordinates, explicit level or
+    # texel fetch) is right. Cause of the bad prefetch not known. Off by default; IR3_SWEET_PREFETCH=1 in
+    # /var/local/sweet-native-env turns it back on for comparison.
+    p=mesa/'src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c';text=p.read_text()
+    needle="""   bool progress = false;
+
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+"""
+    if text.count(needle)!=1:raise SystemExit('tex prefetch pass changed')
+    text=text.replace(needle,needle+"""
+   if (!getenv("IR3_SWEET_PREFETCH"))
+      return false;
+""")
+    p.write_text('#include <stdlib.h>\n'+text)
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -189,6 +235,8 @@ def prepare_mesa(donor,archive):
         with (donor/'tools/mesa'/name).open('rb') as patch:
             run('patch','--batch','--forward','--fuzz=0','-p1',cwd=mesa,stdin=patch)
     adapt_submit_merging(mesa)
+    adapt_tex_prefetch(mesa)
+    adapt_disk_cache(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()
@@ -273,7 +321,7 @@ cpp_std = 'c++17'
       '-Dplatforms=','-Dglx=disabled','-Degl=disabled','-Dgbm=disabled','-Dosmesa=false',
       '-Dopengl=false','-Dgles1=disabled','-Dgles2=disabled','-Dllvm=disabled',
       '-Dshared-glapi=disabled','-Dzstd=disabled','-Dxmlconfig=disabled','-Dexpat=disabled',
-      '-Dshader-cache=disabled','-Dvalgrind=disabled','-Dlibunwind=disabled','-Dglvnd=disabled',
+      '-Dshader-cache=enabled','-Dvalgrind=disabled','-Dlibunwind=disabled','-Dglvnd=disabled',
       '-Dvideo-codecs=','-Dtools=','-Dgallium-vdpau=disabled','-Dgallium-va=disabled',
       '-Dgallium-xa=disabled','-Dlmsensors=disabled','-Dbuild-tests=false',
       '-Dbuildtype=release','-Db_ndebug=true']
