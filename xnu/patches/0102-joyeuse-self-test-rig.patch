@@ -18,7 +18,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/joyeuse_rig.c
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,254 @@
 +/*
 + * JOYEUSE self-test rig: lets a PC test a build with nobody at the phone. Off unless rigsecs=N.
 + *
@@ -46,7 +46,8 @@ new file mode 100644
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +
-+extern kern_return_t thread_terminate(thread_t);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
 +extern int sweet_pon_reason_prepare(void);
 +extern int sweet_pon_reason_bootloader(void);
 +extern int sweet_ufs_rig_write(uint64_t block, const volatile uint64_t *src, uint32_t bytes);

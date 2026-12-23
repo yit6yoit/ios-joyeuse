@@ -18,7 +18,7 @@ diff --git a/bsd/dev/sweet_files.c b/bsd/dev/sweet_files.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_files.c
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,380 @@
 +/*
 + * File server for the running iOS root, over USB Ethernet: TCP
 + * 192.168.7.2:2223 (on the Mac: 127.0.0.1:2223 through FlameBridge,
@@ -30,6 +30,7 @@ new file mode 100644
 + *   MKDIR <path> <mode-octal>\n                   -> "OK\n"
 + *   LINK <target> <path>\n                        -> "OK\n"  (symlink)
 + *   RM <path>\n                                   -> "OK\n"
++ *   MOVE <path> <new path>\n                      -> "OK\n"  (rename: files and folders; 0103)
 + *   CHMOD <path> <mode-octal>\n                   -> "OK\n"
 + *   SYNC\n                                        -> "OK\n"  (0168)
 + *   SCREEN\n, TOUCH, SWIPE, KEY, FASTBOOT: joyeuse_rig.c, only with rigsecs=N (0103)
@@ -64,6 +65,7 @@ new file mode 100644
 +extern int sweet_vfs_mkdir(const char *path, int mode);
 +extern int sweet_vfs_symlink(const char *target, const char *link);
 +extern int sweet_vfs_unlink(const char *path);
++extern int sweet_vfs_rename(const char *from, const char *to);
 +extern kern_return_t thread_terminate(thread_t);
 +struct sync_args;
 +extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
@@ -327,6 +329,8 @@ new file mode 100644
 +		}
 +	} else if (!strcmp(line, "LINK") && arg2) {
 +		err = sweet_vfs_symlink(arg1, arg2);
++	} else if (!strcmp(line, "MOVE") && arg2) {
++		err = sweet_vfs_rename(arg1, arg2);
 +	} else if (!strcmp(line, "RM")) {
 +		err = sweet_vfs_unlink(arg1);
 +	} else if (!strcmp(line, "CHMOD") && arg2) {
@@ -406,7 +410,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  #include <sys/proc_internal.h>
  #include <sys/sysproto.h>
  #include <kern/clock.h>
-@@ -34,6 +35,8 @@
+@@ -35,6 +36,8 @@
  extern void sweet_hid_touch(int finger, int down, int x, int y);
  extern int (*PE_halt_restart)(unsigned int type);
  void joyeuse_rig_init(void);
@@ -415,7 +419,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  
  #define RIG_FB_PA       0x9c000000UL
  #define RIG_FB_BYTES    (1080u * 2400u * 4u)
-@@ -68,6 +71,7 @@
+@@ -69,6 +72,7 @@
  static uint64_t rig_page[RIG_BLOCK / 8];
  static const struct rig_step *rig_script;
  static unsigned rig_steps;
@@ -423,7 +427,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  
  static uint32_t
  rig_ms(void)
-@@ -209,6 +213,9 @@
+@@ -210,6 +214,9 @@
  		if (now >= rig_secs * 1000) {
  			rig_finish("time is up");
  		}
@@ -433,7 +437,7 @@ diff --git a/bsd/dev/joyeuse_rig.c b/bsd/dev/joyeuse_rig.c
  		if (rig_shots && now >= next_shot) {
  			rig_shot();
  			next_shot = now + rig_shots * 1000;
-@@ -219,6 +226,88 @@
+@@ -220,6 +227,88 @@
  		}
  		delay_for_interval(5, NSEC_PER_MSEC);
  	}
@@ -538,7 +542,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -9930,7 +9930,39 @@
+@@ -9930,7 +9930,47 @@
  	return error;
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -572,6 +576,14 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +sweet_vfs_unlink(const char *path)
 +{
 +	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++
++int sweet_vfs_rename(const char *from, const char *to);
++int
++sweet_vfs_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 +
