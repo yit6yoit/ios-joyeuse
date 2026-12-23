@@ -34,8 +34,13 @@ env:
 
 jobs:
   build:
-    # As xolizervlad-ctrl/ios16-joyeuse builds it: Apple silicon, the default Xcode 16 (patch 0091).
-    runs-on: macos-15
+    # The default Xcode 16 (patch 0091). Same build on both kinds of machine: GitHub's queue for one
+    # of them can take an hour, so whichever starts first delivers the kernel.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +65,16 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
           set -euo pipefail
-          brew install jq gum bash cmake ninja xcodes
+          need=()
+          for t in jq cmake ninja; do command -v $t || need+=($t); done
+          echo "installing: ${need[*]:-nothing}"
+          [ ${#need[@]} = 0 ] || brew install "${need[@]}"
+          # build.sh uses gum only for its version menu, which MACOS_VERSION skips, and only checks
+          # that xcodes exists. Homebrew may compile Go from source to provide gum.
+          for t in gum xcodes; do
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/$t >/dev/null
+            sudo chmod +x /usr/local/bin/$t
+          done
           sw_vers
           echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
           xcodebuild -version
@@ -103,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-buildtree
+          name: xnu-buildtree-${{ matrix.runner }}
           path: buildtree.tgz
           retention-days: 7
 
@@ -130,6 +144,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-kernel
+          name: xnu-kernel-${{ matrix.runner }}
           path: out/
           if-no-files-found: warn
