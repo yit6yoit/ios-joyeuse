@@ -37,6 +37,10 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "fragment float4 ft(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, i.uv) * i.c; }\n"
 "struct M { float4 a [[color(0)]]; float4 b [[color(1)]]; };\nfragment M f2(O i [[stage_in]]) { M m; m.a = i.c; m.b = float4(1 - i.c.rgb, 1); return m; }\n"
 "constant bool red [[function_constant(0)]];\nfragment float4 fk(O i [[stage_in]]) { return red ? float4(1, 0, 0, 1) : float4(0, 0, 1, 1); }\n"
+// WebGL's uniforms are at 17 and 19; the GPU has 16 places
+"struct H { float4 a, b; };\n"
+"vertex O vh(uint i [[vertex_id]], constant packed_float4 *p [[buffer(0)]], constant H &h [[buffer(17)]], constant U &u [[buffer(19)]], constant H &k [[buffer(30)]]) { O o; float4 q = float4(p[i]); o.p = float4(q.xyz * (0.7 * h.a.x + 0.3 * k.b.x), q.w); o.c = u.c * 0.3 + h.b * 0.7; o.uv = q.xy; return o; }\n"
+"fragment float4 fh(O i [[stage_in]], constant H &h [[buffer(17)]], constant U &u [[buffer(18)]]) { return float4((i.c.rgb - 0.45) * h.a.xyz * u.c.rgb * 0.9 + 0.35, 1); }\n"
 "kernel void ka(device uint *a [[buffer(0)]]) { a[0] = 3; a[1] = 1; a[2] = 0; a[3] = 0; }\n"
 "kernel void kf(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i * i; }\n";
 
@@ -105,6 +109,18 @@ static void t_samples_ways(void)
         }
         uint8_t c[8]; [t getBytes:c bytesPerRow:4 fromRegion:MTLRegionMake2D(3, n - 4, 1, 1) mipmapLevel:0]; [t getBytes:c + 4 bytesPerRow:4 fromRegion:MTLRegionMake2D(n - 4, 3, 1, 1) mipmapLevel:0];
         const bool fine = c[0] == 255 && !c[2] && !c[4] && c[6] == 255; printf("     %3u %-5s %-5s %-4s %-4s %-5s: %3u %3u %3u | %3u %3u %3u %s\n", (unsigned)n, small ? "bytes" : "buf", z ? "depth" : "-", cull ? "cull" : "-", keep ? "keep" : "-", twice ? "twice" : "once", c[0], c[1], c[2], c[4], c[5], c[6], fine ? "" : "WRONG"); if (!fine) failed++;
+    }
+}
+/* constant buffers past the sixteenth, in a target large enough to be drawn in tiles (the vertex shader runs twice then) */
+static void t_slots(void)
+{
+    for (unsigned k = 0; k < 8; k++) {
+        const NSUInteger n = k & 1 ? 1024 : 32, s = k & 2 ? 4 : 1; const bool z = k & 4; id<MTLTexture> ms = s > 1 ? tex(MTLPixelFormatRGBA8Unorm, n, s, 1) : nil, t = tex(MTLPixelFormatRGBA8Unorm, n, 1, 1), zt = z ? tex(MTLPixelFormatDepth32Float, n, s, 1) : nil;
+        id p = mkpipe(@"vh", @"fh", ^(MTLRenderPipelineDescriptor *d) { d.sampleCount = s; if (z) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; }); NEED(t && p);
+        MTLRenderPassDescriptor *d = pass(ms ?: t, MTLClearColorMake(0, 0, 0, 1)); if (ms) { d.colorAttachments[0].resolveTexture = t; d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; } if (z) { d.depthAttachment.texture = zt; d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = 1; }
+        const float h[8] = { 1, 1, 1, 1, 1, 1, .5f, 1 }, g[8] = { 1, -1, 1, 1, 0, 0, 0, 0 }; id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d]; [e setRenderPipelineState:p];
+        [e setVertexBuffer:tri(.5f) offset:0 atIndex:0]; [e setVertexBytes:h length:sizeof h atIndex:17]; [e setVertexBuffer:uni(1, 0, .5f) offset:0 atIndex:19]; [e setVertexBytes:h length:sizeof h atIndex:30]; [e setFragmentBytes:g length:sizeof g atIndex:17]; [e setFragmentBuffer:uni(1, 1, 1) offset:0 atIndex:18];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; end(cb); char w[60]; snprintf(w, sizeof w, "%u pixels, %u samples%s", (unsigned)n, (unsigned)s, z ? ", depth" : ""); is(t, 2, 2, 215, 32, 101, w); is(t, n - 3, n - 3, 215, 32, 101, w);
     }
 }
 static void t_vertex_texture(void)
@@ -314,7 +330,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
