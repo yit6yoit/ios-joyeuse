@@ -1,0 +1,33 @@
+From: ios-joyeuse
+Subject: [PATCH] wland queue: room for an upload's bursts
+
+en0's output has no flow control: a frame that does not fit into the queue to wland is lost. 64 places were
+fewer than one TCP burst at 802.11n/ac speeds; now 512, with 16 kept for requests.
+
+diff --git a/bsd/dev/flame_wlan.c b/bsd/dev/flame_wlan.c
+index 7bac497..2d47701 100644
+--- a/bsd/dev/flame_wlan.c
++++ b/bsd/dev/flame_wlan.c
+@@ -46,7 +46,12 @@ void (*flame_wlan_link_hook)(bool up);
+ static LCK_GRP_DECLARE(fw_grp, "flame-wlan");
+ static LCK_MTX_DECLARE(fw_lock, &fw_grp);
+ 
+-#define FW_QLEN         64
++/*
++ * joyeuse 0127: en0 has no flow control (the simple output model), so what does not fit here is lost, and an upload sends
++ * bursts of more than 64 frames at once. 512 frames are 60 ms at 100 Mbit/s; the last 16 places are for requests (scan, join).
++ */
++#define FW_QLEN         512
++#define FW_QLEN_TX      (FW_QLEN - 16)
+ #define FW_PENDING      INT32_MIN
+ static struct {
+ 	uint16_t type, len;
+@@ -67,7 +72,7 @@ static int32_t fw_scan_status = FW_PENDING, fw_join_status = FW_PENDING, fw_left
+ static bool
+ fw_queue_locked(uint16_t type, const void *data, size_t len)
+ {
+-	if (fw_q_count >= FW_QLEN || len > sizeof(fw_q[0].data)) {
++	if (fw_q_count >= (type == FW_TX ? FW_QLEN_TX : FW_QLEN) || len > sizeof(fw_q[0].data)) {
+ 		return false;
+ 	}
+ 	unsigned i = (fw_q_head + fw_q_count) % FW_QLEN;

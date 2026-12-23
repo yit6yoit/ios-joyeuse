@@ -1,0 +1,864 @@
+wland: 802.11n/ac, and packet buffers in normal memory
+
+The radio joined every network as 802.11a/g: 54 Mbit/s on the air, 20 Mbit/s for TCP. Now the best mode the network's
+beacon and the firmware's capabilities have in common is used, as ath10k and mac80211 do: HT20 on 2.4 GHz, HT40 and
+VHT20/40/80 on 5 GHz, two streams, short guard interval, LDPC, STBC; QoS (WMM) data frames, so that the firmware
+aggregates. Of a router's networks with one name the one that promises the most is joined, not simply the strongest.
+A join that ends in a timeout leaves /var/local/wlan-ht.trying behind: the next run then stays with 802.11a/g.
+
+Every full packet cost ~250 us: the host memory pool lies outside XNU's memory and /dev/pmem copies it word by word
+through a device mapping. Packet buffers now come from PMEM_ALLOC (cached, cleaned and invalidated around each copy);
+the rings stay where they are, because the radio writes into the same cache lines. A longer receive ring, 256 send
+slots, ring entries written in one go, and frames without a send slot wait in the kernel's queue.
+
+diff --git a/phone/wifi/bridge.c b/phone/wifi/bridge.c
+index 9607cd7..2204727 100644
+--- a/phone/wifi/bridge.c
++++ b/phone/wifi/bridge.c
+@@ -146,7 +146,7 @@ void bridge_poll(void)
+ 		hello_sent = 1;
+ 		printf("[%6llu] bridge: hello: the kernel makes en0\n", (unsigned long long)link_ms());
+ 	}
+-	for (int n = 0; n < 32; n++) {
++	for (int n = 0; n < 128 && radio_tx_room() != 0; n++) {	/* no room: the rest waits in the kernel's queue */
+ 		ssize_t r = read(bfd, m, sizeof(m));
+ 		if (r < (ssize_t)sizeof(struct fw_hdr))
+ 			break;
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index fc58ccc..8b8749d 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -14,10 +14,12 @@
+  *    prints them.
+  */
+ #include <errno.h>
++#include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
++#include <unistd.h>
+ #include <CommonCrypto/CommonHMAC.h>
+ #include <CommonCrypto/CommonKeyDerivation.h>
+ #include <CommonCrypto/CommonSymmetricKeywrap.h>
+@@ -35,6 +37,7 @@ const uint8_t radio_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };	/* what WLF
+ #define POOL_PA		0xE0000000ull
+ #define POOL_SIZE	0x01000000ull
+ static uint64_t pool_next = POOL_PA;
++static uint32_t steps(void);
+ 
+ static void pool_zero(uint64_t pa, uint64_t len)
+ {
+@@ -55,6 +58,35 @@ static uint64_t pool_alloc(uint64_t size)
+ 	return pa;
+ }
+ 
++/*
++ * joyeuse 0013: the pool above lies outside the memory XNU manages, so /dev/pmem copies it word by word through a device
++ * mapping: ~250 us for one full packet. That is right for the rings (the radio writes next to us there), but the packet
++ * buffers, which have one owner at a time and never share a cache line, come from the kernel's own memory (PMEM_ALLOC:
++ * copied through the cache, cleaned and invalidated around each copy). WCN3990 addresses 35 bits (ath10k's DMA mask).
++ */
++static uint64_t buf_alloc(uint64_t size)
++{
++	static uint64_t next, end;
++	size = (size + 0xfff) & ~0xfffull;
++	if (!next) {
++		const uint64_t want = 5ull << 20;
++		next = (steps() & 0x400) ? 0 : pm_alloc(want, 0x10000);
++		if (next && (next + want) >> 35) {
++			pm_free(next);
++			next = 0;
++		}
++		end = next ? next + want : 0;
++		LOG("packet buffers: %s", next ? "kernel memory" : "the pool (slow)");
++		if (!next)
++			next = end = 1;
++	}
++	if (next + size > end)
++		return pool_alloc(size);
++	uint64_t pa = next;
++	next += size;
++	return pa;
++}
++
+ /* pmem device accesses are 32-bit: lengths round up to 4 */
+ static void mem_rd(uint64_t pa, void *buf, uint32_t len)
+ {
+@@ -187,8 +219,7 @@ int smmu_wlan_identity(void)
+ #define ADDR_HI_MASK	0x1fu
+ #define ATTR_DIS_INTR	0x08
+ #define RX_BUF_SIZE	2048
+-#define RX_POST		32
+-#define TX_SLOTS_MAX	64
++#define RX_POST_MAX	128
+ #define DESC		16		/* u64 addr, u16 nbytes, u16 flags, u32 toeplitz */
+ 
+ struct ce_attr { uint16_t src_n, src_max, dst_n, flags; };
+@@ -202,7 +233,7 @@ static const struct ce_attr ce_attr[CE_COUNT] = {
+ 
+ struct ce_state {
+ 	uint64_t src_pa, dst_pa, rx_pa, tx_pa;
+-	uint32_t src_n, dst_n, src_wr, dst_wr, dst_sw;
++	uint32_t src_n, dst_n, src_wr, dst_wr, dst_sw, rx_n;
+ 	uint32_t rx, tx, tx_full;
+ };
+ static struct ce_state ce[CE_COUNT];
+@@ -211,7 +242,7 @@ static int ce_up;
+ 
+ static int ce_host_rx(uint32_t c) { return ce_attr[c].dst_n != 0 && c != 7; }
+ static int ce_host_tx(uint32_t c) { return c == 0 || c == 3 || c == 4; }
+-static uint32_t ce_tx_slots(uint32_t c) { return MIN(ce[c].src_n, (uint32_t)TX_SLOTS_MAX); }
++static uint32_t ce_tx_slots(uint32_t c) { return MIN(ce[c].src_n, c == 4 ? 512u : 64u); }	/* CE4: one message per packet */
+ static uint32_t ce_tx_sz(uint32_t c) { return ce_attr[c].src_max; }
+ static uint32_t pow2(uint32_t n) { uint32_t p = 1; while (p < n) p <<= 1; return p; }
+ static uint32_t ce_rd(uint32_t c, uint32_t o) { return rd32(CE_PA + c * 0x1000ull + o); }
+@@ -227,7 +258,7 @@ static void ce_post(uint32_t c)
+ {
+ 	struct ce_state *s = &ce[c];
+ 	uint32_t slot = s->dst_wr;
+-	desc_put(s->dst_pa + (uint64_t)slot * DESC, s->rx_pa + (uint64_t)(slot % RX_POST) * RX_BUF_SIZE, 0, 0);
++	desc_put(s->dst_pa + (uint64_t)slot * DESC, s->rx_pa + (uint64_t)(slot % s->rx_n) * RX_BUF_SIZE, 0, 0);
+ 	s->dst_wr = (slot + 1) & (s->dst_n - 1);
+ }
+ 
+@@ -248,10 +279,11 @@ static int ce_start(void)
+ 			s->src_pa = pool_alloc((uint64_t)s->src_n * DESC);
+ 		if (s->dst_n)
+ 			s->dst_pa = pool_alloc((uint64_t)s->dst_n * DESC);
++		s->rx_n = c == 1 || c == 5 ? RX_POST_MAX : 32;		/* CE5: HTT (packets), CE1: HTT/HTC on other firmware */
+ 		if (ce_host_rx(c))
+-			s->rx_pa = pool_alloc(RX_POST * RX_BUF_SIZE);
++			s->rx_pa = buf_alloc((uint64_t)s->rx_n * RX_BUF_SIZE);
+ 		if (ce_host_tx(c))
+-			s->tx_pa = pool_alloc((uint64_t)ce_tx_slots(c) * ce_tx_sz(c));
++			s->tx_pa = buf_alloc((uint64_t)ce_tx_slots(c) * ce_tx_sz(c));
+ 		if ((s->src_n && !s->src_pa) || (s->dst_n && !s->dst_pa) || (ce_host_rx(c) && !s->rx_pa) ||
+ 		    (ce_host_tx(c) && !s->tx_pa) || !rri_pa) {
+ 			LOG("ce: out of host memory");
+@@ -287,7 +319,7 @@ static int ce_start(void)
+ 	for (uint32_t c = 0; c < CE_COUNT; c++) {	/* ath10k_snoc_rx_post */
+ 		if (!ce_host_rx(c))
+ 			continue;
+-		for (uint32_t i = 0; i < RX_POST; i++)
++		for (uint32_t i = 0; i < ce[c].rx_n; i++)
+ 			ce_post(c);
+ 		ce_wr(c, DR_WR_IDX, ce[c].dst_wr);
+ 	}
+@@ -310,13 +342,13 @@ static void ce_poll(void)
+ 		if (!ce_host_rx(c) || ((rri[c] >> 16) & (s->dst_n - 1)) == s->dst_sw)
+ 			continue;
+ 		int posted = 0;
+-		for (int k = 0; k < 16; k++) {
++		for (int k = 0; k < 64; k++) {
+ 			uint32_t slot = s->dst_sw, w = rd32(s->dst_pa + (uint64_t)slot * DESC + 8), n = w & 0xffff;
+ 			if (n == 0)
+ 				break;			/* index ahead of the descriptor: next round */
+ 			if (n > RX_BUF_SIZE)
+ 				n = RX_BUF_SIZE;
+-			mem_rd(s->rx_pa + (uint64_t)(slot % RX_POST) * RX_BUF_SIZE, buf, n);
++			mem_rd(s->rx_pa + (uint64_t)(slot % s->rx_n) * RX_BUF_SIZE, buf, n);
+ 			wr32(s->dst_pa + (uint64_t)slot * DESC + 8, 0);
+ 			s->dst_sw = (slot + 1) & (s->dst_n - 1);
+ 			s->rx++;
+@@ -558,12 +590,13 @@ static struct wmi_mem_req wmi_req[MAX_MEM_REQS];
+ static int wmi_init_sent, wmi_ready, wmi_seen_bmap, wmi_seen_reqs;
+ static uint32_t wmi_eeprom_rd = 0xffffffff;	/* HAL_REG_CAPABILITIES.eeprom_rd */
+ static uint8_t wmi_mac[6];
+-static uint32_t wmi_rf_chains;
++static uint32_t wmi_rf_chains, wmi_ht_cap, wmi_vht_cap;
+ /*
+  * Test hook: /var/local/wlan-steps.conf, a hex mask of ath10k station steps we used to skip (default all on):
+  * bit 0 keepalive off, bit 1 sta ps params, bit 2 rts threshold, bit 3 vdev start in HT20 mode;
+  * bits 4-6 (ours, before vdev start): sta ps mode off, pdev tx power limits, vdev wmm;
+- * probes: bit 7 vdev start on 2437 MHz instead of a scan, bit 8 no HTT setup.
++ * probes: bit 7 vdev start on 2437 MHz instead of a scan, bit 8 no HTT setup;
++ * joyeuse 0013: bit 10 packet buffers in the pool, bit 11 802.11a/g only, bit 12 no 5 GHz preference, bit 13 one stream.
+  */
+ static uint32_t w_steps = 0x7f;
+ static int w_steps_read;
+@@ -631,7 +664,12 @@ static void wmi_svc_ready(const uint8_t *p, uint32_t len)
+ 			memcpy(&a0, v + 4, 4);
+ 			memcpy(&rf, v + 36, 4);
+ 			wmi_rf_chains = rf;
+-			LOG("wmi: fw %08x abi %08x rf chains %u", fw, a0, rf);
++			if (l >= 52) {			/* {.., rf chains, ht_cap_info, vht_cap_info, vht_supp_mcs, ..} */
++				memcpy(&wmi_ht_cap, v + 40, 4);
++				memcpy(&wmi_vht_cap, v + 44, 4);
++				memcpy(&a0, v + 48, 4);
++			}
++			LOG("wmi: fw %08x rf chains %u, HT caps %08x, VHT caps %08x mcs %08x", fw, rf, wmi_ht_cap, wmi_vht_cap, a0);
+ 		} else if (tag == 0x21 && l >= 4) {	/* WMI_TLV_TAG_STRUCT_HAL_REG_CAPABILITIES */
+ 			memcpy(&wmi_eeprom_rd, v, 4);
+ 			LOG("wmi: eeprom regdomain %#x", wmi_eeprom_rd);
+@@ -917,6 +955,9 @@ static void scan_start(void)
+ 		uint32_t mode = scan_freqs[i] < 4000 ? 1 : 0;
+ 		int tx_ok = (scan_freqs[i] >= 2412 && scan_freqs[i] <= 2462) || (scan_freqs[i] >= 5180 && scan_freqs[i] <= 5240);
+ 		uint32_t flags = mode | (tx_ok ? 0 : (1u << 7)) | (1u << 11) | (scan_freqs[i] < 4000 ? 0 : (1u << 12));
++		uint32_t f5 = scan_freqs[i] >= 5745 ? scan_freqs[i] - 5745u : scan_freqs[i] - 5180u;
++		if (scan_freqs[i] > 4000 && f5 % 40 == 0 && scan_freqs[i] != 5825)
++			flags |= 1u << 6;		/* HT40+: the lower half of a 40 MHz pair */
+ 		c = put_tlv(p, TAG_CHANNEL, 24);
+ 		c = put32(c, scan_freqs[i]);
+ 		c = put32(c, scan_freqs[i]);
+@@ -1160,7 +1201,7 @@ void radio_summary(void)
+ #define T2H_VERSION_CONF	0x00
+ #define T2H_TX_COMPL_IND	0x07
+ #define T2H_RX_IN_ORD_PADDR_IND	0x12
+-#define HTT_RING_SIZE		256
++#define HTT_RING_SIZE		1024
+ #define HTT_BUF_SIZE		2048
+ #define HTT_MAX_PENDING_TX	(1024 + 32)
+ #define HTT_EXT_DESC_SIZE	72
+@@ -1177,20 +1218,26 @@ void radio_summary(void)
+ #define OFF_MSDU_PAYLOAD	90
+ 
+ static uint64_t htt_ring_pa, htt_idx_pa, htt_bank_pa, htt_buf_pa;
+-static uint32_t htt_alloc, htt_state, htt_msgs, htt_msdus;
++static uint32_t htt_alloc, htt_state, htt_msgs, htt_msdus, htt_odd, htt_long;
++static uint64_t htt_shadow[HTT_RING_SIZE];
++static uint32_t htt_written;
+ static uint64_t htt_req_ms;
+ 
+ static int htt_send(const void *d, uint32_t len) { return htt_eid == 0xff ? -1 : htc_send(htt_eid, d, len); }
+ 
+ static void htt_post(uint64_t pa)
+ {
+-	wr32(pa + 4 * OFF_ATTENTION, 0);
+-	mem_wr(htt_ring_pa + 8ull * htt_alloc, &pa, 8);
++	htt_shadow[htt_alloc] = pa;			/* nothing here reads the descriptor's "done" bit: not cleared */
+ 	htt_alloc = (htt_alloc + 1) & (HTT_RING_SIZE - 1);
+ }
+ 
+ static void htt_publish(void)
+ {
++	while (htt_written != htt_alloc) {		/* the new entries, in one or two runs */
++		uint32_t to = htt_alloc > htt_written ? htt_alloc : HTT_RING_SIZE;
++		mem_wr(htt_ring_pa + 8ull * htt_written, &htt_shadow[htt_written], 8 * (to - htt_written));
++		htt_written = to & (HTT_RING_SIZE - 1);
++	}
+ 	wr32(htt_idx_pa, htt_alloc);			/* device memory: ordered after the entries */
+ }
+ 
+@@ -1260,7 +1307,7 @@ static void htt_start(void)
+ 		scan_start();
+ 		return;
+ 	}
+-	if (!(pa = pool_alloc(ring + bank + (uint64_t)HTT_RING_SIZE * HTT_BUF_SIZE))) {
++	if (!(pa = pool_alloc(ring + bank)) || !(htt_buf_pa = buf_alloc((uint64_t)HTT_RING_SIZE * HTT_BUF_SIZE))) {
+ 		LOG("htt: no memory, scanning without it");
+ 		scan_start();
+ 		return;
+@@ -1268,7 +1315,6 @@ static void htt_start(void)
+ 	htt_ring_pa = pa;
+ 	htt_idx_pa = pa + HTT_RING_SIZE * 8;
+ 	htt_bank_pa = pa + ring;
+-	htt_buf_pa = pa + ring + bank;
+ 	htt_state = 1;
+ 	htt_req_ms = link_ms();
+ 	uint8_t m[4] = { H2T_VERSION_REQ, 0, 0, 0 };
+@@ -1278,6 +1324,22 @@ static void htt_start(void)
+ static void sta_rx_native(const uint8_t *f, uint32_t len);
+ static void htt_tx_compl(const uint8_t *p, uint32_t len);
+ 
++/* the rate and per-antenna signal of a received frame, now and then (rx_ppdu_start, as ath10k_htt_rx_h_rates) */
++static char htt_rate[64] = "none yet";
++static void htt_note_rate(const uint8_t *desc)
++{
++	uint32_t w[8];
++	memcpy(w, desc + 4 * OFF_PPDU_START, sizeof(w));
++	const uint32_t pre = w[5] >> 24, a1 = w[6], a2 = w[7];
++	const int c0 = (int)(w[0] & 0xff) - 95, c1 = (int)(w[1] & 0xff) - 95;
++	if (pre == 0x08 || pre == 0x09)
++		snprintf(htt_rate, sizeof(htt_rate), "HT%u mcs %u%s, %d/%d dBm", a1 & 0x80 ? 40 : 20, a1 & 0x7f,
++		    a2 & 0x80 ? " sgi" : "", c0, c1);
++	else if (pre == 0x0c || pre == 0x0d)
++		snprintf(htt_rate, sizeof(htt_rate), "VHT%u mcs %u nss %u%s, %d/%d dBm", 20u << (a1 & 3), (a2 >> 4) & 15,
++		    ((a1 >> 10) & 7) + 1, a2 & 1 ? " sgi" : "", c0, c1);
++}
++
+ static void htt_rx(const uint8_t *p, uint32_t len)
+ {
+ 	static uint8_t frame[HTT_BUF_SIZE];
+@@ -1301,14 +1363,21 @@ static void htt_rx(const uint8_t *p, uint32_t len)
+ 			uint64_t pa;
+ 			memcpy(&pa, d, 8);
+ 			if (pa < htt_buf_pa || pa >= htt_buf_pa + (uint64_t)HTT_RING_SIZE * HTT_BUF_SIZE ||
+-			    (pa - htt_buf_pa) % HTT_BUF_SIZE)
++			    (pa - htt_buf_pa) % HTT_BUF_SIZE) {
++				if (htt_odd++ < 4)
++					LOG("htt rx: unknown buffer %llx", (unsigned long long)pa);
+ 				continue;
++			}
+ 			htt_msdus++;
+ 			uint16_t mlen;
+ 			memcpy(&mlen, d + 8, 2);
+ 			if (mlen && mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
+-				mem_rd(pa + 4 * OFF_MSDU_PAYLOAD, frame, mlen);
+-				sta_rx_native(frame, mlen);
++				mem_rd(pa, frame, 4 * OFF_MSDU_PAYLOAD + mlen);
++				if (frame[4 * OFF_ATTENTION] & 1)	/* the first MPDU of a burst carries its rate */
++					htt_note_rate(frame);
++				sta_rx_native(frame + 4 * OFF_MSDU_PAYLOAD, mlen);
++			} else {
++				htt_long++;
+ 			}
+ 			htt_post(pa);				/* recycle the same buffer */
+ 		}
+@@ -1362,13 +1431,15 @@ static void htt_rx(const uint8_t *p, uint32_t len)
+ #define FC_AUTH			0xb0
+ #define FC_DEAUTH		0xc0
+ /* HTT data TX (ath10k_htt_tx_64, native wifi) */
+-#define TX_SLOTS		64
++#define TX_SLOTS		256
+ #define TX_SLOT_SIZE		2048
+ #define H2T_TX_FRM		1
+ #define TXF0_MAC_HDR		0x01
+ #define TXF0_NO_ENCRYPT		0x04
+ #define TXF0_NATIVE		(1u << 5)
+-#define TXF1_TID_NONQOS		(16u << 6)
++#define TXF1_TID(t)		((uint32_t)(t) << 6)
++#define TID_BE			0
++#define TID_NONQOS		16
+ #define TXF1_POSTPONED		(1u << 11)
+ #define PREFETCH_LEN		50
+ 
+@@ -1387,8 +1458,20 @@ static uint8_t s_rsn_ie[22];
+ static uint8_t s_ptk[48], s_anonce[32], s_snonce[32], s_group_cipher;
+ static uint8_t s_new_ptk[48], s_gtk[32], s_gtk_len, s_gtk_idx;	/* a renewal under way; the group key in use */
+ static int s_renewing;
+-static uint64_t s_replay, s_mgmt_pa, tx_pool_pa, tx_busy;
+-static uint32_t tx_sent, tx_done, tx_fail, rx_up;
++static uint64_t s_replay, s_mgmt_pa, tx_pool_pa, tx_busy[TX_SLOTS / 64];
++static uint32_t tx_sent, tx_done, tx_fail, tx_full, rx_up, rx_odd, tx_free = TX_SLOTS;
++static uint64_t tx_full_at;
++static const char *const ht_marker = "/var/local/wlan-ht.trying";
++/* how the network being joined is used (joyeuse 0013) */
++static struct w_mode {
++	uint32_t ht, vht, width, nss, phymode, center;
++	uint32_t ht_cap, vht_cap, ampdu;	/* what both sides can */
++	uint16_t vht_map;
++	uint8_t mcs[2];
++} s_mode;
++static int s_no_ht = -1;
++static uint32_t s_fast_fails;
++static uint64_t s_up_ms;
+ 
+ void (*radio_rx_hook)(const uint8_t *frame, uint32_t len);
+ void (*radio_link_hook)(int up);
+@@ -1398,11 +1481,12 @@ static uint8_t *put_mac(uint8_t *p, const uint8_t *mac) { memset(p, 0, 8); memcp
+ static uint8_t *w_channel(uint8_t *p, uint32_t freq)
+ {
+ 	uint8_t *c = put_tlv(p, TAG_CHANNEL, 24);
++	const int fast = s_mode.ht && s_freq == freq;
+ 	c = put32(c, freq);
+-	c = put32(c, freq);
++	c = put32(c, fast ? s_mode.center : freq);
+ 	c = put32(c, 0);
+ 	/* ath10k chan_to_phymode for an HT AP: 11NG_HT20 (5) / 11NA_HT20 (4); bit 3 off: legacy 11G (1) / 11A (0) */
+-	c = put32(c, (steps() & 8) ? (freq < 4000 ? 5 : 4) : (freq < 4000 ? 1 : 0));
++	c = put32(c, fast ? s_mode.phymode : (steps() & 8) ? (freq < 4000 ? 5 : 4) : (freq < 4000 ? 1 : 0));
+ 	c = put32(c, (40u << 8) | (40u << 16));
+ 	return put32(c, 40u << 8);
+ }
+@@ -1415,6 +1499,168 @@ static const uint8_t *find_ie(const uint8_t *ies, uint32_t len, uint8_t id)
+ 	return NULL;
+ }
+ 
++/* ---- 802.11n/ac (joyeuse 0013; what ath10k and mac80211 do, for one station) */
++
++#define HTC_LDPC		0x0001
++#define HTC_40			0x0002
++#define HTC_SMPS_OFF		0x000c
++#define HTC_SGI20		0x0020
++#define HTC_SGI40		0x0040
++#define HTC_TX_STBC		0x0080
++#define HTC_RX_STBC		0x0300
++#define HTC_DSSS40		0x1000
++#define VHTC_LDPC		0x00000010u
++#define VHTC_SGI80		0x00000020u
++#define VHTC_TX_STBC		0x00000080u
++#define VHTC_RX_STBC		0x00000700u
++#define VHTC_AMPDU		0x03800000u
++#define PEER_FLAG_QOS		0x2u
++#define PEER_FLAG_HT		0x1000u
++#define PEER_FLAG_40		0x2000u
++#define PEER_FLAG_STBC		0x8000u
++#define PEER_FLAG_LDPC		0x10000u
++#define PEER_FLAG_VHT		0x2000000u
++#define PEER_FLAG_80		0x4000000u
++
++static uint32_t own_nss(void)
++{
++	return wmi_rf_chains >= 2 && !(steps() & 0x2000) ? 2 : 1;
++}
++
++/* our HT capabilities from the firmware's (ath10k_get_ht_cap; WMI_HT_CAP_*) */
++static uint32_t own_ht_cap(void)
++{
++	const uint32_t w = wmi_ht_cap;
++	uint32_t c = HTC_SMPS_OFF | HTC_40 | HTC_DSSS40;
++	c |= w & 0x0002 ? HTC_SGI20 : 0;
++	c |= w & 0x0800 ? HTC_SGI40 : 0;
++	c |= (w & 0x0008) && own_nss() > 1 ? HTC_TX_STBC : 0;
++	c |= w & 0x0030 ? 0x0100 : 0;			/* RX STBC, one stream */
++	c |= (w & 0x0040) || (w & 0x3000) == 0x3000 ? HTC_LDPC : 0;
++	return c;
++}
++
++static uint32_t own_vht_cap(void)
++{
++	uint32_t c = wmi_vht_cap & (VHTC_LDPC | VHTC_SGI80 | VHTC_TX_STBC | VHTC_RX_STBC | VHTC_AMPDU);
++	return own_nss() > 1 ? c : c & ~VHTC_TX_STBC;
++}
++
++/* the best mode a network's beacon and this chip have in common; 802.11a/g when in doubt */
++static void w_pick_mode(uint32_t freq, const uint8_t *ies, uint32_t len, struct w_mode *m)
++{
++	const uint8_t *hc = find_ie(ies, len, 45), *ho = find_ie(ies, len, 61);
++	const uint8_t *vc = find_ie(ies, len, 191), *vo = find_ie(ies, len, 192);
++	const uint32_t own = own_ht_cap(), two = own_nss() > 1;
++	memset(m, 0, sizeof(*m));
++	m->nss = 1;
++	m->width = 20;
++	m->center = freq;
++	m->phymode = freq < 4000 ? 1 : 0;
++	if ((steps() & 0x808) != 8 || s_no_ht == 1 || s_fast_fails >= 2 || !(wmi_ht_cap & 1) || !hc || hc[1] < 26 || !ho ||
++	    ho[1] < 22)
++		return;
++	const uint32_t ap = (uint32_t)(hc[2] | hc[3] << 8);
++	m->mcs[0] = hc[5];
++	m->mcs[1] = two ? hc[6] : 0;
++	if (m->mcs[0] != 0xff)
++		return;					/* MCS 0-7 are mandatory: not an AP to try this with */
++	if (m->mcs[1] != 0xff)
++		m->mcs[1] = 0;
++	m->ht = 1;
++	m->nss = m->mcs[1] ? 2 : 1;
++	m->ht_cap = (ap & own & (HTC_LDPC | HTC_SGI20 | HTC_SGI40 | HTC_DSSS40)) | (ap & HTC_SMPS_OFF);
++	if (own & HTC_TX_STBC)
++		m->ht_cap |= ap & HTC_RX_STBC;
++	if (own & HTC_RX_STBC)
++		m->ht_cap |= ap & HTC_TX_STBC;
++	m->ampdu = hc[4];
++	m->phymode = freq < 4000 ? 5 : 4;		/* 11NG_HT20 / 11NA_HT20 */
++	const uint32_t sec = ho[3] & 3;
++	if (freq < 4000 || !(ap & HTC_40) || !(ho[3] & 4) || (sec != 1 && sec != 3))
++		goto vht;				/* 40 MHz only on 5 GHz: neighbours */
++	m->width = 40;
++	m->center = sec == 1 ? freq + 10 : freq - 10;
++	m->ht_cap |= HTC_40;
++	m->phymode = 6;					/* 11NA_HT40 */
++vht:
++	if (freq < 4000 || !(wmi_vht_cap & (VHTC_LDPC | VHTC_SGI80)) || !vc || vc[1] < 12 || !vo || vo[1] < 5)
++		return;
++	uint32_t apv;
++	memcpy(&apv, vc + 2, 4);
++	const uint32_t rxmap = (uint32_t)(vc[6] | vc[7] << 8), ownv = own_vht_cap();
++	if ((rxmap & 3) == 3)
++		return;
++	m->vht = 1;
++	m->vht_map = (uint16_t)(0xfffc | (rxmap & 3));
++	m->nss = 1;
++	if (two && ((rxmap >> 2) & 3) != 3) {
++		m->vht_map = (uint16_t)(0xfff0 | (rxmap & 15));
++		m->nss = 2;
++	}
++	m->vht_cap = (apv & ownv & (VHTC_LDPC | VHTC_SGI80)) | (apv & VHTC_AMPDU);
++	if (ownv & VHTC_TX_STBC)
++		m->vht_cap |= apv & VHTC_RX_STBC;
++	if (ownv & VHTC_RX_STBC)
++		m->vht_cap |= apv & VHTC_TX_STBC;
++	m->phymode = m->width == 40 ? 9 : 8;		/* 11AC_VHT40 / VHT20 */
++	const uint32_t c80 = 5000u + 5u * vo[3], off = c80 > freq ? c80 - freq : freq - c80;
++	if (m->width == 40 && vo[2] >= 1 && (off == 10 || off == 30)) {
++		m->width = 80;
++		m->center = c80;
++		m->phymode = 10;			/* 11AC_VHT80 */
++	}
++}
++
++/* roughly what a network could deliver at this signal, Mbit/s: to choose between a router's 2.4 and 5 GHz */
++static uint32_t w_estimate(int rssi, uint32_t freq, const struct w_mode *m)
++{
++	static const int8_t need[10] = { -82, -79, -77, -74, -70, -66, -65, -64, -59, -57 };	/* 20 MHz, 802.11 table */
++	static const uint16_t rate[10] = { 7, 14, 21, 28, 43, 57, 65, 72, 86, 96 };
++	const int s = rssi - (m->width == 80 ? 6 : m->width == 40 ? 3 : 0) - (m->nss == 2 ? 3 : 0);
++	int k = m->vht ? 9 : 7;
++	while (k >= 0 && s < need[k])
++		k--;
++	uint32_t r = k < 0 ? 3 : rate[k] * m->nss * (m->width == 80 ? 45 : m->width == 40 ? 21 : 10) / 10;
++	if (!m->ht)
++		r = MIN(r, 54u) / 2;
++	return freq < 4000 ? r / 2 : r;			/* 2.4 GHz is shared with everybody around */
++}
++
++/* the WMM, HT and VHT elements of the association request */
++static uint8_t *w_put_mode(uint8_t *p)
++{
++	static const uint8_t wmm[9] = { 221, 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00 };
++	if (!s_mode.ht)
++		return p;
++	uint32_t c = own_ht_cap();
++	if (s_mode.width == 20)
++		c &= ~(uint32_t)(HTC_40 | HTC_SGI40 | HTC_DSSS40);
++	memset(p, 0, 28);
++	p[0] = 45;
++	p[1] = 26;
++	p[2] = (uint8_t)c;
++	p[3] = (uint8_t)(c >> 8);
++	p[4] = 0x1b;					/* A-MPDU up to 64 KB, 8 us apart */
++	p[5] = 0xff;
++	p[6] = own_nss() > 1 ? 0xff : 0;
++	p[17] = 0x01;					/* TX MCS set = RX MCS set */
++	p += 28;
++	if (s_mode.vht) {
++		const uint32_t v = own_vht_cap();
++		const uint16_t map = own_nss() > 1 ? 0xfffa : 0xfffe;
++		*p++ = 191;
++		*p++ = 12;
++		p = put32(p, v);			/* MPDUs up to 3895 bytes */
++		p = put16(p, map);
++		p = put16(p, 0);
++		p = put16(p, map);
++		p = put16(p, 0);
++	}
++	memcpy(p, wmm, sizeof(wmm));
++	return p + sizeof(wmm);
++}
++
+ /* ---- crypto: PBKDF2/HMAC-SHA1/PRF/AES key unwrap */
+ 
+ static void hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *d, size_t dlen, uint8_t out[20])
+@@ -1470,18 +1716,21 @@ static int crypto_selftest(void)
+ 
+ /* ---- HTT data TX */
+ 
+-static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
++static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear, uint32_t tid)
+ {
+ 	uint8_t m[20 + 52] = { 0 }, ext[HTT_EXT_DESC_SIZE] = { 0 }, *p = m;
+ 	uint32_t id, pf = (MIN(len, (uint32_t)PREFETCH_LEN) + 3) & ~3u;
+ 	if (!tx_pool_pa)
+-		tx_pool_pa = pool_alloc(TX_SLOTS * TX_SLOT_SIZE);
++		tx_pool_pa = buf_alloc(TX_SLOTS * TX_SLOT_SIZE);
+ 	if (!tx_pool_pa || !htt_bank_pa || htt_state != 2 || len > TX_SLOT_SIZE)
+ 		return -1;
+-	for (id = 0; id < TX_SLOTS && (tx_busy & (1ull << id)); id++)
++	for (id = 0; id < TX_SLOTS && tx_busy[id / 64] == ~0ull; id += 64)
+ 		;
+-	if (id == TX_SLOTS)
++	if (id >= TX_SLOTS) {
++		tx_full++;
+ 		return -1;
++	}
++	id += (uint32_t)__builtin_ctzll(~tx_busy[id / 64]);
+ 	uint64_t pa = tx_pool_pa + (uint64_t)id * TX_SLOT_SIZE;
+ 	mem_wr(pa, f, len);
+ 	uint32_t lo = (uint32_t)pa;			/* frags[0] at +24: paddr_lo, paddr_hi16, len16 */
+@@ -1492,7 +1741,7 @@ static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
+ 	mem_wr(htt_bank_pa + (uint64_t)id * HTT_EXT_DESC_SIZE, ext, sizeof(ext));
+ 	*p++ = H2T_TX_FRM;
+ 	*p++ = (uint8_t)(TXF0_MAC_HDR | TXF0_NATIVE | (clear ? TXF0_NO_ENCRYPT : 0));
+-	p = put16(p, (uint16_t)(TXF1_TID_NONQOS | TXF1_POSTPONED));	/* vdev 0 */
++	p = put16(p, (uint16_t)(TXF1_TID(tid) | TXF1_POSTPONED));	/* vdev 0 */
+ 	p = put16(p, (uint16_t)len);
+ 	p = put16(p, (uint16_t)id);
+ 	p = put64(p, htt_bank_pa + (uint64_t)id * HTT_EXT_DESC_SIZE);
+@@ -1500,7 +1749,9 @@ static int htt_tx_frame(const uint8_t *f, uint32_t len, int clear)
+ 	memcpy(p, f, MIN(len, pf));
+ 	if (htt_send(m, 20 + pf))
+ 		return -1;
+-	tx_busy |= 1ull << id;
++	tx_busy[id / 64] |= 1ull << (id % 64);
++	if (--tx_free == 0)
++		tx_full_at = link_ms();
+ 	tx_sent++;
+ 	return 0;
+ }
+@@ -1511,8 +1762,10 @@ static void htt_tx_compl(const uint8_t *p, uint32_t len)
+ 	for (uint32_t i = 0; i < n && 4 + 2 * (i + 1) <= len; i++) {
+ 		uint16_t id;
+ 		memcpy(&id, p + 4 + 2 * i, 2);
+-		if (id < TX_SLOTS)
+-			tx_busy &= ~(1ull << id);
++		if (id < TX_SLOTS && (tx_busy[id / 64] >> (id % 64) & 1)) {
++			tx_busy[id / 64] &= ~(1ull << (id % 64));
++			tx_free++;
++		}
+ 	}
+ 	tx_done += n;
+ 	if (st != 0 && (tx_fail += n) <= 8)
+@@ -1635,32 +1888,79 @@ static uint32_t w_ap_rates(uint8_t *out)
+ 
+ static int w_peer_assoc(uint32_t caps)
+ {
+-	uint8_t m[4 + 76 + 4 + 16 + 4 + 4 + 16] = { 0 }, *p, *r, rates[16];
++	uint8_t m[4 + 76 + 4 + 16 + 4 + 16 + 4 + 16] = { 0 }, *p, *r, rates[16];
++	const struct w_mode *md = &s_mode;
++	const uint32_t nht = md->ht ? 8 * (md->mcs[1] ? 2 : 1) : 0;
++	uint32_t flags = PEER_FLAG_AUTH | (s_rsn ? PEER_FLAG_NEED_PTK_4WAY : 0), rc = 0, mpdu = 0, dens = 0;
++	if (md->ht) {				/* ath10k_peer_assoc_h_ht/_vht/_qos */
++		static const uint8_t us[8] = { 0, 1, 1, 1, 2, 4, 8, 16 };
++		flags |= PEER_FLAG_QOS | PEER_FLAG_HT;
++		mpdu = (1u << (13 + (md->ampdu & 3))) - 1;
++		dens = us[(md->ampdu >> 2) & 7];
++		rc = 0x08;				/* WMI_RC_HT */
++		if (md->ht_cap & HTC_LDPC)
++			flags |= PEER_FLAG_LDPC;
++		if (md->width >= 40) {
++			flags |= PEER_FLAG_40;
++			rc |= 0x02;
++		}
++		if (md->ht_cap & (HTC_SGI20 | HTC_SGI40))
++			rc |= 0x04;
++		if (md->ht_cap & HTC_TX_STBC) {
++			rc |= 0x20;
++			flags |= PEER_FLAG_STBC;
++		}
++		if (md->ht_cap & HTC_RX_STBC) {
++			rc |= ((md->ht_cap & HTC_RX_STBC) >> 8) << 6;
++			flags |= PEER_FLAG_STBC;
++		}
++		if (md->mcs[1])
++			rc |= 0x01;			/* two streams */
++	}
++	if (md->vht) {
++		const uint32_t v = (1u << (13 + ((md->vht_cap & VHTC_AMPDU) >> 23))) - 1;
++		flags |= PEER_FLAG_VHT | (md->width == 80 ? PEER_FLAG_80 : 0);
++		if (v > mpdu)
++			mpdu = v;
++	}
+ 	uint32_t n = w_ap_rates(rates), rl = (MIN(n, 16u) + 3) & ~3u;
+ 	p = put_tlv(m, TAG_PEER_ASSOC, 76);
+ 	p = put_mac(p, s_bssid);
+ 	p = put32(p, 0);
+ 	p = put32(p, 1);				/* new assoc */
+ 	p = put32(p, s_aid);
+-	p = put32(p, PEER_FLAG_AUTH | (s_rsn ? PEER_FLAG_NEED_PTK_4WAY : 0));
++	p = put32(p, flags);
+ 	p = put32(p, caps);
+ 	p = put32(p, 1);				/* listen interval */
+-	p += 4 * 4;					/* ht caps, max mpdu, density, rate caps */
+-	p = put32(p, 1);				/* nss */
+-	p = put32(p, 0);				/* vht caps */
+-	p = put32(p, s_freq < 4000 ? 1 : 0);		/* phy mode: 11g / 11a */
++	p = put32(p, md->ht_cap);
++	p = put32(p, mpdu);
++	p = put32(p, dens);
++	p = put32(p, rc);
++	p = put32(p, md->nss);
++	p = put32(p, md->vht_cap);
++	p = put32(p, md->phymode);
+ 	p += 8;
+ 	p = put32(p, MIN(n, 16u));
+-	p = put32(p, 0);
++	p = put32(p, nht);
+ 	r = put_tlv(p, TAG_ARRAY_BYTE, rl);
+ 	for (uint32_t i = 0; i < n && i < 16; i++) {
+ 		uint8_t v = rates[i] & 0x7f;
+ 		r[i] = (v == 2 || v == 4 || v == 11 || v == 22) ? (uint8_t)(v | 0x80) : v;
+ 	}
+ 	p = r + rl;
+-	p = put_tlv(p, TAG_ARRAY_BYTE, 0);
+-	put_tlv(p, TAG_VHT_RATE_SET, 16);
+-	return wmi_send(CMD_PEER_ASSOC, m, 4 + 76 + 4 + rl + 4 + 4 + 16);
++	p = put_tlv(p, TAG_ARRAY_BYTE, nht);
++	for (uint32_t i = 0; i < nht; i++)
++		*p++ = (uint8_t)i;
++	p = put_tlv(p, TAG_VHT_RATE_SET, 16);
++	if (md->vht) {
++		p = put32(p, 0);
++		p = put32(p, md->vht_map);
++		p = put32(p, 0);
++		put32(p, md->vht_map);
++	}
++	LOG("join: peer flags %#x, rate caps %#x, a-mpdu %u/%u us, ht %#x, vht %#x map %#x", flags, rc, mpdu, dens, md->ht_cap,
++	    md->vht_cap, md->vht_map);
++	return wmi_send(CMD_PEER_ASSOC, m, 4 + 76 + 4 + rl + 4 + nht + 4 + 16);
+ }
+ 
+ static int w_install_key(int group, uint32_t idx, uint32_t cipher, const uint8_t *key, uint32_t klen)
+@@ -1730,6 +2030,7 @@ static void w_build_assoc_req(void)
+ 		memcpy(p, s_rsn_ie, sizeof(s_rsn_ie));
+ 		p += sizeof(s_rsn_ie);
+ 	}
++	p = w_put_mode(p);
+ 	s_assoc_req_len = (uint32_t)(p - f);
+ }
+ 
+@@ -1751,7 +2052,17 @@ static int w_tx_ether(const uint8_t *e, uint32_t len, int clear)
+ 	memcpy(f + 24, snap, 6);
+ 	memcpy(f + 30, e + 12, 2);			/* ethertype */
+ 	memcpy(f + 32, e + 14, len - 14);
+-	return htt_tx_frame(f, len - 14 + 32, clear);
++	/* an 802.11n AP aggregates only QoS traffic; key frames stay outside of it */
++	const int key = e[12] == 0x88 && e[13] == 0x8e;
++	return htt_tx_frame(f, len - 14 + 32, clear, s_mode.ht && s_state == S_UP && !key ? TID_BE : TID_NONQOS);
++}
++
++/* how many frames radio_tx_ether() has room for; the bridge leaves the rest in the kernel's queue */
++unsigned radio_tx_room(void)
++{
++	if (s_state != S_UP || (tx_free == 0 && link_ms() - tx_full_at > 2000))
++		return TX_SLOTS;			/* nothing to wait for: they are dropped */
++	return tx_free;
+ }
+ 
+ int radio_tx_ether(const uint8_t *e, uint32_t len)
+@@ -1790,9 +2101,17 @@ static void w_join_end(int result)
+ {
+ 	if (result) {
+ 		LOG("join: failed (%s) in state %u", strerror(result), s_state);
++		if (s_mode.ht && s_state != S_IDLE && result != EAUTH) {
++			s_fast_fails++;			/* after two, 802.11a/g */
++			if (result != ETIMEDOUT)	/* the firmware still answers */
++				unlink(ht_marker);
++		}
+ 		w_teardown();
+ 	} else {
+ 		s_state = S_UP;
++		s_up_ms = link_ms();
++		if (s_mode.ht)
++			s_fast_fails = 0;
+ 		LOG("*** joined '%.*s' ***", (int)s_ssid_len, s_ssid);
+ 		w_link(1);
+ 	}
+@@ -1810,12 +2129,35 @@ static void w_link_lost(const char *why)
+ 
+ static void w_join_begin(void)
+ {
+-	/* the AP: the strongest one heard with that name */
++	/*
++	 * The AP: of those heard with that name the one that promises the most (joyeuse 0013: a router's 5 GHz side is
++	 * weaker and still several times faster). A fast join that never ended well leaves its marker behind: a firmware
++	 * crash there would need a phone restart, so the next run stays with 802.11a/g, and the one after tries again.
++	 */
+ 	int best = -1;
+-	for (uint32_t i = 0; i < nbss; i++)
+-		if (bss[i].raw_ssid_len == s_ssid_len && !memcmp(bss[i].raw_ssid, s_ssid, s_ssid_len) &&
+-		    (best < 0 || bss[i].rssi > bss[best].rssi))
++	uint32_t best_r = 0;
++	if (s_no_ht < 0) {
++		s_no_ht = access(ht_marker, F_OK) == 0;
++		if (s_no_ht) {
++			unlink(ht_marker);
++			LOG("join: the last 802.11n/ac join did not end well: 802.11a/g until the next start");
++		}
++	}
++	for (uint32_t i = 0; i < nbss; i++) {
++		struct w_mode m;
++		if (bss[i].raw_ssid_len != s_ssid_len || memcmp(bss[i].raw_ssid, s_ssid, s_ssid_len))
++			continue;
++		w_pick_mode(bss[i].freq, bss[i].ie, bss[i].ie_len, &m);
++		uint32_t r = (steps() & 0x1000) ? (uint32_t)(bss[i].rssi + 200) : w_estimate(bss[i].rssi, bss[i].freq, &m);
++		if (link_ms() - bss[i].last_ms > 60000)
++			r /= 4;					/* maybe gone */
++		LOG("join: candidate %u MHz %d dBm %s%u nss %u center %u: ~%u", bss[i].freq, bss[i].rssi,
++		    m.vht ? "VHT" : m.ht ? "HT" : "legacy ", m.width, m.nss, m.center, r);
++		if (best < 0 || r > best_r) {
+ 			best = (int)i;
++			best_r = r;
++		}
++	}
+ 	if (best < 0) {
+ 		LOG("join: '%.*s' not heard", (int)s_ssid_len, s_ssid);
+ 		w_join_end(ENOENT);
+@@ -1825,6 +2167,12 @@ static void w_join_begin(void)
+ 	s_freq = bss[best].freq;
+ 	s_body_len = bss[best].ie_len;
+ 	memcpy(s_body, bss[best].ie, s_body_len);
++	w_pick_mode(s_freq, s_body, s_body_len, &s_mode);
++	if (s_mode.ht) {
++		int fd = open(ht_marker, O_CREAT | O_WRONLY, 0644);
++		if (fd >= 0)
++			close(fd);
++	}
+ 	const uint8_t *rsn = find_ie(s_body, s_body_len, 48);
+ 	s_rsn = rsn != NULL;
+ 	s_group_cipher = (rsn && rsn[1] >= 8) ? rsn[2 + 2 + 3] : 4;
+@@ -1889,6 +2237,14 @@ static void sta_mgmt_rx(const uint8_t *f, uint32_t len)
+ 			w_join_end(ECONNREFUSED);
+ 			return;
+ 		}
++		if (s_mode.ht && !find_ie(f + 30, len - 30, 45)) {
++			LOG("join: the AP took us as 802.11a/g");
++			s_mode.ht = s_mode.vht = 0;
++			s_mode.ht_cap = s_mode.vht_cap = 0;
++			s_mode.nss = 1;
++			s_mode.width = 20;
++			s_mode.phymode = s_freq < 4000 ? 1 : 0;
++		}
+ 		w_peer_assoc((uint32_t)(f[24] | f[25] << 8));
+ 		uint8_t m[20], *p = put_tlv(m, TAG_VDEV_UP, 16);
+ 		p = put32(p, 0);
+@@ -2132,8 +2488,15 @@ static void sta_rx_native(const uint8_t *f, uint32_t len)
+ 	uint32_t hl = ((f[1] & 3) == 3) ? 30 : 24;
+ 	const uint8_t *da = f + 4, *sa = (f[1] & 2) ? f + 16 : f + 10;	/* from DS: addr3 is the source */
+ 	const uint8_t *llc = f + hl;
+-	if (len < hl + 8 || llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03)
++	if (len >= hl + 10 && llc[0] != 0xaa && llc[2] == 0xaa && llc[3] == 0xaa && llc[4] == 0x03) {
++		hl += 2;				/* QoS control or alignment left in */
++		llc += 2;
++	}
++	if (len < hl + 8 || llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03) {
++		if (!(f[0] & 0x40) && rx_odd++ < 4)	/* (not a null frame) */
++			LOG("rx: %u bytes, fc %02x%02x, no LLC header: %02x %02x %02x %02x", len, f[0], f[1], f[24], f[25], f[26], f[27]);
+ 		return;
++	}
+ 	uint32_t plen = len - hl - 8;
+ 	if (plen > sizeof(e) - 14)
+ 		return;
+@@ -2154,6 +2517,11 @@ static void sta_rx_native(const uint8_t *f, uint32_t len)
+ static void sta_poll(void)
+ {
+ 	uint64_t now = link_ms();
++	if (s_up_ms && s_state == S_UP && now - s_up_ms > 20000) {
++		s_up_ms = 0;
++		if (s_mode.ht)
++			unlink(ht_marker);		/* up for 20 s: this mode works here */
++	}
+ 	if (s_join_asked && !scanning && scan_started) {
+ 		s_join_asked = 0;
+ 		w_teardown();
+@@ -2348,10 +2716,14 @@ static void scan_watch(uint64_t now)
+ void radio_poll(void)
+ {
+ 	static uint64_t last;
++	static uint32_t seen;
+ 	uint64_t now = link_ms();
+-	if (!ce_up || now - last < 2)
+-		return;
++	if (!ce_up || now - last < 2) {
++		if (!ce_up || now == last || radio_traffic() == seen)
++			return;				/* quiet: every other ms is enough */
++	}
+ 	last = now;
++	seen = radio_traffic();
+ 	ce_poll();
+ 	now = link_ms();				/* what ce_poll started is stamped after the first now */
+ 	if (htt_state == 1 && now > htt_req_ms + 2000) {
+@@ -2417,8 +2789,9 @@ unsigned radio_scans(void)
+ 
+ void radio_stats(void)
+ {
+-	LOG("stats: state %u, tx %u sent %u done %u failed, rx %u to the IP side, htt msdus %u, ce tx full %u/%u/%u",
+-	    s_state, tx_sent, tx_done, tx_fail, rx_up, htt_msdus, ce[0].tx_full, ce[3].tx_full, ce[4].tx_full);
++	LOG("stats: state %u, tx %u sent %u done %u failed %u full, rx %u to the IP side, htt msdus %u, odd %u/%u/%u, ce tx full "
++	    "%u/%u/%u, last rx %s", s_state, tx_sent, tx_done, tx_fail, tx_full, rx_up, htt_msdus, htt_odd, htt_long, rx_odd, ce[0].tx_full,
++	    ce[3].tx_full, ce[4].tx_full, htt_rate);
+ }
+ 
+ /* the i-th network heard (any scan): 0, or -1 past the last */
+diff --git a/phone/wifi/radio.h b/phone/wifi/radio.h
+index e10443a..8e66256 100644
+--- a/phone/wifi/radio.h
++++ b/phone/wifi/radio.h
+@@ -8,6 +8,7 @@ int radio_start(void);		/* after WLFW mission mode: copy engines, HTC, then WMI/
+ void radio_poll(void);		/* called from the link's idle loop */
+ void radio_summary(void);	/* the networks heard so far */
+ void radio_stats(void);
++unsigned radio_tx_room(void);	/* frames radio_tx_ether() can take now */
+ uint32_t radio_traffic(void);	/* changes whenever a copy engine moved something */
+ unsigned radio_scans(void);	/* passive scans completed */
+ void radio_scan_now(void);	/* a scan as soon as it can, also while joined (a background scan) */
