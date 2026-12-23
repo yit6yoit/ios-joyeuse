@@ -5,7 +5,7 @@ lcx/lmx proxy votes and the audio DSP's SMMU streams for the userland loader
 (DC28088/ios-sweet 0195 and 0206).
 
 diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
-index e06ae75..aadd568 100644
+index e06ae75..e9b8244 100644
 --- a/bsd/dev/sweet_pmem.c
 +++ b/bsd/dev/sweet_pmem.c
 @@ -43,6 +43,7 @@ extern boolean_t pmap_valid_address(uint64_t pa);
@@ -282,9 +282,9 @@ index e06ae75..aadd568 100644
 +		return EINVAL;
 +	}
 +	for (uint32_t k = 0; k < q->nsid; k++) {
-+		/* the audio DSP's streams only (stock DT: audio-ion 0x1b21, fastrpc cbs 0x1b23-0x1b28, usb audio 0x1b2f) */
-+		if ((q->sid[k] & ~0xfu) != 0x1b20) {
-+			printf("SWEET SMMU: refused SID %#x (only the ADSP's 0x1b20-0x1b2f)\n", q->sid[k]);
++		/* the audio DSP's streams only (SM7125 DT: audio-ion 0x1001, fastrpc cbs 0x1003-0x1005) */
++		if ((q->sid[k] & ~0xfu) != 0x1000) {
++			printf("SWEET SMMU: refused SID %#x (only the ADSP's 0x1000-0x100f)\n", q->sid[k]);
 +			return EPERM;
 +		}
 +	}
