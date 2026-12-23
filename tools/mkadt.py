@@ -6,7 +6,7 @@ address comes from the sweet live FDT.
 
 Usage:  mkadt.py OUT.adt [--device sweet|miatoll] [--dump] [--qemu] [--highmem]
                       [--phys 0xBASE] [--mem 0xSIZE] [--novatek-fw FILE]
-                      [--adreno-fw DIR] [--rig-script FILE] [--wlan] [--haptics]
+                      [--adreno-fw DIR] [--rig-script FILE] [--wlan] [--haptics] [--tsens]
                       [--bt-fw DIR]
 
 Device profiles: sweet = Redmi Note 10 Pro (SM7150), miatoll = Redmi Note 9
@@ -151,7 +151,7 @@ def rig_node(path):
 
 
 def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=None, novatek_fw=None,
-          adreno_fw=None, rig_script=None, wlan=False, haptics=False, bt_fw=None):
+          adreno_fw=None, rig_script=None, wlan=False, haptics=False, bt_fw=None, tsens=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     device: key of DEVICES (sweet or miatoll). phys/mem: override the single
     highmem window (hex); read the shim's MEM0.. lines at boot to see the live
@@ -333,6 +333,15 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         ])]
         print(f'novatek-firmware: {len(fw)} bytes from {novatek_fw}', file=sys.stderr)
 
+    if tsens:
+        # The two temperature sensor blocks (stock device tree: tsens@c222000, tsens@c223000), for SweetTSENS: it only
+        # reads, and only with sweettsens=N. reg: measured values (TM), then the control block (SROT).
+        for n, tm, srot in ((0, 0xc263000, 0xc222000), (1, 0xc265000, 0xc223000)):
+            arm_io.children.append(node(f'tsens{n}', [
+                ph(), ('compatible', b'qcom,tsens24xx\0'), ('sweet,block', u32(n)),
+                ('reg', u64(tm - SOC_BASE, 0x200, srot - SOC_BASE, 0x8)),
+            ]))
+
     # launchd starts wifid only when there is a node with the device_type "wlan" (its _LimitLoadToDeviceTree);
     # the kernel's en0 (flame_wlan) answers it (found by ios-flame).
     if wlan:
@@ -399,6 +408,7 @@ if __name__ == '__main__':
     dump = '--dump' in argv
     wlan = '--wlan' in argv
     haptics = '--haptics' in argv
+    tsens = '--tsens' in argv
     phys_s, mem_s = flag_value('--phys'), flag_value('--mem')
     phys = int(phys_s, 0) if phys_s else None
     mem = int(mem_s, 0) if mem_s else None
@@ -408,7 +418,7 @@ if __name__ == '__main__':
     if (phys_s or mem_s) and not highmem:
         print('warning: --phys/--mem only apply with --highmem', file=sys.stderr)
     root = build(qemu=qemu, highmem=highmem, device=device, phys=phys, mem=mem, novatek_fw=novatek_fw,
-                 adreno_fw=adreno_fw, rig_script=rig_script, wlan=wlan, haptics=haptics, bt_fw=bt_fw)
+                 adreno_fw=adreno_fw, rig_script=rig_script, wlan=wlan, haptics=haptics, bt_fw=bt_fw, tsens=tsens)
     blob = adt.serialize(root)
     open(out, 'wb').write(blob)
     if dump:

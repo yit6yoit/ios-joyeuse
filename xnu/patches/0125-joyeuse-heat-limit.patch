@@ -1,0 +1,227 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: slower CPU clocks while the chip is hot
+
+iOS finds no temperature sensors on this phone, and the kernel runs the cores at their highest clock while the display is on.
+SweetTSENS now watches the CPU and GPU sensors: from 90 degC the clocks drop to about two thirds, from 97 degC to the lowest,
+below 80 degC they return (sweetheat=N changes the limit, 0 = off). Measured with all cores busy for 95 s: 79 degC.
+
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 37f20d8..098d6ba 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -166,24 +166,54 @@ extern "C" processor_t thread_bind(processor_t);
+  */
+ static struct {
+ 	volatile uint32_t *osm;
+-	unsigned bright_row, dark_row;
+-	uint32_t bright_khz, dark_khz;
++	unsigned bright_row, dark_row, warm_row;
++	uint32_t bright_khz, dark_khz, warm_khz;
+ 	bool ready;
+ } sweet_dark_dom[3];
+ static const uint32_t sweet_dark_target_khz[3] = {1248000u, 652800u, 806400u};
++/* joyeuse 0125: while the chip is hot (SweetTSENS.cpp): level 1 = these, level 2 = the dark rows */
++static const uint32_t sweet_warm_target_khz[3] = {1324800u, 1555200u, 1132800u};
++static int sweet_clock_dark, sweet_clock_heat;
+ 
+ extern "C" void sweet_cpufreq_dark(int dark);
++extern "C" void sweet_cpufreq_heat(int level);
+ 
+-void
+-sweet_cpufreq_dark(int dark)
++/* Display state and heat both choose a row; the slower one counts. */
++static void
++sweet_cpufreq_apply(void)
+ {
++	const int dark = __atomic_load_n(&sweet_clock_dark, __ATOMIC_SEQ_CST);
++	const int heat = __atomic_load_n(&sweet_clock_heat, __ATOMIC_SEQ_CST);
++
+ 	for (unsigned d = 0; d < 3; d++) {
+ 		if (!sweet_dark_dom[d].ready) {
+ 			continue;
+ 		}
+-		sweet_dark_dom[d].osm[SWEET_OSM_PERF_STATE / 4] = dark ? sweet_dark_dom[d].dark_row : sweet_dark_dom[d].bright_row;
++		sweet_dark_dom[d].osm[SWEET_OSM_PERF_STATE / 4] = (dark || heat > 1) ? sweet_dark_dom[d].dark_row :
++		    heat ? sweet_dark_dom[d].warm_row : sweet_dark_dom[d].bright_row;
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
++}
++
++/* 0 = full speed, 1 = about two thirds, 2 = lowest. Called every few seconds while the chip is hot. */
++void
++sweet_cpufreq_heat(int level)
++{
++	const int was = __atomic_exchange_n(&sweet_clock_heat, level, __ATOMIC_SEQ_CST);
++
++	sweet_cpufreq_apply();
++	if (was != level) {
++		IOLog("SWEET HEAT: level %d -> %d: a55 %u kHz, a76 %u kHz\n", was, level,
++		    level > 1 ? sweet_dark_dom[0].dark_khz : level ? sweet_dark_dom[0].warm_khz : sweet_dark_dom[0].bright_khz,
++		    level > 1 ? sweet_dark_dom[1].dark_khz : level ? sweet_dark_dom[1].warm_khz : sweet_dark_dom[1].bright_khz);
++	}
++}
++
++void
++sweet_cpufreq_dark(int dark)
++{
++	__atomic_store_n(&sweet_clock_dark, dark, __ATOMIC_SEQ_CST);
++	sweet_cpufreq_apply();
+ 	static unsigned logged;
+ 	if (logged++ < 12 && (sweet_dark_dom[0].ready || sweet_dark_dom[1].ready)) {
+ 		IOLog("SWEET CPUFREQ: %s: a55 row %u (%u kHz), a76 row %u (%u kHz)\n", dark ? "dark" : "bright",
+@@ -289,6 +319,15 @@ sweet_cpufreq_domain(const ml_topology_info_t *topology, unsigned domain,
+ 			sweet_dark_dom[domain].bright_khz = khz[best];
+ 			sweet_dark_dom[domain].dark_row = dark;
+ 			sweet_dark_dom[domain].dark_khz = khz[dark];
++			unsigned warm = dark;
++			for (unsigned i = 0; i < rows; i++) {
++				const uint32_t cores = (osm[(SWEET_OSM_FREQ_LUT + i * SWEET_OSM_LUT_ROW) / 4] >> 16) & 7;
++				if (cores != 1 && khz[i] <= sweet_warm_target_khz[domain] && khz[i] > khz[warm]) {
++					warm = i;
++				}
++			}
++			sweet_dark_dom[domain].warm_row = warm;
++			sweet_dark_dom[domain].warm_khz = khz[warm];
+ 			sweet_dark_dom[domain].ready = true;
+ 			IOLog("SWEET CPUFREQ: domain %u dark row %u = %u kHz (bright row %u)\n", domain, dark, khz[dark], best);
+ 		}
+diff --git a/iokit/Kernel/arm/SweetTSENS.cpp b/iokit/Kernel/arm/SweetTSENS.cpp
+index 023b975..92ea2d3 100644
+--- a/iokit/Kernel/arm/SweetTSENS.cpp
++++ b/iokit/Kernel/arm/SweetTSENS.cpp
+@@ -6,6 +6,10 @@
+  * Boot-arg sweettsens=N (default: absent = driver stays dormant, nothing is
+  * mapped or read): log all sensors every N seconds (N = 1..600).
+  *
++ * Boot-arg sweetheat=N (joyeuse 0125): iOS finds no temperature sensors here and never slows down, so the kernel does:
++ * from N degC (default 90) the CPU clocks drop to about two thirds, from N + 7 to the lowest, below N - 10 they return
++ * to full speed. 0 = off. The chip's own emergency limits stay as they are.
++ *
+  * Only loads; nothing is written, so it cannot change how the sensors run.
+  * Register layout, checked against both the downstream tsens2xxx.c (MiCode
+  * Xiaomi_Kernel_OpenSource, curtana-q-oss) and mainline tsens-v2.c:
+@@ -27,6 +31,7 @@
+ #include <pexpert/pexpert.h>
+ 
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern "C" void sweet_cpufreq_heat(int level);  /* SweetCPU.cpp */
+ 
+ #define SWEET_TSENS_SOC_BASE    0x01000000ull   /* tools/mkadt.py SOC_BASE: reg = physical - this */
+ #define SWEET_TSENS_PAGE        0x4000ull       /* arm64 kernel page */
+@@ -53,12 +58,17 @@ class SweetTSENS : public IOService
+ 	uint32_t fBlock;
+ 	uint32_t fPeriodS;
+ 	uint32_t fRounds;
++	int fHeatLimit;         /* 0.1 degC; 0 = only log */
++	int fHeatLevel;
++	uint32_t fNextMS;
++	uint32_t fSinceLogMS;
+ 	IOWorkLoop *fWorkLoop;
+ 	IOTimerEventSource *fTimer;
+ 
+ 	static vm_offset_t mapRegs(uint64_t phys, uint32_t len);
+ 	uint32_t rd(vm_offset_t base, uint32_t off);
+ 	void dump(void);
++	void heat(void);
+ 	static void fired(OSObject *owner, IOTimerEventSource *sender);
+ 
+ public:
+@@ -91,9 +101,11 @@ SweetTSENS::rd(vm_offset_t base, uint32_t off)
+ bool
+ SweetTSENS::start(IOService *provider)
+ {
+-	uint32_t period = 0;
++	uint32_t period = 0, limit = 90;
+ 
+-	if (!PE_parse_boot_argn("sweettsens", &period, sizeof(period)) || period == 0) {
++	PE_parse_boot_argn("sweettsens", &period, sizeof(period));
++	PE_parse_boot_argn("sweetheat", &limit, sizeof(limit));
++	if (period == 0 && limit == 0) {
+ 		return false;   /* dormant: no mapping, no reads, no log */
+ 	}
+ 	if (!IOService::start(provider)) {
+@@ -112,6 +124,11 @@ SweetTSENS::start(IOService *provider)
+ 		IOLog("SWEET TSENS: unknown block %u\n", fBlock);
+ 		return false;
+ 	}
++	/* block 0 has the CPU and GPU sensors */
++	fHeatLimit = fBlock == 0 ? (int)(limit > 110 ? 110 : limit) * 10 : 0;
++	if (period == 0 && fHeatLimit == 0) {
++		return false;
++	}
+ 	const uint64_t tmPhys = r[0] + SWEET_TSENS_SOC_BASE;
+ 	const uint64_t srotPhys = r[2] + SWEET_TSENS_SOC_BASE;
+ 
+@@ -130,7 +147,12 @@ SweetTSENS::start(IOService *provider)
+ 	}
+ 	IOLog("SWEET TSENS: tsens%u TM 0x%llx SROT 0x%llx, read-only, every %u s\n",
+ 	    fBlock, (unsigned long long)tmPhys, (unsigned long long)srotPhys, fPeriodS);
+-	fTimer->setTimeoutMS(1000);
++	if (fHeatLimit) {
++		IOLog("SWEET HEAT: CPU clocks drop from %d degC, lowest from %d degC\n", fHeatLimit / 10, fHeatLimit / 10 + 7);
++	}
++	fNextMS = 1000;
++	fSinceLogMS = fPeriodS * 1000;
++	fTimer->setTimeoutMS(fNextMS);
+ 	registerService();
+ 	return true;
+ }
+@@ -205,10 +227,55 @@ SweetTSENS::fired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetTSENS *self = (SweetTSENS *)owner;
+ 
+-	self->dump();
+-	if (++self->fRounds < SWEET_TSENS_MAX_ROUNDS) {
+-		sender->setTimeoutMS(self->fPeriodS * 1000);
++	self->fSinceLogMS += self->fNextMS;
++	if (self->fPeriodS && self->fRounds < SWEET_TSENS_MAX_ROUNDS && self->fSinceLogMS >= self->fPeriodS * 1000) {
++		self->fSinceLogMS = 0;
++		self->fRounds++;
++		self->dump();
++	}
++	self->fNextMS = self->fPeriodS * 1000;
++	if (self->fHeatLimit) {
++		self->heat();
++	} else if (self->fRounds >= SWEET_TSENS_MAX_ROUNDS) {
++		return;
++	}
++	sender->setTimeoutMS(self->fNextMS);
++}
++
++/* The hottest valid sensor decides. Looks every 5 s, every second from 15 degC below the limit. */
++void
++SweetTSENS::heat(void)
++{
++	int hottest = -100000;
++
++	for (uint32_t id = 0; id < SWEET_TSENS_MAX_SENSORS; id++) {
++		const uint32_t st = sweet_tsens_names[fBlock][id] ? rd(fTm, SWEET_TSENS_STATUS + 4 * id) : 0;
++
++		if (st & (1u << 21)) {
++			int code = (int)(st & 0xfff);
++
++			code -= (code & 0x800) ? 0x1000 : 0;
++			hottest = code > hottest ? code : hottest;
++		}
++	}
++	int level = fHeatLevel;
++	if (hottest >= fHeatLimit + 70) {
++		level = 2;
++	} else if (hottest >= fHeatLimit) {
++		level = level > 1 ? level : 1;
++	} else if (hottest < fHeatLimit - 100) {
++		level = 0;
++	} else if (level > 1 && hottest < fHeatLimit - 20) {
++		level = 1;
++	}
++	if (level || level != fHeatLevel) {
++		if (level != fHeatLevel) {
++			IOLog("SWEET HEAT: %d.%d degC\n", hottest / 10, (hottest < 0 ? -hottest : hottest) % 10);
++		}
++		fHeatLevel = level;
++		sweet_cpufreq_heat(level);
+ 	}
++	fNextMS = (level || hottest >= fHeatLimit - 150) ? 1000 : 5000;
+ }
+ 
+ #endif /* SWEET */
