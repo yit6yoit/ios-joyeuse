@@ -200,6 +200,12 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', phys=None, mem=N
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
+        # MobileGestalt's UniqueDeviceID needs the Wi-Fi address and waits 5 s for a Wi-Fi controller when it is
+        # not here: lsd and installd then take 5 s per app and the extension registry (wallpaper, widgets) never
+        # fills (found by ios-flame). Locally administered; Wi-Fi: the one wland gives the firmware.
+        ('mac-address-wifi0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4c])),
+        ('mac-address-bluetooth0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4d])),
+        ('mac-address-ethernet0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4e])),
     ], [node('memory-map', [ph()]),
         # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
         # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel

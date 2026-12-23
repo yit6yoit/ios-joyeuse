@@ -1,0 +1,114 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: tell apps and extensions where their data container is
+
+sandbox_container_path_for_pid() failed for everybody, so PlugInKit ended each
+NSExtension at its start: "plugin has invalid sandbox or container: error 2"
+(speech synthesizers in an endless crash loop, widgets' intents, ...). The path
+is the HOME that RunningBoard starts them with.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -32,6 +32,10 @@
+ #include <sys/priv.h>
+ #include <IOKit/IOBSD.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <kern/kalloc.h>
++#include <kern/task.h>
++#include <vm/vm_map.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+@@ -282,13 +286,81 @@
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+  * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
++ * data (extension tokens) fail with ENOENT. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
++/* vm_map.h shows it to osfmk only (dtrace_glue.c does the same) */
++extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t src_addr, void *dst_p, vm_size_t size);
++
++/*
++ * Op 4, sandbox_container_path_for_pid / _for_audit_token: the app's or extension's data container. RunningBoard
++ * starts both with HOME=<container>, so the answer is in the strings the process was started with (they stay as they
++ * were; setenv() does not change them). Without it PlugInKit ends every NSExtension: "plugin has invalid sandbox or
++ * container: error 2". Processes without a container (HOME elsewhere) keep getting ENOENT.
++ */
++static int
++sweet_sandbox_container(user_addr_t arg)
++{
++	static const char prefix[] = "/private/var/mobile/Containers/Data/";
++	struct {
++		uint64_t pid, pidversion;
++		user_addr_t buffer;
++		uint64_t size, by_token;
++	} q;
++	const size_t most = 32768;
++	char *text = NULL;
++	int error = copyin(arg, &q, sizeof(q));
++
++	if (error) {
++		return error;
++	}
++	proc_t p = proc_find(q.pid ? (int)q.pid : proc_selfpid());
++	if (p == PROC_NULL) {
++		return ESRCH;
++	}
++	if (q.by_token && proc_pidversion(p) != (int)q.pidversion) {
++		proc_rele(p);
++		return ESRCH;
++	}
++	const user_addr_t top = p->user_stack;
++	const size_t all = p->p_argslen, size = MIN(all, most);
++	task_t task = proc_task(p);
++	vm_map_t map = VM_MAP_NULL;
++	if (top != 0 && size != 0 && task != TASK_NULL) {
++		task_reference(task);
++		map = get_task_map_reference(task);
++		task_deallocate(task);
++	}
++	proc_rele(p);
++	if (map == VM_MAP_NULL) {
++		return ENOENT;
++	}
++	error = ENOENT;
++	text = kalloc_data(size + 1, Z_WAITOK | Z_ZERO);
++	if (text != NULL && vm_map_read_user(map, top - all, text, size) == KERN_SUCCESS) {
++		for (size_t at = 0; at < size; at += strlen(text + at) + 1) {
++			const char *home = text + at + 5;
++			if (strncmp(text + at, "HOME=", 5) != 0) {
++				continue;
++			}
++			if (strncmp(home, prefix, sizeof(prefix) - 1) == 0) {
++				const size_t length = strlen(home) + 1;
++				error = length > q.size ? ERANGE : copyout(home, q.buffer, length);
++			}
++			break;
++		}
++	}
++	vm_map_deallocate(map);
++	if (text != NULL) {
++		kfree_data(text, size + 1);
++	}
++	return error;
++}
++
+ static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -298,6 +370,7 @@
+ 	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
++		return sweet_sandbox_container(arg);
+ 	case 5:         /* extension issue */
+ 	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
