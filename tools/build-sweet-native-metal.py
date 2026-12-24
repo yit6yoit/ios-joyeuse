@@ -22,6 +22,7 @@ ROOT=Path(__file__).resolve().parents[1]
 NATIVE=ROOT/'userspace/native-metal'
 INPUTS=json.loads((NATIVE/'inputs.json').read_text())
 WORK=ROOT/'research/sweet-native-metal-build'
+CHECKS=os.environ.get('SWEET_CHECKS')=='1'   # a build that watches itself, see adapt_checks
 
 def run(*args,**kw):
     print('+',' '.join(str(v) for v in args),flush=True)
@@ -424,6 +425,102 @@ sweet_block_overflow(struct fd_ringbuffer *ring)
 #include "freedreno_ringbuffer_sp_reloc.h"
 """))
 
+def adapt_checks(mesa):
+    """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
+
+    Mesa's assert() says what does not hold and goes on (checks/include/assert.h, in front of the SDK's), and the
+    command memory is watched: every block has an owner, what the GPU is pointed at is compared with what was
+    written (checks/sweet_checks.h).
+    """
+    shutil.copy2(NATIVE/'checks/sweet_checks.h',mesa/'src/freedreno/drm/sweet_checks.h')
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp.h';s=p.read_text()
+    s=exact(s,'''struct fd_ringbuffer_sp {
+   struct fd_ringbuffer base;
+''','''struct fd_ringbuffer_sp {
+   struct fd_ringbuffer base;
+
+   uint32_t sweet_id, sweet_magic, sweet_limit, sweet_dwords, *sweet_copy;
+   struct fd_ringbuffer_sp *sweet_next, *sweet_prev;
+   char sweet_kind; /* 'o' object, 's' stream, 0 neither */
+''')
+    p.write_text(s)
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer.h';s=p.read_text()
+    s=exact(s,'   if (--ring->refcnt > 0)\n','   assert(ring->refcnt > 0);\n   if (--ring->refcnt > 0)\n')
+    s=exact(s,'   ring->refcnt++;\n','   assert(ring->refcnt > 0);\n   ring->refcnt++;\n')
+    p.write_text(s)
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp.c';s=p.read_text()
+    s=exact(s,'#include "freedreno_ringbuffer_sp.h"\n','#include "freedreno_ringbuffer_sp.h"\n#include "sweet_checks.h"\n')
+    s=exact(s,'      suballoc_bo = suballoc_ring->ring_bo;\n','''      sweet_trimmed(suballoc_ring, fd_ringbuffer_size(fd_submit->suballoc_ring));
+      suballoc_bo = suballoc_ring->ring_bo;
+''')
+    s=exact(s,'''   if (!fd_ringbuffer_sp_init(fd_ring, size, flags))
+      return NULL;
+
+   return &fd_ring->base;
+''','''   if (!fd_ringbuffer_sp_init(fd_ring, size, flags))
+      return NULL;
+
+   if (flags & FD_RINGBUFFER_STREAMING)
+      sweet_born(fd_ring, size, 's', __builtin_return_address(0));
+   else {
+      fd_ring->sweet_kind = 0;
+      fd_ring->sweet_magic = SWEET_LIVE;
+   }
+   return &fd_ring->base;
+''')
+    s=exact(s,'''   simple_mtx_unlock(&dev->suballoc_lock);
+
+   return fd_ringbuffer_sp_init(fd_ring, size, _FD_RINGBUFFER_OBJECT);
+''','''   simple_mtx_unlock(&dev->suballoc_lock);
+
+   struct fd_ringbuffer *made = fd_ringbuffer_sp_init(fd_ring, size, _FD_RINGBUFFER_OBJECT);
+   sweet_born(fd_ring, size, 'o', __builtin_return_address(0));
+   return made;
+''')
+    s=exact(s,'''   struct fd_ringbuffer_sp *fd_ring = to_fd_ringbuffer_sp(ring);
+
+   fd_bo_del(fd_ring->ring_bo);
+''','''   struct fd_ringbuffer_sp *fd_ring = to_fd_ringbuffer_sp(ring);
+
+   sweet_gone(fd_ring);
+   fd_bo_del(fd_ring->ring_bo);
+''')
+    s=exact(s,'''#endif
+      free(fd_ring);
+   } else {''','''#endif
+      sweet_free_late(fd_ring);
+   } else {''')
+    s=exact(s,'   fd_submit->flush_submit_list(&fd_submit->submit_list);\n','   sweet_submitting();\n   fd_submit->flush_submit_list(&fd_submit->submit_list);\n')
+    p.write_text(s)
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp_reloc.h';s=p.read_text()
+    s=exact(s,'         sweet_block_overflow(target);\n','         sweet_block_overflow(target);\n      sweet_used(fd_target);\n')
+    p.write_text(s)
+    # the texture state cache: is a state it hands out about the memory its textures have now?
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_texture.h';s=p.read_text()
+    s=exact(s,'   uint16_t view_rsc_seqno[16];\n','   uint16_t view_rsc_seqno[16];\n   uint64_t sweet_iova[16];\n')
+    p.write_text(s)
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_texture.cc';s=p.read_text()
+    s=exact(s,'         assert(state->view_rsc_seqno[i] == seqno);\n','''         assert(state->view_rsc_seqno[i] == seqno);
+         if (tex->textures[i]) {
+            struct fd6_pipe_sampler_view *sv = fd6_pipe_sampler_view(tex->textures[i]);
+            const uint64_t iova = sv->ptr1 ? sv->ptr1->bo->iova : 0;
+            static unsigned told;
+            if (iova != state->sweet_iova[i] && ++told <= 40)
+               fprintf(stderr, "SweetNativeMetal: CHECK STALE TEXTURE STATE: slot %u of %u, view %u, was %#llx, is %#llx, resource %u/%u\\n",
+                       i, tex->num_textures, sv->seqno, (unsigned long long)state->sweet_iova[i], (unsigned long long)iova,
+                       state->view_rsc_seqno[i], seqno);
+         }
+''')
+    s=exact(s,'      state->view_rsc_seqno[i] = rsc->seqno;\n','''      state->view_rsc_seqno[i] = rsc->seqno;
+      struct fd6_pipe_sampler_view *sv = fd6_pipe_sampler_view(tex->textures[i]);
+      state->sweet_iova[i] = sv->ptr1 ? sv->ptr1->bo->iova : 0;
+''')
+    p.write_text(s)
+    # what the shader compiler checks of itself takes long and may end the program
+    p=mesa/'src/compiler/nir/nir_validate.c';s=p.read_text()
+    s=exact(s,'nir_validate_shader(nir_shader *shader, const char *when)\n{\n','nir_validate_shader(nir_shader *shader, const char *when)\n{\n   if (!getenv("SWEET_VALIDATE"))\n      return;\n')
+    p.write_text(s)
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -448,6 +545,7 @@ def prepare_mesa(donor,archive):
     adapt_depth_tiles(mesa)
     adapt_fb_read_wait(mesa)
     adapt_block_sizes(mesa)
+    if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()
@@ -505,6 +603,7 @@ def main():
     clang=output('xcrun','--sdk','iphoneos','--find','clang')
     clangxx=output('xcrun','--sdk','iphoneos','--find','clang++')
     flags=['-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-fstack-protector-strong']
+    extra=['-I'+str(NATIVE/'checks/include'),'-DSWEET_CHECKS=1'] if CHECKS else []
     venv=WORK/'venv';run(sys.executable,'-m','venv',venv)
     run(venv/'bin/python3','-m','pip','install','meson==1.7.2','Mako==1.3.10','PyYAML==6.0.2','packaging==24.2','ninja==1.13.0')
     env=dict(os.environ);env['PATH']=str(venv/'bin')+os.pathsep+env.get('PATH','')
@@ -531,7 +630,7 @@ c_link_args = %s
 cpp_link_args = %s
 cpp_std = 'c++17'
 '''%(repr(clang),repr(clangxx),repr(clang),repr(output('xcrun','--find','ar')),
-     repr(output('xcrun','--find','strip')),repr(flags),repr(flags),repr(flags),repr(flags)))
+     repr(output('xcrun','--find','strip')),repr(flags+extra),repr(flags+extra),repr(flags),repr(flags)))
     build=WORK/'build-ios'
     options=['-Dgallium-drivers=freedreno','-Dfreedreno-kmds=msm','-Dvulkan-drivers=',
       '-Dplatforms=','-Dglx=disabled','-Degl=disabled','-Dgbm=disabled','-Dosmesa=false',
@@ -540,7 +639,7 @@ cpp_std = 'c++17'
       '-Dshader-cache=enabled','-Dvalgrind=disabled','-Dlibunwind=disabled','-Dglvnd=disabled',
       '-Dvideo-codecs=','-Dtools=','-Dgallium-vdpau=disabled','-Dgallium-va=disabled',
       '-Dgallium-xa=disabled','-Dlmsensors=disabled','-Dbuild-tests=false',
-      '-Dbuildtype=release','-Db_ndebug=true']
+      '-Dbuildtype=release','-Db_ndebug='+('false' if CHECKS else 'true')]
     logged(WORK/'configure.log',venv/'bin/meson','setup',build,mesa,'--cross-file',cross,'--wrap-mode=nodownload',*options,env=env)
     # Capture source diagnostics early, before the full Mesa dependency graph.
     src=donor/'userland/src';air=mesa/'src/compiler/air'

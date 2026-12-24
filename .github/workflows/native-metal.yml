@@ -1,6 +1,11 @@
 name: sweet-native-metal
 on:
   workflow_dispatch:
+    inputs:
+      checks:
+        description: a build that watches itself (for finding faults, slower)
+        type: boolean
+        default: false
   push:
     branches: [gpu]
     paths: ['userspace/native-metal/**', 'tools/*native-metal.py', '.github/workflows/native-metal.yml']
@@ -48,6 +53,8 @@ jobs:
           path: ~/brewed
           key: bison-flex-${{ matrix.runner }}-1
       - name: Build direct AIR and freedreno Metal bundle
+        env:
+          SWEET_CHECKS: ${{ inputs.checks && '1' || '0' }}
         run: python3 tools/build-sweet-native-metal.py
       - uses: actions/upload-artifact@v4
         if: success()

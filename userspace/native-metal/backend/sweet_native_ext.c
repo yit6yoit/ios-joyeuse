@@ -151,6 +151,9 @@ static uint64_t native_cpu_commands[8],native_cpu_encode_ns[8],native_cpu_draws[
  * "sync=1" waits for every submission, "pool=0" keeps no freed buffers. Without the file: as started.
  */
 extern int fd_mesa_debug,sweet_live_fb_wait,sweet_live_clean,sweet_live_pool,sweet_live_sync;
+#ifdef SWEET_CHECKS
+void sweet_checks_find(uint32_t address);   /* checks/sweet_checks.h */
+#endif
 static void native_live(void)
 {
    static time_t checked;
@@ -176,6 +179,9 @@ static void native_live(void)
       else if(!strncmp(word,"clean=",6))sweet_live_clean=x;
       else if(!strncmp(word,"pool=",5))sweet_live_pool=x;
       else if(!strncmp(word,"sync=",5))sweet_live_sync=x;
+#ifdef SWEET_CHECKS
+      else if(!strncmp(word,"find=",5))sweet_checks_find((uint32_t)strtoul(v+1,NULL,0));
+#endif
    }
    active=f!=NULL;
    if(f){seen=st.st_mtimespec;fclose(f);}
