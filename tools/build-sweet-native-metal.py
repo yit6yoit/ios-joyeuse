@@ -473,7 +473,8 @@ def adapt_direct_mode(mesa):
     #    that may be freed next,
     #  8 empties them at the start of a job without writing back first, of which Mesa itself says that it does not work,
     # 16 clears with the source of the last copy, possibly freed by now, still in the registers of the 2D engine.
-    # SWEET_OLD_DIRECT=sum of these in sweet-native-env = the old way of those points (31: all of them).
+    # 32 is in adapt_flag_addresses.
+    # SWEET_OLD_DIRECT=sum of these in sweet-native-env = the old way of those points (63: all of them).
     d=mesa/'src/gallium/drivers/freedreno/a6xx'
     p=d/'fd6_emit.h';s=p.read_text()
     s=exact(s,"""template <chip CHIP>
@@ -486,7 +487,7 @@ sweet_direct(unsigned point)
    static int old = -1;
    if (old < 0) {
       const char *e = getenv("SWEET_OLD_DIRECT");
-      old = e ? atoi(e) & 31 : 0;
+      old = e ? atoi(e) & 63 : 0;
    }
    return !(old & point);
 }
@@ -544,6 +545,95 @@ fd6_cache_inv(struct fd_context *ctx, struct fd_ringbuffer *ring)
                           FD6_FLUSH_CCU_DEPTH |
                           (sweet_direct(4) ? FD6_INVALIDATE_CCU_COLOR | FD6_INVALIDATE_CCU_DEPTH |
                                              FD6_FLUSH_CACHE | FD6_WAIT_FOR_IDLE : 0));
+}
+""")
+    p.write_text(s)
+
+def adapt_flag_addresses(mesa):
+    # The render backend reads the flags of compressed images ahead, now and then also for a target that is not compressed.
+    # 25.0.7 leaves address 0 there, or that of an image of an earlier job: bad accesses at 0x80...0x4100, or in freed
+    # memory. Today's Mesa names real memory everywhere; here it is a block of zeroes that lives as long as the screen.
+    # SWEET_OLD_DIRECT with 32 in the sum = the old way.
+    d=mesa/'src/gallium/drivers/freedreno'
+    p=d/'freedreno_screen.h';s=p.read_text()
+    s=exact(s,"   struct fd_bo *tess_bo;\n","   struct fd_bo *tess_bo;\n   struct fd_bo *no_flags_bo; /* sweet: flags of everything that has none */\n")
+    p.write_text(s)
+    p=d/'freedreno_screen.c';s=p.read_text()
+    s=exact(s,"   if (screen->tess_bo)\n","   if (screen->no_flags_bo)\n      fd_bo_del(screen->no_flags_bo);\n\n   if (screen->tess_bo)\n")
+    p.write_text(s)
+    d=d/'a6xx'
+    p=d/'fd6_screen.cc';s=p.read_text()
+    s=exact(s,"   screen->max_rts = A6XX_MAX_RENDER_TARGETS;\n","""   screen->max_rts = A6XX_MAX_RENDER_TARGETS;
+
+   if (screen->gen == 6 && sweet_direct(32)) {
+      screen->no_flags_bo = fd_bo_new(screen->dev, 0x40000, 0, "no flags");
+      void *map = screen->no_flags_bo ? fd_bo_map(screen->no_flags_bo) : NULL;
+      if (map)
+         memset(map, 0, 0x40000);
+   }
+""")
+    p.write_text(s)
+    p=d/'fd6_gmem.cc';s=p.read_text()
+    s=exact(s,"""   } else {
+      OUT_RING(ring, 0x00000000); /* RB_MRT_FLAG_BUFFER[i].ADDR_LO */
+""","""   } else if (fd_screen(rsc->b.b.screen)->no_flags_bo) {
+      OUT_RELOC(ring, fd_screen(rsc->b.b.screen)->no_flags_bo, 0, 0, 0);
+      OUT_RING(ring, 0x00000000);
+   } else {
+      OUT_RING(ring, 0x00000000); /* RB_MRT_FLAG_BUFFER[i].ADDR_LO */
+""")
+    p.write_text(s)
+    p=d/'fd6_emit.cc';s=p.read_text()
+    s=exact(s,"""   OUT_WFI5(ring);
+
+   fd6_emit_ib(ring, fd6_context(ctx)->restore);
+""","""   OUT_WFI5(ring);
+
+   if (CHIP == A6XX && screen->no_flags_bo) {
+      /* nothing of the last job's: 8 colour targets, depth, both sides of the 2D engine */
+      OUT_PKT4(ring, REG_A6XX_RB_MRT_FLAG_BUFFER(0), 8 * 3);
+      for (unsigned i = 0; i < 8; i++) {
+         OUT_RELOC(ring, screen->no_flags_bo, 0, 0, 0);
+         OUT_RING(ring, 0);
+      }
+      OUT_PKT4(ring, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+      OUT_RELOC(ring, screen->no_flags_bo, 0, 0, 0);
+      OUT_RING(ring, 0);
+      OUT_PKT4(ring, REG_A6XX_RB_2D_DST_FLAGS, 6);
+      OUT_RELOC(ring, screen->no_flags_bo, 0, 0, 0);
+      OUT_RING(ring, 0);
+      OUT_RELOC(ring, screen->no_flags_bo, 0, 0, 0);
+      OUT_RING(ring, 0);
+      OUT_REG(ring, SP_PS_2D_SRC_FLAGS(CHIP, .bo = screen->no_flags_bo, .bo_offset = 0), SP_PS_2D_SRC_FLAGS_PITCH(CHIP, 0));
+   }
+
+   fd6_emit_ib(ring, fd6_context(ctx)->restore);
+""")
+    p.write_text(s)
+    p=d/'fd6_blitter.cc';s=p.read_text()
+    # a clear: job start and every copy leave an address there that this job holds
+    s=exact(s,"""      OUT_REG(ring, SP_PS_2D_SRC_FLAGS(CHIP), SP_PS_2D_SRC_FLAGS_PITCH(CHIP, 0));
+   }
+""","""      if (!sweet_direct(32))
+         OUT_REG(ring, SP_PS_2D_SRC_FLAGS(CHIP), SP_PS_2D_SRC_FLAGS_PITCH(CHIP, 0));
+   }
+""")
+    s=exact(s,"""   if (ubwc_enabled) {
+      OUT_PKT4(ring, REG_A6XX_RB_2D_DST_FLAGS, 6);
+""","""   if (ubwc_enabled || fd_screen(prsc->screen)->no_flags_bo) {
+      OUT_PKT4(ring, REG_A6XX_RB_2D_DST_FLAGS, 6);
+""")
+    s=exact(s,"""                    CHIP, fdl_ubwc_pitch(&src->layout, info->src.level)),
+      );
+   }
+}
+""","""                    CHIP, fdl_ubwc_pitch(&src->layout, info->src.level)),
+      );
+   } else if (CHIP == A6XX && fd_screen(info->src.resource->screen)->no_flags_bo) {
+      OUT_REG(ring,
+              SP_PS_2D_SRC_FLAGS(CHIP, .bo = fd_screen(info->src.resource->screen)->no_flags_bo, .bo_offset = 0),
+              SP_PS_2D_SRC_FLAGS_PITCH(CHIP, 0));
+   }
 }
 """)
     p.write_text(s)
@@ -786,6 +876,7 @@ def prepare_mesa(donor,archive):
     adapt_block_sizes(mesa)
     adapt_leftovers(mesa)
     adapt_direct_mode(mesa)
+    adapt_flag_addresses(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')

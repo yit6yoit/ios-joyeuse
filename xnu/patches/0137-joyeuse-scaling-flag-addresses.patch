@@ -1,0 +1,24 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: scaling pass names memory for flags that are not there
+
+The GPU reads the flags of compressed images ahead now and then, also when neither side of a copy is compressed. The registers
+held what the last job of some program had left, possibly freed memory.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2011,6 +2011,14 @@
+ 	w[n++] = 0x30u;                                                         /* RB_2D_DST_INFO */
+ 	w[n++] = (uint32_t)dst; w[n++] = (uint32_t)(dst >> 32);                 /* RB_2D_DST */
+ 	w[n++] = pitch >> 6;                                                /* RB_2D_DST_PITCH */
++	/* neither side is compressed, but the flags are read ahead now and then: from memory that is there, not from what
++	 * the last job left in these registers */
++	REG(0x8c20, 6);
++	for (unsigned k = 0; k < 2; k++) {
++		w[n++] = (uint32_t)SWEET_GPU_SCALED_IOVA; w[n++] = (uint32_t)(SWEET_GPU_SCALED_IOVA >> 32); w[n++] = 0;
++	}
++	REG(0xb4ca, 3);
++	w[n++] = (uint32_t)SWEET_GPU_SCALED_IOVA; w[n++] = (uint32_t)(SWEET_GPU_SCALED_IOVA >> 32); w[n++] = 0;
+ 	/* emit_blit_fini (a6xx gen1: RB_DBG_ECO_CNTL and its blit value are both 0x04100000) */
+ 	WFI();
+ 	REG(0x8e04, 1); w[n++] = 0x04100000;
