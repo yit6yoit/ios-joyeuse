@@ -555,6 +555,60 @@ def adapt_checks(mesa):
     p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp_reloc.h';s=p.read_text()
     s=exact(s,'         sweet_block_overflow(target);\n','         sweet_block_overflow(target);\n      sweet_used(fd_target);\n')
     p.write_text(s)
+    # SWEET_POISON=1: the empty slots of a job are not empty but name addresses nobody has, one for each slot, so a
+    # bad access tells which slot was used without being loaded: textures 0x1S0N0000 (S: 0 vertex, 1 fragment,
+    # 2 compute; N the slot), vertex buffers 0x20NN0000, constant buffers 0x3S0N0000 (S: 0 vertex, 1 fragment)
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
+    s=exact(s,'''      struct fd_ringbuffer *nothing = fd_ringbuffer_new_object(ctx->pipe, 16 * 16 * 4);
+      for (unsigned i = 0; i < 16 * 16; i++)
+         OUT_RING(nothing, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+''','''      const bool poison = getenv("SWEET_POISON") != NULL;
+      struct fd_ringbuffer *nothing = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+         if (nothing)
+            fd_ringbuffer_del(nothing);
+         nothing = fd_ringbuffer_new_object(ctx->pipe, 16 * 16 * 4);
+         for (unsigned k = 0; k < 16; k++) {
+            const uint32_t slot[16] = {
+               A6XX_TEX_CONST_0_FMT(FMT6_8_8_8_8_UNORM) | A6XX_TEX_CONST_0_SWIZ_X(A6XX_TEX_X) | A6XX_TEX_CONST_0_SWIZ_Y(A6XX_TEX_Y) |
+                  A6XX_TEX_CONST_0_SWIZ_Z(A6XX_TEX_Z) | A6XX_TEX_CONST_0_SWIZ_W(A6XX_TEX_W),
+               A6XX_TEX_CONST_1_WIDTH(64) | A6XX_TEX_CONST_1_HEIGHT(64),
+               A6XX_TEX_CONST_2_PITCH(256) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D),
+               0, 0x10000000u | i << 24 | k << 16, A6XX_TEX_CONST_5_DEPTH(1),
+            };
+            for (unsigned d = 0; d < 16; d++)
+               OUT_RING(nothing, poison ? slot[d] : 0);
+         }
+         if (poison && i < 2) {
+            OUT_PKT7(ring, stages[i].opcode, 3 + 16 * 2);
+            OUT_RING(ring, CP_LOAD_STATE6_0_DST_OFF(0) |
+                              CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
+                              CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                              CP_LOAD_STATE6_0_STATE_BLOCK(i ? SB6_FS_SHADER : SB6_VS_SHADER) |
+                              CP_LOAD_STATE6_0_NUM_UNIT(16));
+            OUT_RING(ring, 0);
+            OUT_RING(ring, 0);
+            for (unsigned k = 0; k < 16; k++) {
+               OUT_RING(ring, 0x30000000u | i << 24 | k << 16);
+               OUT_RING(ring, A6XX_UBO_1_SIZE(256));
+            }
+         }
+''')
+    s=exact(s,'''         OUT_PKT4(ring, REG_A6XX_VFD_FETCH(i), 3);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+      }
+   }
+''','''         OUT_PKT4(ring, REG_A6XX_VFD_FETCH(i), 3);
+         OUT_RING(ring, poison ? 0x20000000u | i << 16 : 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, poison ? 0x1000 : 0);
+      }
+   }
+''')
+    p.write_text(s)
     # the texture state cache: is a state it hands out about the memory its textures have now?
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_texture.h';s=p.read_text()
     s=exact(s,'   uint16_t view_rsc_seqno[16];\n','   uint16_t view_rsc_seqno[16];\n   uint64_t sweet_iova[16];\n')
