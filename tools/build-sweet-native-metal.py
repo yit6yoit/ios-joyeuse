@@ -895,6 +895,157 @@ sweet_peek(struct fd_ringbuffer *ring, struct fd_screen *screen)
 """+s[at:]
     p.write_text(s)
 
+def adapt_history(mesa):
+    # SWEET_HISTORY=1: the last 49152 draws, clears, copies, passes and images, written to a file on request (checks/sweet_history.h)
+    d=mesa/'src/gallium/drivers/freedreno'
+    shutil.copy2(NATIVE/'checks'/'sweet_history.h',d/'sweet_history.h')
+    p=d/'freedreno_gmem.c';s=p.read_text()
+    s=exact(s,'#include "freedreno_context.h"\n','#define SWEET_HISTORY_BODY\n#include "sweet_history.h"\n#include "freedreno_context.h"\n')
+    s=exact(s,"""   fd_reset_wfi(batch);
+
+   ctx->stats.batch_total++;
+""","""   fd_reset_wfi(batch);
+
+   struct sweet_event *sweet = sweet_history('P');
+   if (sweet) {
+      sweet->batch = batch->seqno;
+      sweet->w = pfb->width;
+      sweet->h = pfb->height;
+      sweet->count = batch->num_draws;
+      sweet->flags = (sysmem ? 1 : 0) | (batch->nondraw ? 2 : 0) | (batch->sweet_written & 0xff) << 8;
+      sweet->shader = batch->cleared;
+      sweet->textures = batch->restore;
+      for (unsigned i = 0; i < 2 && i < pfb->nr_cbufs; i++) {
+         if (!pfb->cbufs[i])
+            continue;
+         sweet->target[i] = fd_resource(pfb->cbufs[i]->texture)->bo->iova + (pfb->cbufs[i]->u.tex.level << 4 | pfb->cbufs[i]->u.tex.first_layer);
+         sweet->format[i] = pfb->cbufs[i]->format;
+      }
+      sweet->tex[0] = batch->resolve;
+      sweet->tex[1] = ctx->screen->gen;
+   }
+   sweet_history_poll();
+
+   ctx->stats.batch_total++;
+""")
+    p.write_text(s)
+    p=d/'freedreno_resource.c';s=p.read_text()
+    s=exact(s,'#include "freedreno_context.h"\n','#include "freedreno_context.h"\n#include "sweet_history.h"\n')
+    note="""{
+      struct sweet_event *sweet = sweet_history('%s');
+      if (sweet) {
+         sweet->w = %s->width0;
+         sweet->h = %s->height0;
+         sweet->format[0] = %s->format;
+         sweet->count = rsc->bo ? rsc->bo->size : 0;
+         sweet->flags = %s->target << 8 | (rsc->layout.ubwc ? 1 : 0) | (rsc->is_replacement ? 2 : 0) | rsc->layout.tile_mode << 4;
+         sweet->target[0] = rsc->bo ? rsc->bo->iova : 0;
+         sweet->tex[0] = (uintptr_t)rsc;
+      }
+   }
+"""
+    s=exact(s,"   fd_resource_set_bo(rsc, bo);\n\n   /* Zero out","   fd_resource_set_bo(rsc, bo);\n   "+note%(('N',)+('prsc',)*4)+"\n   /* Zero out") if "   fd_resource_set_bo(rsc, bo);\n\n   /* Zero out" in s else exact(s,"""                prsc->height0, prsc->depth0, rsc->layout.cpp, prsc->bind);
+   fd_resource_set_bo(rsc, bo);
+""","""                prsc->height0, prsc->depth0, rsc->layout.cpp, prsc->bind);
+   fd_resource_set_bo(rsc, bo);
+   """+note%(('N',)+('prsc',)*4))
+    s=exact(s,"   if (!rsc->is_replacement)\n      fd_bc_invalidate_resource(rsc, true);\n   if (rsc->bo)\n","   "+note%(('X',)+('prsc',)*4)+"   if (!rsc->is_replacement)\n      fd_bc_invalidate_resource(rsc, true);\n   if (rsc->bo)\n")
+    s=exact(s,"   rsc->valid = true;\n\n   return prsc;\n\nfail:\n","   rsc->valid = true;\n   "+note%(('I',)+('prsc',)*4)+"\n   return prsc;\n\nfail:\n")
+    p.write_text(s)
+    p=d/'a6xx/fd6_draw.cc';s=p.read_text()
+    s=exact(s,'#include "fd6_zsa.h"\n','#include "fd6_zsa.h"\n#include "sweet_history.h"\n')
+    s=exact(s,"""   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
+""","""   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
+
+   struct sweet_event *sweet = sweet_history('D');
+   if (sweet) {
+      struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+      const struct pipe_scissor_state *sc = fd_context_get_scissor(ctx);
+      const struct pipe_viewport_state *vp = &ctx->viewport[0];
+      const struct pipe_rt_blend_state *rt = ctx->blend ? &ctx->blend->rt[0] : NULL;
+      sweet->batch = ctx->batch->seqno;
+      sweet->w = pfb->width;
+      sweet->h = pfb->height;
+      sweet->box[0] = sc->minx;
+      sweet->box[1] = sc->miny;
+      sweet->box[2] = sc->maxx;
+      sweet->box[3] = sc->maxy;
+      sweet->count = is_indirect(DRAW) ? 0 : draws[0].count;
+      sweet->flags = (emit.fs->fb_read ? 1 : 0) | (rt && rt->blend_enable ? 2 : 0) | (ctx->batch->nondraw ? 4 : 0) |
+                     (rt ? rt->colormask << 4 : 0) |
+                     (rt && rt->blend_enable ? rt->rgb_src_factor << 8 | rt->rgb_dst_factor << 16 : 0) | (uint32_t)info->instance_count << 24;
+      sweet->shader = emit.fs->shader_id << 4 | (emit.fs->id & 15);
+      sweet->view[0] = vp->scale[0];
+      sweet->view[1] = vp->scale[1];
+      sweet->view[2] = vp->translate[0];
+      sweet->view[3] = vp->translate[1];
+      memcpy(sweet->color, ctx->blend_color.color, sizeof sweet->color);
+      for (unsigned i = 0; i < 2 && i < pfb->nr_cbufs; i++) {
+         if (!pfb->cbufs[i])
+            continue;
+         sweet->target[i] = fd_resource(pfb->cbufs[i]->texture)->bo->iova + (pfb->cbufs[i]->u.tex.level << 4 | pfb->cbufs[i]->u.tex.first_layer);
+         sweet->format[i] = pfb->cbufs[i]->format;
+      }
+      struct fd_texture_stateobj *tex = &ctx->tex[PIPE_SHADER_FRAGMENT];
+      sweet->textures = tex->num_textures;
+      for (unsigned i = 0; i < 8 && i < tex->num_textures; i++) {
+         if (!tex->textures[i])
+            continue;
+         struct pipe_resource *t = tex->textures[i]->texture;
+         sweet->tex[i] = fd_resource(t)->bo->iova;
+         sweet->tex_format[i] = tex->textures[i]->format;
+         sweet->tex_w[i] = t->width0;
+         sweet->tex_h[i] = t->height0;
+      }
+   }
+""")
+    s=exact(s,"fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,\n","fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,\n") 
+    m=s.index("fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,\n");m=s.index("{\n",m)+2
+    s=s[:m]+"""   struct sweet_event *sweet = sweet_history('C');
+   if (sweet) {
+      struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+      sweet->batch = ctx->batch->seqno;
+      sweet->w = pfb->width;
+      sweet->h = pfb->height;
+      sweet->flags = buffers;
+      sweet->count = ctx->batch->num_draws;
+      if (color)
+         memcpy(sweet->color, color->f, sizeof sweet->color);
+      for (unsigned i = 0; i < 2 && i < pfb->nr_cbufs; i++)
+         if (pfb->cbufs[i])
+            sweet->target[i] = fd_resource(pfb->cbufs[i]->texture)->bo->iova + (pfb->cbufs[i]->u.tex.level << 4 | pfb->cbufs[i]->u.tex.first_layer);
+   }
+"""+s[m:]
+    p.write_text(s)
+    p=d/'a6xx/fd6_blitter.cc';s=p.read_text()
+    s=exact(s,'#include "fd6_blitter.h"\n','#include "fd6_blitter.h"\n#include "sweet_history.h"\n')
+    s=exact(s,"""   DBG_BLIT(info, batch);
+
+   trace_start_blit(""","""   DBG_BLIT(info, batch);
+
+   struct sweet_event *sweet = sweet_history('B');
+   if (sweet) {
+      const struct pipe_box *from = &info->src.box, *to = &info->dst.box;
+      sweet->batch = batch->seqno;
+      sweet->w = dst->b.b.width0;
+      sweet->h = dst->b.b.height0;
+      const int boxes[8] = {from->x, from->y, from->width, from->height, to->x, to->y, to->width, to->height};
+      for (unsigned i = 0; i < 4; i++) {
+         sweet->box[i] = boxes[i];
+         sweet->box2[i] = boxes[i + 4];
+      }
+      sweet->flags = info->src.level | info->dst.level << 8 | (dst->b.b.target == PIPE_BUFFER ? 1u << 16 : 0);
+      sweet->target[0] = dst->bo->iova;
+      sweet->format[0] = info->dst.format;
+      sweet->tex[0] = src->bo->iova;
+      sweet->tex_format[0] = info->src.format;
+      sweet->tex_w[0] = src->b.b.width0;
+      sweet->tex_h[0] = src->b.b.height0;
+   }
+
+   trace_start_blit(""")
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -1138,6 +1289,7 @@ def prepare_mesa(donor,archive):
     adapt_chip_faults(mesa)
     adapt_draw_wait(mesa)
     adapt_unset_addresses(mesa)
+    adapt_history(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
