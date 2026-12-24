@@ -825,6 +825,76 @@ def adapt_draw_wait(mesa):
 """)
     p.write_text(s)
 
+def adapt_unset_addresses(mesa):
+    # Tiles: RB_BLIT_FLAG_DST is written for a compressed image only, and a clear of the tile memory finds there what an earlier job
+    # left, or 0. RB_UNK_FLAG_BUFFER_BASE nobody writes at all. Both get the block of zeroes (adapt_flag_addresses) as well;
+    # SWEET_OLD_DIRECT with 64 in the sum = the old way.
+    # SWEET_REG_PEEK=1: what every job finds in the registers with addresses, before it writes its own: which of them hold 0,
+    # and which something no memory of ours has?
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
+    s=exact(s,"""   if (CHIP == A6XX && screen->no_flags_bo) {
+      /* nothing of the last job's: 8 colour targets, depth, both sides of the 2D engine */
+""","""   if (CHIP == A6XX && screen->no_flags_bo) {
+      sweet_peek(ring, screen);
+      if (sweet_direct(64)) {
+         OUT_PKT4(ring, REG_A6XX_RB_BLIT_FLAG_DST, 3);
+         OUT_RELOC(ring, screen->no_flags_bo, 0, 0, 0);
+         OUT_RING(ring, 0);
+         OUT_PKT4(ring, REG_A6XX_RB_UNK_FLAG_BUFFER_BASE, 3);
+         OUT_RELOC(ring, screen->no_flags_bo, 0, 0, 0);
+         OUT_RING(ring, 0);
+      }
+      /* nothing of the last job's: 8 colour targets, depth, both sides of the 2D engine */
+""")
+    at=s.index("template <chip CHIP>\nvoid\nfd6_emit_restore(")
+    at=s.rindex("/*",0,at)
+    s=s[:at]+"""static void
+sweet_peek(struct fd_ringbuffer *ring, struct fd_screen *screen)
+{
+   static const uint16_t regs[] = {0x8103, 0x8106, 0x8825, 0x882d, 0x8875, 0x88d8, 0x88dc, 0x88f1, 0x8900, 0x8903, 0x8906, 0x8909, 0x890c,
+                                   0x8918, 0x8c18, 0x8c20, 0x8c23, 0x8e51, 0xa9e4, 0xb4c2, 0xb4c5, 0xb4ca, 0xab10, 0xab12, 0xab14};
+   static int on = -1;
+   static struct fd_bo *bo;
+   static uint64_t *seen, told[ARRAY_SIZE(regs)][8];
+   static unsigned job, zero[ARRAY_SIZE(regs)], far[ARRAY_SIZE(regs)], other[ARRAY_SIZE(regs)];
+   if (on < 0) {
+      on = getenv("SWEET_REG_PEEK") != NULL;
+      if (on && (bo = fd_bo_new(screen->dev, 64 * 256, 0, "peek")))
+         seen = (uint64_t *)fd_bo_map(bo);
+   }
+   if (!on || !seen)
+      return;
+   job++;
+   for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
+      /* the job before last but thirty has long run */
+      const uint64_t v = seen[(job + 32) % 64 * 32 + i];
+      if (job > 64) {
+         if (!v)
+            zero[i]++;
+         else if (v >> 33) {
+            far[i]++;
+            for (unsigned k = 0; k < 8 && told[i][k] != v; k++) {
+               if (told[i][k])
+                  continue;
+               told[i][k] = v;
+               fprintf(stderr, "SweetNativeMetal: PEEK %04x held %#llx at the start of job %u\\n", regs[i], (unsigned long long)v, job - 32);
+               break;
+            }
+         } else
+            other[i]++;
+      }
+      OUT_PKT7(ring, CP_REG_TO_MEM, 3);
+      OUT_RING(ring, CP_REG_TO_MEM_0_64B | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_REG(regs[i]));
+      OUT_RELOC(ring, bo, (job % 64 * 32 + i) * 8, 0, 0);
+   }
+   if (!(job % 2048))
+      for (unsigned i = 0; i < ARRAY_SIZE(regs); i++)
+         fprintf(stderr, "SweetNativeMetal: PEEK %04x: zero %u, ours or alike %u, nobody's %u\\n", regs[i], zero[i], other[i], far[i]);
+}
+
+"""+s[at:]
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -1067,6 +1137,7 @@ def prepare_mesa(donor,archive):
     adapt_tile_choice(mesa)
     adapt_chip_faults(mesa)
     adapt_draw_wait(mesa)
+    adapt_unset_addresses(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
