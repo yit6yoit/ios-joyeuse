@@ -432,7 +432,27 @@ def adapt_checks(mesa):
     command memory is watched: every block has an owner, what the GPU is pointed at is compared with what was
     written (checks/sweet_checks.h).
     """
-    shutil.copy2(NATIVE/'checks/sweet_checks.h',mesa/'src/freedreno/drm/sweet_checks.h')
+    for name in ('sweet_checks.h','sweet_walk.h','sweet_regs.h'):
+        shutil.copy2(NATIVE/'checks'/name,mesa/'src/freedreno/drm'/name)
+    # every submit is gone through as the GPU will, with the memory it holds (checks/sweet_walk.h)
+    p=mesa/'src/freedreno/drm/msm/msm_ringbuffer_sp.c';s=p.read_text()
+    s=exact(s,'#include "msm_priv.h"\n','#include "msm_priv.h"\n#include "drm/sweet_walk.h"\n')
+    s=exact(s,'   if (fd_submit->in_fence_fd != -1) {\n','   sweet_walk_submit(fd_submit, cmds, cmd_idx);\n\n   if (fd_submit->in_fence_fd != -1) {\n')
+    p.write_text(s)
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc';s=p.read_text()
+    s=exact(s,'''      struct pipe_surface *psurf = pfb->cbufs[buf];
+      if (!psurf)
+         return;
+''','''      struct pipe_surface *psurf = pfb->cbufs[buf];
+      if (!psurf) {
+         static unsigned told;
+         if (++told <= 20)
+            fprintf(stderr, "SweetNativeMetal: CHECK UNREADABLE TARGET: %u of %u is empty, %u of %u descriptors stay as they are\\n",
+                    buf, pfb->nr_cbufs, num_patches - i, num_patches);
+         return;
+      }
+''')
+    p.write_text(s)
     p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp.h';s=p.read_text()
     s=exact(s,'''struct fd_ringbuffer_sp {
    struct fd_ringbuffer base;

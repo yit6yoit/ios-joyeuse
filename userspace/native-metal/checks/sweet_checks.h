@@ -44,6 +44,15 @@ sweet_say(const char *format, ...)
    fprintf(stderr, "SweetNativeMetal: CHECK %s\n", line);
 }
 
+void sweet_checks_say(const char *line);
+void
+sweet_checks_say(const char *line)
+{
+   pthread_mutex_lock(&sweet_lock);
+   sweet_say("%s", line);
+   pthread_mutex_unlock(&sweet_lock);
+}
+
 /* the offset in the library, as in the build's symbol list */
 static unsigned long
 sweet_site(const void *site)
