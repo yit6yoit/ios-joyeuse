@@ -149,6 +149,31 @@ sweet_targets(struct sweet_walk *w)
       sweet_unflagged(w, "a compressed depth buffer without flags", 0x8900, cntl, sweet_now(0x8875), 0);
 }
 
+/* A shader that reads the target it draws to finds it through the table of its stage, entries 55 and up, one for each
+ * target (fd6_build_bindless_state). They are written last, when it is known whether the job draws in tiles. */
+static void
+sweet_read_back(struct sweet_walk *w)
+{
+   if ((w->config[4] & 0x101) != 0x101)
+      return;
+   const uint32_t at = 0xab10 + 2 * 4;
+   if (sweet_when[at] != sweet_job) {
+      sweet_unflagged(w, "READ BACK: a draw with a table and no table in its job", 0x30, w->config[4], 0, 0);
+      return;
+   }
+   const uint64_t iova = (sweet_value[at] & ~3u) | (uint64_t)(sweet_value[at + 1] & 0x1ffff) << 32;
+   const uint32_t *d = sweet_at(w, iova, SWEET_BINDLESS * 16, "the table of a draw", at);
+   for (unsigned i = 0; d && i < 8; i++) {
+      const uint32_t target = sweet_now(0x8825 + i * 8), *e = d + (55 + i) * 16;
+      if (!target)
+         continue;
+      if (!e[0] && !e[1])
+         sweet_unflagged(w, "READ BACK: no entry for target", i, target, sweet_value[at], 0);
+      else if ((e[4] & ~0x3fu) != (target & ~0x3fu))
+         sweet_unflagged(w, "READ BACK: the entry is about another target", 0x40 | i, target, e[4], sweet_value[at]);
+   }
+}
+
 static void
 sweet_blit(struct sweet_walk *w)
 {
@@ -164,8 +189,11 @@ sweet_descriptors(struct sweet_walk *w, const uint32_t *d, unsigned n, const cha
 {
    for (unsigned i = 0; d && i < n; i++, d += 16) {
       const uint64_t base = (d[4] & ~0x1full) | (uint64_t)(d[5] & 0x1ffff) << 32, flags = (d[7] & ~0x1full) | (uint64_t)(d[8] & 0x1ffff) << 32;
-      if (!d[0] && !d[1])
+      if (!d[0] && !d[1]) {
+         if (which < 0x10000)
+            sweet_unflagged(w, "EMPTY: loaded, but empty,", 0x200000 | which | i, n, 0, 0);
          continue;
+      }
       if (base)
          sweet_check(w, base, what, which | i);
       if (flags)
@@ -214,8 +242,10 @@ sweet_draw(struct sweet_walk *w, bool compute)
          sweet_checks_say(line);
       }
    }
-   if (!compute)
+   if (!compute) {
       sweet_targets(w);
+      sweet_read_back(w);
+   }
    if (!compute && (w->vfd & 0x3f) && (w->vfd & 0x3f) > util_last_bit(w->fetches) && sweet_tell(0x7e7f0000u))
       sweet_checks_say("MISSING VERTEX BUFFERS");
 }

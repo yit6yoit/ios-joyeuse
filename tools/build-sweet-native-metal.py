@@ -555,6 +555,48 @@ def adapt_checks(mesa):
     p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp_reloc.h';s=p.read_text()
     s=exact(s,'         sweet_block_overflow(target);\n','         sweet_block_overflow(target);\n      sweet_used(fd_target);\n')
     p.write_text(s)
+    # which textures the finished code of a shader reads, and whether each has something loaded when it draws
+    p=mesa/'src/freedreno/ir3/ir3.h';t=p.read_text()
+    t=exact(t,'   /* Number of instructions of a given category: */\n   uint16_t instrs_per_cat[8];\n','   /* Number of instructions of a given category: */\n   uint16_t instrs_per_cat[8];\n\n   uint32_t sweet_tex, sweet_samp;   /* slots of textures and samplers read directly */\n   uint16_t sweet_table, sweet_dynamic;   /* reads through a table, and with a slot from a register */\n')
+    p.write_text(t)
+    p=mesa/'src/freedreno/ir3/ir3.c';t=p.read_text()
+    t=exact(t,'         if (is_tex(instr)) {\n            /* All aliases','''         if (is_tex(instr) && instr->opc != OPC_DSX && instr->opc != OPC_DSY && instr->opc != OPC_DSXPP_1 &&
+             instr->opc != OPC_DSYPP_1 && instr->opc != OPC_RGETPOS && instr->opc != OPC_RGETINFO) {
+            if (instr->flags & IR3_INSTR_B)
+               info->sweet_table++;
+            else if (instr->flags & IR3_INSTR_S2EN)
+               info->sweet_dynamic++;
+            else {
+               info->sweet_tex |= 1u << (instr->cat5.tex & 31);
+               info->sweet_samp |= 1u << (instr->cat5.samp & 31);
+            }
+         }
+
+         if (is_tex(instr)) {
+            /* All aliases''')
+    p.write_text(t)
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';t=p.read_text()
+    t=exact(t,'   u_foreach_bit (b, emit->dirty_groups) {\n      enum fd6_state_id group = (enum fd6_state_id)b;\n      struct fd_ringbuffer *state = NULL;\n\n      switch (group) {\n      case FD6_GROUP_VTXSTATE:','''   for (unsigned k = 0; k < 2; k++) {
+      const struct ir3_shader_variant *v = k ? emit->fs : emit->vs;
+      const struct fd_texture_stateobj *tex = &ctx->tex[k ? PIPE_SHADER_FRAGMENT : PIPE_SHADER_VERTEX];
+      const uint32_t missing = v->info.sweet_tex & ~tex->valid_textures;
+      static unsigned told[2], dynamic;
+      if (missing && (++told[k] <= 20 || !(told[k] & (told[k] - 1))))
+         fprintf(stderr, "SweetNativeMetal: CHECK UNLOADED TEXTURES: %cS %s reads slots %#x, loaded %#x (%u), missing %#x; reads the canvas %d, %u through the table; %u times\\n",
+                 k ? 'F' : 'V', v->name ? v->name : "?", v->info.sweet_tex, tex->valid_textures, tex->num_textures, missing, v->fb_read,
+                 v->info.sweet_table, told[k]);
+      if (v->info.sweet_dynamic && ++dynamic <= 8)
+         fprintf(stderr, "SweetNativeMetal: CHECK DYNAMIC SLOT: %cS %s has %u reads with a slot from a register\\n", k ? 'F' : 'V',
+                 v->name ? v->name : "?", v->info.sweet_dynamic);
+   }
+
+   u_foreach_bit (b, emit->dirty_groups) {
+      enum fd6_state_id group = (enum fd6_state_id)b;
+      struct fd_ringbuffer *state = NULL;
+
+      switch (group) {
+      case FD6_GROUP_VTXSTATE:''')
+    p.write_text(t)
     # SWEET_POISON=1: the empty slots of a job are not empty but name addresses nobody has, one for each slot, so a
     # bad access tells which slot was used without being loaded: textures 0x1S0N0000 (S: 0 vertex, 1 fragment,
     # 2 compute; N the slot), vertex buffers 0x20NN0000, constant buffers 0x3S0N0000 (S: 0 vertex, 1 fragment)
