@@ -26,11 +26,13 @@ struct sweet_walk {
    uint16_t tex[6], seen_tex[6], *into;     /* loaded outside of groups, by anything in this job */
    uint32_t fetches, vfd;
    uint32_t marker;
+   bool drawn;
 };
 static struct {uint32_t key, count;} sweet_told[SWEET_SEEN];
 static uint8_t *sweet_is_address;           /* by register: 1 + index in sweet_regs */
 static uint32_t *sweet_value, *sweet_when;  /* by register: what the job wrote last, and which job that was */
-static uint32_t *sweet_jobs_with, sweet_job, sweet_draw_jobs;   /* by register: in how many jobs it was written */
+static uint32_t *sweet_jobs_with, sweet_job, sweet_first_draws;  /* by register: in how many jobs it was written before the first draw */
+static uint8_t *sweet_ever;                 /* by register: written by any job, anywhere */
 static uint64_t sweet_walked[4];            /* submits, draws, addresses, wrong ones */
 static pthread_mutex_t sweet_walk_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -243,6 +245,14 @@ sweet_draw(struct sweet_walk *w, bool compute)
       }
    }
    if (!compute) {
+      /* what the job has not set yet when it draws for the first time: there the last job, possibly another program's, shows through */
+      if (!w->drawn) {
+         w->drawn = true;
+         sweet_first_draws++;
+         for (uint32_t r = 0; r < 0x10000; r++)
+            if (sweet_when[r] == sweet_job)
+               sweet_jobs_with[r]++;
+      }
       sweet_targets(w);
       sweet_read_back(w);
    }
@@ -256,10 +266,8 @@ sweet_register(struct sweet_walk *w, uint32_t reg, const uint32_t *v, uint32_t l
    static const uint16_t configs[6] = {0xa823, 0xa83b, 0xa863, 0xa894, 0xab04, 0xa9bb};
    if (reg < 0x10000) {
       sweet_value[reg] = v[0];
-      if (sweet_when[reg] != sweet_job) {
-         sweet_when[reg] = sweet_job;
-         sweet_jobs_with[reg]++;
-      }
+      sweet_when[reg] = sweet_job;
+      sweet_ever[reg] = 1;
    }
    for (unsigned s = 0; s < 6; s++)
       if (reg == configs[s])
@@ -409,6 +417,10 @@ sweet_commands(struct sweet_walk *w, const uint32_t *at, uint32_t dwords)
       case 0x2c:
          sweet_blit(w);
          break;
+      case 0x6d: /* CP_REG_WRITE: RB_RENDER_CNTL */
+         if (n >= 3)
+            sweet_register(w, p[1] & 0x3ffff, p + 2, 1);
+         break;
       case 0x5c:
          for (uint32_t k = 0; k + 1 < n; k += 2)
             sweet_register(w, p[k] & 0x3ffff, p + k + 1, 1);
@@ -444,6 +456,7 @@ sweet_walk_submit(struct fd_submit_sp *submit, const struct drm_msm_gem_submit_c
       sweet_value = (uint32_t *)calloc(1u << 16, 4);
       sweet_when = (uint32_t *)calloc(1u << 16, 4);
       sweet_jobs_with = (uint32_t *)calloc(1u << 16, 4);
+      sweet_ever = (uint8_t *)calloc(1u << 16, 1);
    }
    sweet_walked[0]++;
    struct sweet_walk w = {.dev = submit->base.pipe->dev, .nr_spans = submit->nr_bos};
@@ -459,8 +472,6 @@ sweet_walk_submit(struct fd_submit_sp *submit, const struct drm_msm_gem_submit_c
       sweet_job++;
       const uint64_t iova = submit->bos[cmds[c].submit_idx]->iova + cmds[c].submit_offset;
       sweet_commands(&one, sweet_at(&one, iova, cmds[c].size / 4, "a job", c), cmds[c].size / 4);
-      if (one.draws)
-         sweet_draw_jobs++;
    }
    free(w.spans);
    if (!(sweet_walked[0] & 0x3ff)) {
@@ -468,20 +479,20 @@ sweet_walk_submit(struct fd_submit_sp *submit, const struct drm_msm_gem_submit_c
       snprintf(line, sizeof line, "walked %llu submits, %llu draws, %llu addresses, %llu wrong", (unsigned long long)sweet_walked[0],
                (unsigned long long)sweet_walked[1], (unsigned long long)sweet_walked[2], (unsigned long long)sweet_walked[3]);
       fprintf(stderr, "SweetNativeMetal: CHECK %s\n", line);
-      /* what some jobs write and others leave as it was: there the last job, possibly another program's, shows through */
+      /* what jobs write, but not before their first draw or not at all: there the last job, possibly another program's, shows through */
       unsigned at = 0, lines = 0;
       for (uint32_t r = 0; r < 0x10000 && lines < 40; r++) {
-         if (!sweet_jobs_with[r] || sweet_jobs_with[r] >= sweet_draw_jobs)
+         if (!sweet_ever[r] || sweet_jobs_with[r] >= sweet_first_draws)
             continue;
          at += snprintf(line + at, sizeof line - at, " %x:%u", r, sweet_jobs_with[r]);
          if (at > sizeof line - 20) {
-            fprintf(stderr, "SweetNativeMetal: CHECK not in each of %u jobs:%s\n", sweet_draw_jobs, line);
+            fprintf(stderr, "SweetNativeMetal: CHECK missing at the first draw of %u jobs (set in):%s\n", sweet_first_draws, line);
             at = 0;
             lines++;
          }
       }
       if (at)
-         fprintf(stderr, "SweetNativeMetal: CHECK not in each of %u jobs:%s\n", sweet_draw_jobs, line);
+         fprintf(stderr, "SweetNativeMetal: CHECK missing at the first draw of %u jobs (set in):%s\n", sweet_first_draws, line);
    }
    pthread_mutex_unlock(&sweet_walk_lock);
 }
