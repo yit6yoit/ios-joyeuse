@@ -944,8 +944,10 @@ static void load_debug_environment() {
         if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8) && strncmp(line,"SWEET_",6)) {
             fprintf(stderr,"SweetNativeMetal: env file ignores %s\n",line);continue;
         }
-        if(getenv(line)){fprintf(stderr,"SweetNativeMetal: %s=%s stays\n",line,getenv(line));continue;}
-        setenv(line,eq+1,0);
+        // The kernel starts the compositor with FD_MESA_DEBUG=sysmem; there the file decides (empty = tiles where they pay).
+        const bool compositor=!strcmp(line,"FD_MESA_DEBUG") && !strcmp(getprogname(),"backboardd");
+        if(getenv(line) && !compositor){fprintf(stderr,"SweetNativeMetal: %s=%s stays\n",line,getenv(line));continue;}
+        setenv(line,eq+1,1);
         fprintf(stderr,"SweetNativeMetal: env file sets %s=%s\n",line,eq+1);
     }
     fclose(f);

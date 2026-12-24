@@ -76,6 +76,14 @@ recovery | boot)
 	img=${2:?usage: phone.sh $1 IMG}; load
 	[[ $(head -c 8 "$img") == 'ANDROID!' ]] || die "$img is not an Android boot image"
 	in_fastboot
+	fastboot -s "$S" boot "$img" && exit
+	# After a cold start this bootloader sometimes refuses the image and shows "The system has been destroyed". Nothing
+	# is broken: restarted from here, it takes the same image.
+	echo "Refused. Restarting the bootloader and trying once more."
+	for ((i = 0; i < 60; i++)); do timeout 3 fastboot devices | grep -Fq -- "$S" && break; sleep 1; done
+	timeout 10 fastboot -s "$S" reboot bootloader || die "no answer: hold Power + Volume Down until the fastboot screen appears, then run this again"
+	sleep 4
+	for ((i = 0; i < 60; i++)); do timeout 3 fastboot devices | grep -Fq -- "$S" && break; sleep 1; done
 	fastboot -s "$S" boot "$img"
 	;;
 backup)
