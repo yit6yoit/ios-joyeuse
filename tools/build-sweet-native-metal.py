@@ -900,7 +900,7 @@ def adapt_history(mesa):
     d=mesa/'src/gallium/drivers/freedreno'
     shutil.copy2(NATIVE/'checks'/'sweet_history.h',d/'sweet_history.h')
     p=d/'freedreno_gmem.c';s=p.read_text()
-    s=exact(s,'#include "freedreno_context.h"\n','#define SWEET_HISTORY_BODY\n#include "sweet_history.h"\n#include "freedreno_context.h"\n')
+    s=exact(s,'#include "freedreno_context.h"\n','#include "freedreno_context.h"\n#include "ir3/ir3_shader.h"\n#define SWEET_HISTORY_BODY\n#include "sweet_history.h"\n')
     s=exact(s,"""   fd_reset_wfi(batch);
 
    ctx->stats.batch_total++;
@@ -923,6 +923,7 @@ def adapt_history(mesa):
       }
       sweet->tex[0] = batch->resolve;
       sweet->tex[1] = ctx->screen->gen;
+      sweet->where = batch->draw ? sweet_ring_iova(batch->draw) : 0;
    }
    sweet_history_poll();
 
@@ -980,6 +981,8 @@ def adapt_history(mesa):
       sweet->view[2] = vp->translate[0];
       sweet->view[3] = vp->translate[1];
       memcpy(sweet->color, ctx->blend_color.color, sizeof sweet->color);
+      sweet->where = sweet_ring_iova(ring);
+      sweet->program = (uintptr_t)emit.fs;
       for (unsigned i = 0; i < 2 && i < pfb->nr_cbufs; i++) {
          if (!pfb->cbufs[i])
             continue;
@@ -1044,6 +1047,37 @@ def adapt_history(mesa):
    }
 
    trace_start_blit(""")
+    p.write_text(s)
+    p=d/'a6xx/fd6_gmem.cc';s=p.read_text()
+    s=exact(s,'#include "fd6_zsa.h"\n','#include "fd6_zsa.h"\n#include "sweet_history.h"\n')
+    s=exact(s,"""      memcpy(patch->cs, view.descriptor, FDL6_TEX_CONST_DWORDS * 4);
+""","""      memcpy(patch->cs, view.descriptor, FDL6_TEX_CONST_DWORDS * 4);
+
+      struct sweet_event *sweet = sweet_history('F');
+      if (sweet) {
+         sweet->batch = batch->seqno;
+         sweet->w = pfb->width;
+         sweet->h = pfb->height;
+         sweet->count = i;
+         sweet->flags = num_patches;
+         sweet->shader = buf;
+         sweet->target[0] = fd_bo_get_iova(rsc->bo);
+         sweet->format[0] = psurf->format;
+         memcpy(sweet->tex, patch->cs, sizeof sweet->tex < FDL6_TEX_CONST_DWORDS * 4 ? sizeof sweet->tex : FDL6_TEX_CONST_DWORDS * 4);
+      }
+""")
+    p.write_text(s)
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp.c';s=p.read_text()
+    s+="""
+/* where the next command of this buffer goes, as the GPU sees it (sweet_history.h) */
+uint64_t sweet_ring_iova(struct fd_ringbuffer *ring);
+uint64_t
+sweet_ring_iova(struct fd_ringbuffer *ring)
+{
+   struct fd_ringbuffer_sp *r = to_fd_ringbuffer_sp(ring);
+   return r->ring_bo->iova + r->offset + 4 * (uint64_t)(ring->cur - ring->start);
+}
+"""
     p.write_text(s)
 
 def adapt_checks(mesa):
