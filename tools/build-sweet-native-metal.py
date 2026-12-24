@@ -465,6 +465,89 @@ def adapt_leftovers(mesa):
 """)
     p.write_text(s)
 
+def adapt_direct_mode(mesa):
+    # Drawing straight into memory (FD_MESA_DEBUG=sysmem, what the compositor does) as today's Mesa does it. 25.0.7 there
+    #  1 leaves RB_DBG_ECO_CNTL at 0 after every 2D clear or copy instead of at the chip's own value (0x04100000 on A618),
+    #  2 clears without telling the CP (marker) and goes on drawing without emptying the depth cache and waiting,
+    #  4 ends a job with the colour and depth caches written back but not emptied, and does not wait: they still know images
+    #    that may be freed next,
+    #  8 empties them at the start of a job without writing back first, of which Mesa itself says that it does not work,
+    # 16 clears with the source of the last copy, possibly freed by now, still in the registers of the 2D engine.
+    # SWEET_OLD_DIRECT=sum of these in sweet-native-env = the old way of those points (31: all of them).
+    d=mesa/'src/gallium/drivers/freedreno/a6xx'
+    p=d/'fd6_emit.h';s=p.read_text()
+    s=exact(s,"""template <chip CHIP>
+static inline void
+fd6_cache_inv(struct fd_context *ctx, struct fd_ringbuffer *ring)
+{
+""","""static inline bool
+sweet_direct(unsigned point)
+{
+   static int old = -1;
+   if (old < 0) {
+      const char *e = getenv("SWEET_OLD_DIRECT");
+      old = e ? atoi(e) & 31 : 0;
+   }
+   return !(old & point);
+}
+
+template <chip CHIP>
+static inline void
+fd6_cache_inv(struct fd_context *ctx, struct fd_ringbuffer *ring)
+{
+   if (sweet_direct(8)) {
+      fd6_event_write<CHIP>(ctx, ring, FD_CCU_CLEAN_COLOR);
+      fd6_event_write<CHIP>(ctx, ring, FD_CCU_CLEAN_DEPTH);
+   }
+""")
+    p.write_text(s)
+    p=d/'fd6_blitter.cc';s=p.read_text()
+    s=exact(s,"""   OUT_RING(ring, 0); /* RB_DBG_ECO_CNTL */
+""","""   OUT_RING(ring, sweet_direct(1) ? ctx->screen->info->a6xx.magic.RB_DBG_ECO_CNTL : 0);
+""")
+    s=exact(s,"""   /* This register is probably badly named... it seems that it's
+    * controlling the internal/accumulator format or something like
+""","""   if (CHIP == A6XX && color && sweet_direct(16)) {
+      OUT_REG(ring, SP_PS_2D_SRC_INFO(CHIP), SP_PS_2D_SRC_SIZE(CHIP), SP_PS_2D_SRC(CHIP), SP_PS_2D_SRC_PITCH(CHIP));
+      OUT_REG(ring, SP_PS_2D_SRC_FLAGS(CHIP), SP_PS_2D_SRC_FLAGS_PITCH(CHIP, 0));
+   }
+
+   /* This register is probably badly named... it seems that it's
+    * controlling the internal/accumulator format or something like
+""")
+    p.write_text(s)
+    p=d/'fd6_gmem.cc';s=p.read_text()
+    s=exact(s,"""         fd6_emit_flushes<CHIP>(batch->ctx, ring, flushes);
+         emit_sysmem_clears<CHIP>(batch, subpass);
+      }
+""","""         if (sweet_direct(2)) {
+            flushes |= FD6_WAIT_FOR_IDLE;
+            fd6_emit_flushes<CHIP>(batch->ctx, ring, flushes);
+            OUT_PKT7(ring, CP_SET_MARKER, 1);
+            OUT_RING(ring, A6XX_CP_SET_MARKER_0_MODE(RM6_BLIT2DSCALE));
+            emit_sysmem_clears<CHIP>(batch, subpass);
+            fd6_emit_flushes<CHIP>(batch->ctx, ring, flushes);
+            OUT_PKT7(ring, CP_SET_MARKER, 1);
+            OUT_RING(ring, A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER));
+         } else {
+            fd6_emit_flushes<CHIP>(batch->ctx, ring, flushes);
+            emit_sysmem_clears<CHIP>(batch, subpass);
+         }
+      }
+""")
+    s=exact(s,"""   fd6_emit_flushes<CHIP>(batch->ctx, ring,
+                          FD6_FLUSH_CCU_COLOR |
+                          FD6_FLUSH_CCU_DEPTH);
+}
+""","""   fd6_emit_flushes<CHIP>(batch->ctx, ring,
+                          FD6_FLUSH_CCU_COLOR |
+                          FD6_FLUSH_CCU_DEPTH |
+                          (sweet_direct(4) ? FD6_INVALIDATE_CCU_COLOR | FD6_INVALIDATE_CCU_DEPTH |
+                                             FD6_FLUSH_CACHE | FD6_WAIT_FOR_IDLE : 0));
+}
+""")
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -702,6 +785,7 @@ def prepare_mesa(donor,archive):
     adapt_fb_read_wait(mesa)
     adapt_block_sizes(mesa)
     adapt_leftovers(mesa)
+    adapt_direct_mode(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
