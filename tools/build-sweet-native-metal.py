@@ -331,6 +331,29 @@ def adapt_depth_tiles(mesa):
     p.write_text(exact(text,"key->zsbuf_cpp[1] = rsc->stencil->layout.cpp * pfb->samples;",
         "key->zsbuf_cpp[1] = rsc->stencil->layout.cpp / fd_resource_nr_samples(&rsc->stencil->b.b) * pfb->samples;"))
 
+def adapt_fb_read_wait(mesa):
+    # A shader that reads the colour target under it (Metal's [[color(n)]]) reads it through the texture cache. The donor
+    # asks for a flush of the colour cache before the first such draw, but the flush is only a request: without a wait the
+    # shader may run before it has arrived, and gets what the memory held before, i.e. the picture of an earlier frame or
+    # nothing (zeros). Core Animation draws the shadows of the icons' names and the corners of widgets that way: black
+    # boxes and old text, which stay in one of the screen's two pictures and so blink. Mesa's own framebuffer barrier
+    # (fd6_texture_barrier) and its Vulkan driver wait as well.
+    # SWEET_FB_READ_WAIT=0 in sweet-native-env = without the wait, 2 = before every draw that reads the target.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_draw.cc'
+    p.write_text('#include <stdlib.h>\n'+exact(p.read_text(),"""   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
+      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
+""","""   if (unlikely(emit.fs->fb_read)) {
+      static int sweet_wait = -1;
+      if (sweet_wait < 0) {
+         const char *e = getenv("SWEET_FB_READ_WAIT");
+         sweet_wait = e && *e ? atoi(e) : 1;
+      }
+      if (!ctx->batch->prev_draw_read_fb || sweet_wait > 1)
+         ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE |
+                                (sweet_wait ? FD6_WAIT_FOR_IDLE : 0);
+   }
+"""))
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -353,6 +376,7 @@ def prepare_mesa(donor,archive):
     adapt_conversion_folding(mesa)
     adapt_buffer_images(mesa)
     adapt_depth_tiles(mesa)
+    adapt_fb_read_wait(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()

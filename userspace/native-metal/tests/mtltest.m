@@ -36,6 +36,7 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "fragment float4 fc(O i [[stage_in]]) { return i.c; }\n"
 "fragment float4 ft(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, i.uv) * i.c; }\n"
 "struct M { float4 a [[color(0)]]; float4 b [[color(1)]]; };\nfragment M f2(O i [[stage_in]]) { M m; m.a = i.c; m.b = float4(1 - i.c.rgb, 1); return m; }\n"
+"fragment float4 fu(O i [[stage_in]], float4 d [[color(0)]]) { return float4(d.rgb * 0.5 + i.c.rgb * 0.5, 1); }\nfragment M fw(O i [[stage_in]], float4 d [[color(1)]]) { M m; m.a = d; m.b = float4(0); return m; }\n"
 "constant bool red [[function_constant(0)]];\nfragment float4 fk(O i [[stage_in]]) { return red ? float4(1, 0, 0, 1) : float4(0, 0, 1, 1); }\n"
 // WebGL's uniforms are at 17 and 19; the GPU has 16 places
 "struct H { float4 a, b; };\n"
@@ -196,6 +197,29 @@ static void t_clears(void)
                 is(t[0], x, yy, drawn ? 255 : 51, drawn ? 0 : 102, drawn ? 0 : 153, w); is(t[1], x, yy, drawn ? 0 : 255, drawn ? 255 : 0, drawn ? 255 : 127, w); }
         }
     }
+}
+/* a shader that reads the target below it, as Core Animation draws the shadow of an icon's name: over a background drawn just before, in a target
+ * that still holds the last picture, once from the first target and once from the second. Every pixel of every box is looked at. */
+static void t_behind(void)
+{
+    enum { W = 1024, H = 2048, BW = 200, BH = 120, ROUNDS = 40 }; id<MTLTexture> t[2]; for (unsigned i = 0; i < 2; i++) { MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; t[i] = [[dev newTextureWithDescriptor:d] autorelease]; NEED(t[i]); }
+    void (^two)(MTLRenderPipelineDescriptor *) = ^(MTLRenderPipelineDescriptor *d) { d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm; }; id plain = mkpipe(@"vs", @"fc", two), under = mkpipe(@"vs", @"fu", two), both = mkpipe(@"vs", @"f2", two), copy = mkpipe(@"vs", @"fw", two); NEED(plain && under && both && copy);
+    uint8_t *px = malloc(BW * BH * 4); unsigned boxes = 0, wrong = 0, pixels = 0; int first[7] = { 0 }; double spent = 0;
+    for (unsigned r = 0; r < ROUNDS; r++) @autoreleasepool {
+        const float g = (r * 7 % 16) / 15.f, h = (r * 11 % 16) / 15.f; MTLRenderPassDescriptor *d = pass(t[0], MTLClearColorMake(0, 0, 0, 0)); d.colorAttachments[1].texture = t[1]; d.colorAttachments[1].storeAction = MTLStoreActionStore; d.colorAttachments[1].loadAction = d.colorAttachments[0].loadAction = r ? MTLLoadActionLoad : MTLLoadActionClear;
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d]; id<MTLBuffer> all = tri(0), ground = uni(g, h, 1 - g), shade = uni(0, 0, 0); [e setVertexBuffer:all offset:0 atIndex:0];
+        [e setRenderPipelineState:plain]; [e setVertexBuffer:ground offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        for (unsigned y = 0; y < 14; y++) for (unsigned x = 0; x < 4; x++) { const bool second = (x + y) & 1; const MTLScissorRect box = { 20 + x * 250, 10 + y * 145, BW, BH };
+            if (second) { [e setScissorRect:box]; [e setRenderPipelineState:both]; [e setVertexBuffer:shade offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e setRenderPipelineState:copy]; }   /* black and white, then the second is laid over the first */
+            else { [e setScissorRect:(MTLScissorRect){ box.x + 210, box.y, 30, 30 }]; [e setRenderPipelineState:plain]; [e setVertexBuffer:shade offset:0 atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e setScissorRect:box]; [e setRenderPipelineState:under]; }   /* an icon beside it, then the shadow */
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }
+        [e endEncoding]; const double t0 = now(); end(cb); spent += now() - t0;
+        for (unsigned y = 0; y < 14; y++) for (unsigned x = 0; x < 4; x++) { const bool second = (x + y) & 1; const int want[3] = { second ? 255 : (int)lroundf(g * 127.5f), second ? 255 : (int)lroundf(h * 127.5f), second ? 255 : (int)lroundf((1 - g) * 127.5f) }; unsigned off = 0; [t[0] getBytes:px bytesPerRow:BW * 4 fromRegion:MTLRegionMake2D(20 + x * 250, 10 + y * 145, BW, BH) mipmapLevel:0];
+            for (unsigned i = 0; i < BW * BH; i++) for (unsigned c = 0; c < 3; c++) if (abs(px[i * 4 + c] - want[c]) > 3) { if (!wrong && !off) { first[0] = (int)r; first[1] = (int)(y * 4 + x); for (unsigned k = 0; k < 3; k++) first[2 + k] = px[i * 4 + k]; first[5] = want[0]; first[6] = want[1]; } off++; break; }
+            boxes++; pixels += off; wrong += off != 0; }
+    }
+    free(px); printf("     %u boxes, %u wrong, %u pixels; %.2f ms a picture\n", boxes, wrong, pixels, spent / ROUNDS * 1000);
+    if (wrong) bad("%u of %u boxes read an old background (first: picture %d, box %d: %d %d %d, wanted %d %d ..)", wrong, boxes, first[0], first[1], first[2], first[3], first[4], first[5], first[6]);
 }
 static void t_depth(void)
 {   /* depth-only pass without a fragment function, then a pass that tests against it with a bias */
@@ -398,7 +422,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
