@@ -1,0 +1,122 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: better reports of GPU faults, settings readable over USB
+
+A dropped GPU access now also names the block that made it (FSYNR1), and a hang says which blocks are busy and where in the job
+the command processor stands, as Linux does. The kern.sweet_* settings carry CTLFLAG_KERN: the USB service reads them from inside
+the kernel and was refused.
+
+diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
+index 84d72cc..fee019c 100644
+--- a/bsd/dev/sweet_dark.c
++++ b/bsd/dev/sweet_dark.c
+@@ -36,7 +36,7 @@ const uint32_t sweet_dark_fb_after_ms = 5000;
+ static int sweet_dark_enabled = -1, sweet_dark_clk = 1;
+ static unsigned sweet_dark_cycles;
+ 
+-SYSCTL_INT(_kern, OID_AUTO, sweet_display_dark, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_display_dark, 0,
++SYSCTL_INT(_kern, OID_AUTO, sweet_display_dark, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_display_dark, 0,
+     "SWEET: display off, kernel pollers slowed (0200)");
+ 
+ void
+diff --git a/iokit/Kernel/arm/SweetNativeAdreno.cpp b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+index 0998947..0704bb3 100644
+--- a/iokit/Kernel/arm/SweetNativeAdreno.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+@@ -27,7 +27,7 @@ static uint32_t reg_read(volatile unsigned char *base, unsigned offset)
+  return value;
+ }
+ extern "C" uint32_t sweet_native_adreno_forgive(uint32_t fsr);   /* SweetNativeAdrenoVM.cpp */
+-extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome);
++extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome,uint32_t source);
+ /* A core register that the GMU's fence may hold back: write again until it went through. */
+ static bool core_write(unsigned offset,uint32_t value)
+ {
+@@ -49,7 +49,7 @@ static uint32_t forgive_core(uint32_t global)
+  constexpr uint32_t Forgivable=(1u<<24)|(1u<<25);
+  if(!board.mounted || global==UINT32_MAX || !(global&Forgivable))return global;
+  if(!core_write(0x037*4,global&Forgivable))return global;
+- sweet_native_adreno_bad_access(UINT64_MAX,global&Forgivable,0);
++ sweet_native_adreno_bad_access(UINT64_MAX,global&Forgivable,0,0);
+  return reg_read(board.core,0x804);
+ }
+ static bool faulted()
+@@ -73,6 +73,12 @@ extern "C" void sweet_native_adreno_fault_report(const char *why)
+  IOLog("SWEET RENDER: GPU LOST (%s): RBBM_INT=%#x CP_INT=%#x CP_HW_FAULT=%#x CB0_FSR=%#x FAR=%#llx FSYNR0=%#x FSYNR1=%#x CB1_FSR=%#x GMU_HOST_INFO=%#x CP_RPTR=%#x CP_STATUS1=%#x\n",
+    why,global,irq,hw,fsr,far,reg_read(board.smmu,0x8068),reg_read(board.smmu,0x806c),
+    reg_read(board.smmu,0x9058),gmu,reg_read(board.core,0x2018),reg_read(board.core,0x2094));
++ /* joyeuse: which blocks are busy and where in the job the CP stands, as Linux reports a hang (a6xx_fault_detect_irq): the
++  * addresses of the two levels of command buffers and of the draw states, each with the words still to be read. */
++ const auto at=[](uint32_t index){return (uint64_t)reg_read(board.core,index*4)|((uint64_t)reg_read(board.core,index*4+4)<<32);};
++ IOLog("SWEET RENDER: GPU at: STATUS=%#x STATUS3=%#x IB1=%#llx/%#x IB2=%#llx/%#x SDS=%#llx/%#x\n",reg_read(board.core,0x210*4),
++   reg_read(board.core,0x213*4),at(0x928),reg_read(board.core,0x92a*4),at(0x92b),reg_read(board.core,0x92d*4),at(0x92e),
++   reg_read(board.core,0x930*4));
+ }
+ static int io_read(void *,uint32_t index,uint32_t *value)
+ {
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index bedeb9f..50316dd 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -49,12 +49,12 @@ int sweet_gpu_stuck_ms=3000,sweet_gpu_restarts=0;
+ char sweet_gpu_names[512]="AegirPoster,com.apple.WebKit.GPU,PridePosterExtension,ExtragalacticPoster,mtltest,air_3d_test";
+ }
+ SYSCTL_DECL(_kern);
+-SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_apps, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_apps, 0, "who gets the GPU");
+-SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_app_jobs, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_app_jobs, 0, "GPU jobs an app may have waiting");
+-SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_bad_accesses, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gpu_bad_accesses, 0, "GPU accesses to unmapped addresses");
+-SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_stuck_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_stuck_ms, 0, "when a GPU job counts as hung");
+-SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_restarts, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gpu_restarts, 0, "restarts of a hung GPU");
+-SYSCTL_STRING(_kern, OID_AUTO, sweet_gpu_names, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_gpu_names, sizeof(sweet_gpu_names), "programs with a GPU");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_apps, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_gpu_apps, 0, "who gets the GPU");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_app_jobs, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_gpu_app_jobs, 0, "GPU jobs an app may have waiting");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_bad_accesses, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_gpu_bad_accesses, 0, "GPU accesses to unmapped addresses");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_stuck_ms, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_gpu_stuck_ms, 0, "when a GPU job counts as hung");
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_restarts, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_gpu_restarts, 0, "restarts of a hung GPU");
++SYSCTL_STRING(_kern, OID_AUTO, sweet_gpu_names, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, sweet_gpu_names, sizeof(sweet_gpu_names), "programs with a GPU");
+ class AGXDeviceUserClient;
+ namespace {
+ enum : unsigned {MaxSlots=16};
+@@ -203,12 +203,14 @@ IOReturn quiesce()
+ }
+ }
+ /* joyeuse: called with the lock held for every access the GPU had to drop (SweetNativeAdrenoVM.cpp, SweetNativeAdreno.cpp). */
+-extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome)
++extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome,uint32_t source)
+ {
+  const int n=++sweet_gpu_bad_accesses;
+- if(n<=40 || n%1000==0)
+-  IOLog("SWEET RENDER: bad GPU access %d at %#llx status=%#x syndrome=%#x, last job by %s (%u of %u done); going on\n",n,address,status,
+-    syndrome,last_submitter,backend.ring?backend.ring->completedFence():0,backend.ring?backend.ring->lastSubmitted():0);
++ /* the low byte of the source names the block: 0 CP, 1 to 3 shaders, textures and vertices, 4 colour cache, 5 flags of compressed
++  * images, 6 CDP */
++ if(n<=100 || n%100==0)
++  IOLog("SWEET RENDER: bad GPU access %d at %#llx status=%#x syndrome=%#x source=%#x, last job by %s (%u of %u done); going on\n",n,address,status,
++    syndrome,source,last_submitter,backend.ring?backend.ring->completedFence():0,backend.ring?backend.ring->lastSubmitted():0);
+ }
+ /* The panel is CPU-copied, unlike a display engine that consumes a GPU fence.
+  * Hold the shared submission/VM gate across quiescence and the source copy so
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+index b92d504..0dcbc26 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -93,17 +93,17 @@ int translate(uint64_t iova,uint64_t *physical)
+  * permission fault. The context ends such an access with an error and goes on (SCTLR.CFCFG 0, HUPCF 1), as Linux's does, whose msm
+  * driver only reports it. Before, one such access cost the whole screen the GPU until the next start. Takes the raw status, reports
+  * and clears a forgivable fault and returns what is left of it; everything else stays a fault. */
+-extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome);
++extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,uint32_t syndrome,uint32_t source);
+ extern "C" uint32_t sweet_native_adreno_forgive(uint32_t fsr)
+ {
+  constexpr uint32_t Any=0xc00001fe,Forgivable=(1u<<31)|(1u<<3)|(1u<<2)|(1u<<1);
+  if(!state.connected || fsr==UINT32_MAX || !(fsr&Any) || (fsr&Any&~Forgivable) || !(fsr&0xe))return fsr;
+  const auto &r=state.hardware.registers;
+  const uint64_t address=state.hardware.read64(r.cookie,0x8060);
+- const uint32_t syndrome=r.read(r.cookie,0x8068);
++ const uint32_t syndrome=r.read(r.cookie,0x8068),source=r.read(r.cookie,0x806c);
+  r.write(r.cookie,0x8058,fsr);
+  barrier(nullptr);
+- sweet_native_adreno_bad_access(address,fsr,syndrome);
++ sweet_native_adreno_bad_access(address,fsr,syndrome,source);
+  const uint32_t after=r.read(r.cookie,0x8058);
+  /* another one since: the next look takes it */
+  return after==UINT32_MAX || ((after&Any)&~Forgivable)?after:after&~Any;

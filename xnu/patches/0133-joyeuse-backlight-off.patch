@@ -1,0 +1,148 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: switch the backlight driver off with the screen
+
+With the screen off the backlight only went to brightness 0; its boost converter and current sinks kept running and the LEDs can
+glow a little. Linux (qcom-wled.c, wled_update_status) also clears the module enable bit then and sets it after the brightness on
+wake. The same here, verified by read-back; if it does not switch off, dark by brightness only as before. sweetblmod=0 = old way.
+
+diff --git a/bsd/dev/sweet_backlight.c b/bsd/dev/sweet_backlight.c
+index 23fb894..9de17d7 100644
+--- a/bsd/dev/sweet_backlight.c
++++ b/bsd/dev/sweet_backlight.c
+@@ -5,7 +5,7 @@
+  * touches no hardware. The probe is read-only and runs on the first call (the
+  * framebuffer calls it once at start, so readiness is logged at boot). The sequence
+  * itself is in sweet_blseq.h (host-tested against a register model); the only PMIC
+- * writes are the five WLED5 registers whitelisted in sweet_spmi.c.
++ * writes are the six WLED5 registers whitelisted in sweet_spmi.c.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -76,6 +76,10 @@ sweet_backlight_set(int on)
+ 		} else if (swbl_probe(&hw, &sb_state) != 0) {
+ 			sb_mode = 2;
+ 		} else {
++			uint32_t module = 1;
++
++			(void)PE_parse_boot_argn("sweetblmod", &module, sizeof(module));   /* 0 = standby as before 0133 */
++			sb_state.keep = module == 0;
+ 			sb_mode = 1;
+ 		}
+ 	}
+diff --git a/bsd/dev/sweet_blseq.h b/bsd/dev/sweet_blseq.h
+index ca91b97..d7f83c5 100644
+--- a/bsd/dev/sweet_blseq.h
++++ b/bsd/dev/sweet_blseq.h
+@@ -10,7 +10,8 @@
+  *
+  * The sequence only changes the 12/15-bit brightness of the modulator that the
+  * bootloader already enabled (to 0 for standby, back to the saved value for wake) and
+- * pulses the sync bit. It NEVER touches the module enable, boost, OVP, current-sink or
++ * pulses the sync bit. For standby it also clears the module enable bit, and sets it again
++ * on wake, as Linux does (wled_update_status). It NEVER touches boost, OVP, current-sink or
+  * flash registers, and it refuses to act unless the backlight is demonstrably lit and
+  * owned by exactly one enabled modulator. Any bus error disables it for the boot after
+  * a best-effort restore.
+@@ -27,7 +28,7 @@
+ #define SWBL_SINK           0xd900u
+ #define SWBL_CTRL_TYPE      (SWBL_CTRL + 0x04u)     /* PERPH_TYPE, logged only */
+ #define SWBL_CTRL_SUBTYPE   (SWBL_CTRL + 0x05u)     /* PERPH_SUBTYPE, logged only */
+-#define SWBL_MOD_ENABLE     (SWBL_CTRL + 0x46u)     /* WLED_CTRL_MOD_ENABLE, BIT(7), read only here */
++#define SWBL_MOD_ENABLE     (SWBL_CTRL + 0x46u)     /* WLED_CTRL_MOD_ENABLE, BIT(7) */
+ #define SWBL_MOD_EN_BIT     0x80u
+ #define SWBL_MOD_A_EN       (SWBL_SINK + 0x50u)     /* WLED5_SINK_MOD_A_EN_REG, BIT(7) */
+ #define SWBL_MOD_B_EN       (SWBL_SINK + 0x60u)     /* WLED5_SINK_MOD_B_EN_REG, BIT(7) */
+@@ -56,6 +57,8 @@ struct swbl_hw {
+ struct swbl_state {
+ 	int ready;          /* probe succeeded and no bus error since */
+ 	int off;            /* backlight is currently at 0 by us */
++	int keep;           /* joyeuse: 1 = leave the module on in standby (sweetblmod=0) */
++	int module_off;     /* joyeuse: the module is switched off by us */
+ 	int mod;            /* 0 = modulator A, 1 = B */
+ 	uint8_t saved_lsb;
+ 	uint8_t saved_msb;
+@@ -138,6 +141,35 @@ swbl_probe(const struct swbl_hw *hw, struct swbl_state *st)
+ 	return 0;
+ }
+ 
++/*
++ * joyeuse: the module (boost converter and current sinks) itself. At brightness 0 it still runs, and the LEDs may glow.
++ * Changes only bit 7, verified by read-back. Returns 0 on success.
++ */
++static inline int
++swbl_module(const struct swbl_hw *hw, struct swbl_state *st, int on)
++{
++	uint8_t v = 0;
++	int attempt;
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		if (hw->rd(hw->ctx, SWBL_MOD_ENABLE, &v)) {
++			continue;
++		}
++		if (((v & SWBL_MOD_EN_BIT) != 0) == (on != 0)) {
++			st->module_off = !on;
++			return 0;
++		}
++		(void)hw->wr(hw->ctx, SWBL_MOD_ENABLE,
++		    (uint8_t)(on ? v | SWBL_MOD_EN_BIT : v & ~SWBL_MOD_EN_BIT));
++	}
++	if (hw->rd(hw->ctx, SWBL_MOD_ENABLE, &v) == 0 && ((v & SWBL_MOD_EN_BIT) != 0) == (on != 0)) {
++		st->module_off = !on;
++		return 0;
++	}
++	hw->log(hw->ctx, "SWEET BL: module %s FAILED (reads %02x)\n", on ? "on" : "off", v);
++	return -1;
++}
++
+ /*
+  * on=0: store 0; on=1: restore the saved value. Verified by read-back. Returns 0 on
+  * success. On any failure the saved level is restored if possible and the sequence is
+@@ -160,14 +192,25 @@ swbl_set(const struct swbl_hw *hw, struct swbl_state *st, int on)
+ 	for (attempt = 0; attempt < 2; attempt++) {
+ 		if (swbl_write_brightness(hw, st->mod, wl, wm) == 0 &&
+ 		    swbl_read_pair(hw, st->mod, &rl, &rm) == 0 && rl == wl && rm == wm) {
++			if (on && st->module_off && swbl_module(hw, st, 1)) {
++				continue;
++			}
+ 			st->off = on ? 0 : 1;
+-			hw->log(hw->ctx, "SWEET BL: backlight %s (raw %02x%02x)\n", on ? "on" : "off", rm, rl);
++			if (!on && !st->keep && swbl_module(hw, st, 0)) {
++				(void)swbl_module(hw, st, 1);
++				st->keep = 1;   /* dark by brightness only, as before */
++			}
++			hw->log(hw->ctx, "SWEET BL: backlight %s (raw %02x%02x), module %s\n", on ? "on" : "off", rm, rl,
++			    st->module_off ? "off" : "on");
+ 			return 0;
+ 		}
+ 	}
+ 	hw->log(hw->ctx, "SWEET BL: backlight %s FAILED (read back %02x%02x, wanted %02x%02x); restoring and disabling\n",
+ 	    on ? "on" : "off", rm, rl, wm, wl);
+ 	(void)swbl_write_brightness(hw, st->mod, st->saved_lsb, st->saved_msb);
++	if (st->module_off && swbl_module(hw, st, 1)) {
++		return -1;      /* still dark: keep the control, so that the next wake tries again */
++	}
+ 	st->off = 0;
+ 	st->ready = 0;
+ 	return -1;
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index dba72b2..b17f7ca 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -128,7 +128,7 @@ sp_read_allowed(unsigned sid, unsigned addr)
+ 	return sid == 5 && (peripheral == 0xd8 || peripheral == 0xd9);
+ }
+ 
+-/* WLED5 brightness LSB/MSB for modulators A and B and the sync register; on SID 0 charging enable,
++/* WLED5 module enable, brightness LSB/MSB for modulators A and B and the sync register; on SID 0 charging enable,
+  * fast-charge current, USB suspend, ICL override, load cfg, ICL options, ICL, watchdog pet. */
+ static bool
+ sp_write_allowed(unsigned sid, unsigned addr)
+@@ -137,7 +137,7 @@ sp_write_allowed(unsigned sid, unsigned addr)
+ 		return addr == 0x1042u || addr == 0x1061u || addr == 0x1340u || addr == 0x1342u ||
+ 		       addr == 0x1365u || addr == 0x1366u || addr == 0x1370u || addr == 0x1643u;
+ 	}
+-	return sid == 5 && (addr == 0xd953u || addr == 0xd954u || addr == 0xd963u ||
++	return sid == 5 && (addr == 0xd846u || addr == 0xd953u || addr == 0xd954u || addr == 0xd963u ||
+ 	       addr == 0xd964u || addr == 0xd965u);
+ }
+ 
