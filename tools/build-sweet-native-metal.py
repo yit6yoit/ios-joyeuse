@@ -806,6 +806,25 @@ ir3_legalize(struct ir3 *ir,""")
 """)
     p.write_text(s)
 
+def adapt_draw_wait(mesa):
+    # To find the draw that stops the GPU: SWEET_DRAW_WAIT=1 in sweet-native-env waits after every draw, so the kernel's
+    # report ("IB2 ... left") ends right behind it.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_draw.cc';s=p.read_text()
+    s=exact(s,"""   emit_marker6(ring, 7);
+
+   flush_streamout<CHIP>(ctx, &emit);
+""","""   emit_marker6(ring, 7);
+
+   static int sweet_draw_wait = -1;
+   if (sweet_draw_wait < 0)
+      sweet_draw_wait = getenv("SWEET_DRAW_WAIT") != NULL;
+   if (unlikely(sweet_draw_wait))
+      OUT_WFI5(ring);
+
+   flush_streamout<CHIP>(ctx, &emit);
+""")
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -1047,6 +1066,7 @@ def prepare_mesa(donor,archive):
     adapt_flag_addresses(mesa)
     adapt_tile_choice(mesa)
     adapt_chip_faults(mesa)
+    adapt_draw_wait(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
