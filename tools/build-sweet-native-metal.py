@@ -753,6 +753,59 @@ fd_autotune_use_bypass(""")
 """)
     p.write_text(s)
 
+def adapt_chip_faults(mesa):
+    # Two faults of this chip generation (a6xx_gen1) that stop the GPU, known to today's Mesa and not to 25.0.7.
+    # QCTDD04741152: the instruction after a predicated block must not be a jump target that also waits: a nop between.
+    p=mesa/'src/freedreno/ir3/ir3_legalize.c';s=p.read_text()
+    s=exact(s,"bool\nir3_legalize(struct ir3 *ir,","""static void
+sweet_fixup_prede_jp_sync(struct ir3 *ir)
+{
+   struct ir3_instruction *prev = NULL;
+   foreach_block (block, &ir->block_list) {
+      if (list_is_empty(&block->instr_list))
+         continue;
+
+      struct ir3_instruction *first =
+         list_first_entry(&block->instr_list, struct ir3_instruction, node);
+      if (prev && prev->opc == OPC_PREDE && (first->flags & IR3_INSTR_JP) &&
+          (first->flags & (IR3_INSTR_SS | IR3_INSTR_SY))) {
+         struct ir3_builder build = ir3_builder_at(ir3_after_instr(prev));
+         ir3_NOP(&build);
+      }
+
+      prev = list_last_entry(&block->instr_list, struct ir3_instruction, node);
+   }
+}
+
+bool
+ir3_legalize(struct ir3 *ir,""")
+    s=exact(s,"""   ir3_insert_alias_tex(ir);
+   ir3_count_instructions(ir);
+   resolve_jumps(ir);
+
+   mark_xvergence_points(ir);
+""","""   ir3_insert_alias_tex(ir);
+
+   /* before the count: a nop may be added */
+   mark_xvergence_points(ir);
+   if (ir->compiler->gen == 6)
+      sweet_fixup_prede_jp_sync(ir);
+
+   ir3_count_instructions(ir);
+   resolve_jumps(ir);
+""")
+    p.write_text(s)
+    # QCTDD05884411: draws with and without stencil test in turn, depth D32S8, early LRZ with late Z.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
+    s=exact(s,"      return lrz_valid ? A6XX_EARLY_LRZ_LATE_Z : A6XX_LATE_Z;\n","""      if (lrz_valid && ctx->screen->gen == 6 && ctx->batch->framebuffer.zsbuf &&
+          ctx->batch->framebuffer.zsbuf->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
+          zsa->base.stencil[0].enabled)
+         return A6XX_LATE_Z;
+
+      return lrz_valid ? A6XX_EARLY_LRZ_LATE_Z : A6XX_LATE_Z;
+""")
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -993,6 +1046,7 @@ def prepare_mesa(donor,archive):
     adapt_direct_mode(mesa)
     adapt_flag_addresses(mesa)
     adapt_tile_choice(mesa)
+    adapt_chip_faults(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
