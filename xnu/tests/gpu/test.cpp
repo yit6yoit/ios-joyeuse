@@ -55,6 +55,8 @@ int main(int argc,char **){ quiet=argc<2; sim_init(); a618_smmu_result r{};
  CHECK(waitf(webkit,webkit->fences.back(),2000000000)==0); job_us=30000; int given=0; for(int i=0;i<10;++i)if(draw(webkit,50)==0)++given; CHECK(given==3); for(int i=0;i<4;++i)CHECK(draw(bb,50)==0); CHECK(waitf(bb,bb->fences.back(),2000000000)==0); job_us=500;
  // a bad address: reported, everything goes on; a fault of another kind is fatal later
  smmu[0x8060/4]=0x12345000; smmu[0x8058/4]=0x80000002; CHECK(draw(bb,10)==0); CHECK(!backend.lost); CHECK(sweet_gpu_bad_accesses==1); CHECK((smmu[0x8058/4]&0xc00001fe)==0); core_regs[0x201]=1u<<24; { IOReturn d=draw(bb,10); CHECK(d==0); CHECK(!backend.lost); }  CHECK(waitf(bb,bb->fences.back(),1000000000)==0);
+ // the report says whose address it was
+ { char what[96]; const Bo b=bb->bos[1]; backend.vm->explain(b.iova+0x10,what,sizeof what); CHECK(!strncmp(what,"mapped: +0x10 ",14)); CHECK(drop(bb,1)==0); sim_ns+=5000000; backend.vm->explain(b.iova+0x10,what,sizeof what); CHECK(strstr(what,"freed ")&&strstr(what,"+0x10 of ")); backend.vm->explain(0x1d9d9bd5b5600,what,sizeof what); CHECK(!strncmp(what,"not among",9)); }
  // an app killed while its long jobs run: others keep drawing, everything comes back
  long before=live_memory; size_t mine=webkit->bos.size(); job_us=900000; for(int i=0;i<3;++i)draw(webkit,300); uint64_t t0=sim_ns; closed(webkit); CHECK(!backend.lost); CHECK(live_memory==before-(long)mine); printf("killed with %zu buffers and 3 jobs of 0.9 s: %.2f s\n",mine,(sim_ns-t0)/1e9); job_us=500; CHECK(tables_right()); CHECK(draw(bb,50)==0);
  // windows: apps until there is no room, then the oldest suspended one goes

@@ -1,0 +1,52 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: battery level that finds back to the truth
+
+The level was counted from the gauge's reading at the last real power-on and never compared with the cell again, so an error at the
+start stayed: 26 % shown with 4 % left. Near rest (300 mA or less) the count now goes towards what the open-circuit voltage says, at
+most half a point per measurement and only while they are more than three points apart.
+
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 5779fd4..af9b070 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -402,6 +402,8 @@ SweetBattery::poll(void)
+ 	int soc;
+ 	if (fAnchored) {
+ 		soc = sweetbat_soc_step_anchored(&fTrack, ma, currentValid, dtMs);
++		(void)sweetbat_soc_rest_pull(&fTrack, raw, ma, currentValid);
++		soc = fTrack.soc;
+ 		const int cap = sweetbat_lowv_cap(mv, charging);
+ 		if (soc > cap) {
+ 			fTrack.soc = soc = cap;
+diff --git a/iokit/Kernel/arm/SweetBatterySoc.h b/iokit/Kernel/arm/SweetBatterySoc.h
+index 84fafce..abba190 100644
+--- a/iokit/Kernel/arm/SweetBatterySoc.h
++++ b/iokit/Kernel/arm/SweetBatterySoc.h
+@@ -211,6 +211,27 @@ sweetbat_soc_step_anchored(struct sweetbat_soc *s, int ma, int currentValid, uns
+ 	return s->soc;
+ }
+ 
++/*
++ * joyeuse: the counted value may be wrong from the start (the gauge's power-on OCV is the one of the last real power-on, however long
++ * ago) and stays wrong, as nothing compares it with the cell again: 26 % shown with 4 % left. Near rest the OCV estimate is good to
++ * about 2 points, so there the count goes towards it, slowly: at most half a point per measurement (30 s), and only while they are
++ * more than 3 points apart. Under load only the count moves the value, as before.
++ */
++#define SWEETBAT_REST_GAP       300     /* 3 points */
++#define SWEETBAT_REST_PULL      50      /* half a point */
++static inline int
++sweetbat_soc_rest_pull(struct sweetbat_soc *s, int raw, int ma, int currentValid)
++{
++	const int err = raw - s->soc;
++
++	if (!currentValid || sweetbat_abs(ma) > SWEETBAT_REST_MA || sweetbat_abs(err) <= SWEETBAT_REST_GAP) {
++		return 0;
++	}
++	const int pull = sweetbat_clamp(err / 8, -SWEETBAT_REST_PULL, SWEETBAT_REST_PULL);
++	s->soc = sweetbat_clamp(s->soc + pull, 0, 10000);
++	return pull;
++}
++
+ /* Ceiling (0.01 %) from the battery voltage near cutoff (DT: vbatt-cutoff 3.4 V, vbatt-low 3.5 V). */
+ static inline int
+ sweetbat_lowv_cap(unsigned mv, int charging)
