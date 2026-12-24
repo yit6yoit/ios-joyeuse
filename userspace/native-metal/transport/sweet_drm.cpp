@@ -944,8 +944,9 @@ static void load_debug_environment() {
         if(strncmp(line,"FD_",3) && strncmp(line,"IR3_",4) && strncmp(line,"MESA_",5) && strncmp(line,"GALLIUM_",8) && strncmp(line,"SWEET_",6)) {
             fprintf(stderr,"SweetNativeMetal: env file ignores %s\n",line);continue;
         }
-        // The kernel starts the compositor with FD_MESA_DEBUG=sysmem; there the file decides (empty = tiles where they pay).
-        const bool compositor=!strcmp(line,"FD_MESA_DEBUG") && !strcmp(getprogname(),"backboardd");
+        // The kernel starts the compositor with FD_MESA_DEBUG=sysmem. In tiles it hangs the GPU now and then (2026-12-25);
+        // a line SWEET_COMPOSITOR_TILES=1 before the FD_MESA_DEBUG one lets the file decide there, too.
+        const bool compositor=!strcmp(line,"FD_MESA_DEBUG") && getenv("SWEET_COMPOSITOR_TILES") && !strcmp(getprogname(),"backboardd");
         if(getenv(line) && !compositor){fprintf(stderr,"SweetNativeMetal: %s=%s stays\n",line,getenv(line));continue;}
         setenv(line,eq+1,1);
         fprintf(stderr,"SweetNativeMetal: env file sets %s=%s\n",line,eq+1);

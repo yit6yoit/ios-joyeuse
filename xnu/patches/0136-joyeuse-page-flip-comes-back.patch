@@ -1,0 +1,96 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: the page flip comes back after a hung GPU
+
+One scaled frame the GPU did not finish in time switched the GPU out of the screen output until the next start: no page flip, and the
+CPU copied every frame (6 to 8 ms). Now it copies for 4 s (longer when it keeps failing), then the GPU is asked again.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 40d4a7b..a472115 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -173,6 +173,11 @@ public:
+ 	/* joyeuse 0109 (sweetfb_scale=1): the whole 1125x2436 frame is scaled onto the panel. The GPU does it, smoothed,
+ 	 * into fScaled (panel size); before the GPU runs, or if it fails, the CPU takes the nearest pixel. */
+ 	bool          fScale, fGpuBroken;
++	/* joyeuse: the GPU did not answer (it hung, or an app keeps it): the CPU copies for a while, then the GPU is asked again.
++	 * Before, one hang cost the page flip until the next start, and every frame 6 ms of copying. */
++	uint64_t      fGpuRetryAt;
++	unsigned      fGpuFailures;
++	bool gpuOut(void);
+ 	uint16_t     *fScaleCol;                /* panel column -> column of the frame */
+ 	IOBufferMemoryDescriptor *fScaled;
+ 	uint32_t      fScaledRow;
+@@ -1668,6 +1673,22 @@ AppleCLCD::flipOff(const char *why)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
++bool
++AppleCLCD::gpuOut(void)
++{
++	if (fGpuBroken) {
++		return true;
++	}
++	if (fGpuRetryAt == 0) {
++		return false;
++	}
++	if (mach_absolute_time() < fGpuRetryAt) {
++		return true;
++	}
++	fGpuRetryAt = 0;
++	return false;
++}
++
+ void
+ AppleCLCD::scaleSetup(void)
+ {
+@@ -1715,7 +1736,7 @@ AppleCLCD::presentScaled(SweetSurface *s, bool drawnByGpu)
+ 	if (src == 0 || s->memory == NULL || s->elementWidth != 1 || s->elementHeight != 1 || last > s->memory->getLength()) {
+ 		return true;            /* nothing to show; the same check drops such a frame in the unscaled path */
+ 	}
+-	if (drawnByGpu && !fGpuBroken && fFlip != 0 && (fFlip == 2 || flipSetup()) && flipWait()) {
++	if (drawnByGpu && !gpuOut() && fFlip != 0 && (fFlip == 2 || flipSetup()) && flipWait()) {
+ 		const uint64_t began = mach_absolute_time();
+ 		IOLockLock(fLock);
+ 		const int unused = freeBufferLocked();
+@@ -1730,7 +1751,7 @@ AppleCLCD::presentScaled(SweetSurface *s, bool drawnByGpu)
+ 			return true;
+ 		}
+ 	}
+-	if (drawnByGpu && !fGpuBroken) {
++	if (drawnByGpu && !gpuOut()) {
+ 		const uint64_t began = mach_absolute_time();
+ 		if (gpuScale(s, SWEET_GPU_SCALED_IOVA, fScaledRow) && sweet_fb_acquire_memory(fScaled, 0, (uint64_t)fScaledRow * fHeight) == kIOReturnSuccess) {
+ 			uint64_t ns = 0;
+@@ -1854,7 +1875,7 @@ AppleCLCD::scaleEarly(const uint8_t *rec, SweetSurface **surf, uint32_t *fence)
+ {
+ 	SweetSurface *s = NULL;
+ 	uint32_t layer = 0;
+-	if (fBufs != 3 || fFlip != 2 || fGpuBroken || fPowerOff || !fConsolePaused) {
++	if (fBufs != 3 || fFlip != 2 || gpuOut() || fPowerOff || !fConsolePaused) {
+ 		return -1;
+ 	}
+ 	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+@@ -2016,13 +2037,21 @@ AppleCLCD::gpuScale(SweetSurface *s, uint64_t dst, uint32_t pitch, unsigned *que
+ 		static unsigned logged;
+ 		if (logged++ < 8) {
+ 			IOLog("SWEET FB: scaling on the GPU: submit/wait failed %d (fence %u, %u words); %s\n", error, fence, n,
+-			    error == ETIMEDOUT || error == EIO ? "GPU copy off" : "CPU copy for this frame");
++			    error == ETIMEDOUT || error == EIO ? "the CPU copies for some seconds" : "CPU copy for this frame");
+ 		}
+ 		if (error == ETIMEDOUT || error == EIO) {
+-			fGpuBroken = true;
++			/* a hung GPU is started again after 3 s; what was submitted before is finished or dropped then */
++			uint64_t pause;
++			fGpuFailures++;
++			nanoseconds_to_absolutetime((uint64_t)(fGpuFailures < 15 ? 4 * fGpuFailures : 60) * NSEC_PER_SEC, &pause);
++			fGpuRetryAt = mach_absolute_time() + pause;
+ 		}
+ 		return false;
+ 	}
++	if (fGpuFailures != 0) {
++		IOLog("SWEET FB: the GPU scales again after %u failures\n", fGpuFailures);
++		fGpuFailures = 0;
++	}
+ 	return true;
+ }
+ 
