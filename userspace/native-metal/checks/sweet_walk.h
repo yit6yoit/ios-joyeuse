@@ -29,6 +29,8 @@ struct sweet_walk {
 };
 static struct {uint32_t key, count;} sweet_told[SWEET_SEEN];
 static uint8_t *sweet_is_address;           /* by register: 1 + index in sweet_regs */
+static uint32_t *sweet_value, *sweet_when;  /* by register: what the job wrote last, and which job that was */
+static uint32_t *sweet_jobs_with, sweet_job, sweet_draw_jobs;   /* by register: in how many jobs it was written */
 static uint64_t sweet_walked[4];            /* submits, draws, addresses, wrong ones */
 static pthread_mutex_t sweet_walk_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -106,6 +108,57 @@ sweet_at(struct sweet_walk *w, uint64_t iova, uint32_t dwords, const char *what,
    return map ? (const uint32_t *)(map + (iova - s->from)) : NULL;
 }
 
+/* compressed images: the flag cache reads the state of every block from an address of its own */
+static void
+sweet_unflagged(struct sweet_walk *w, const char *what, uint32_t which, uint32_t a, uint32_t b, uint32_t c)
+{
+   const uint32_t n = sweet_tell(0xf1a60000u ^ which);
+   if (!n)
+      return;
+   char line[240];
+   snprintf(line, sizeof line, "COMPRESSION: %s %#x (%#x %#x %#x); submit %llu, command %u, draw %u, group %d (%u times)", what, which, a, b, c,
+            (unsigned long long)sweet_walked[0], w->cmd, w->draws, w->group == ~0u ? -1 : (int)w->group, n);
+   sweet_checks_say(line);
+}
+
+static uint32_t
+sweet_now(uint32_t reg)
+{
+   return sweet_when[reg] == sweet_job ? sweet_value[reg] : 0;
+}
+
+/* a draw: do the targets, their flags and the switch that says which are compressed go together? */
+static void
+sweet_targets(struct sweet_walk *w)
+{
+   const uint32_t cntl = sweet_now(0x8801), nr = sweet_now(0x880c) & 0xf, components = sweet_now(0x880d);
+   if (sweet_when[0x8801] != sweet_job)
+      sweet_unflagged(w, "a draw without RB_RENDER_CNTL in its job", 0x8801, sweet_value[0x8801], nr, 0);
+   for (unsigned i = 0; i < nr && i < 8; i++) {
+      const uint32_t base = sweet_now(0x8825 + i * 8), flags = sweet_now(0x8903 + i * 3), on = cntl >> (16 + i) & 1;
+      if (!(components >> (i * 4) & 0xf))
+         continue;
+      if (!base)
+         sweet_unflagged(w, "a draw to a target the job has not set", i, cntl, nr, components);
+      else if (on && !flags)
+         sweet_unflagged(w, "a compressed target without flags", 0x10 | i, cntl, base, sweet_now(0x8822 + i * 8));
+      else if (!on && flags)
+         sweet_unflagged(w, "a target with flags drawn uncompressed", 0x20 | i, cntl, base, flags);
+   }
+   if (cntl & 1u << 14 && !sweet_now(0x8900) && sweet_now(0x8875))
+      sweet_unflagged(w, "a compressed depth buffer without flags", 0x8900, cntl, sweet_now(0x8875), 0);
+}
+
+static void
+sweet_blit(struct sweet_walk *w)
+{
+   const uint32_t src = sweet_now(0xb4c0), dst = sweet_now(0x8c17);
+   if (src & 1u << 12 && !sweet_now(0xb4ca))
+      sweet_unflagged(w, "a copy from a compressed image without flags", 0xb4ca, src, sweet_now(0xb4c2), 0);
+   if (dst & 1u << 12 && !sweet_now(0x8c20))
+      sweet_unflagged(w, "a copy to a compressed image without flags", 0x8c20, dst, sweet_now(0x8c18), 0);
+}
+
 static void
 sweet_descriptors(struct sweet_walk *w, const uint32_t *d, unsigned n, const char *what, uint32_t which)
 {
@@ -117,6 +170,8 @@ sweet_descriptors(struct sweet_walk *w, const uint32_t *d, unsigned n, const cha
          sweet_check(w, base, what, which | i);
       if (flags)
          sweet_check(w, flags, "the second address of a texture", which | i);
+      else if (d[3] & 1u << 28)
+         sweet_unflagged(w, what, 0x100000 | which | i, d[0], d[1], d[4]);
    }
 }
 
@@ -159,6 +214,8 @@ sweet_draw(struct sweet_walk *w, bool compute)
          sweet_checks_say(line);
       }
    }
+   if (!compute)
+      sweet_targets(w);
    if (!compute && (w->vfd & 0x3f) && (w->vfd & 0x3f) > util_last_bit(w->fetches) && sweet_tell(0x7e7f0000u))
       sweet_checks_say("MISSING VERTEX BUFFERS");
 }
@@ -167,6 +224,13 @@ static void
 sweet_register(struct sweet_walk *w, uint32_t reg, const uint32_t *v, uint32_t left)
 {
    static const uint16_t configs[6] = {0xa823, 0xa83b, 0xa863, 0xa894, 0xab04, 0xa9bb};
+   if (reg < 0x10000) {
+      sweet_value[reg] = v[0];
+      if (sweet_when[reg] != sweet_job) {
+         sweet_when[reg] = sweet_job;
+         sweet_jobs_with[reg]++;
+      }
+   }
    for (unsigned s = 0; s < 6; s++)
       if (reg == configs[s])
          w->config[s] = v[0];
@@ -312,6 +376,13 @@ sweet_commands(struct sweet_walk *w, const uint32_t *at, uint32_t dwords)
       case 0x24:
          sweet_draw(w, false);
          break;
+      case 0x2c:
+         sweet_blit(w);
+         break;
+      case 0x5c:
+         for (uint32_t k = 0; k + 1 < n; k += 2)
+            sweet_register(w, p[k] & 0x3ffff, p + k + 1, 1);
+         break;
       case 0x33: case 0x41:
          if (op == 0x41 && n >= 3)
             sweet_check(w, ADDRESS(1), "an indirect dispatch", op);
@@ -340,6 +411,9 @@ sweet_walk_submit(struct fd_submit_sp *submit, const struct drm_msm_gem_submit_c
       STATIC_ASSERT(ARRAY_SIZE(sweet_regs) < 255);
       for (unsigned i = 0; i < ARRAY_SIZE(sweet_regs); i++)
          sweet_is_address[sweet_regs[i].reg] = i + 1;
+      sweet_value = (uint32_t *)calloc(1u << 16, 4);
+      sweet_when = (uint32_t *)calloc(1u << 16, 4);
+      sweet_jobs_with = (uint32_t *)calloc(1u << 16, 4);
    }
    sweet_walked[0]++;
    struct sweet_walk w = {.dev = submit->base.pipe->dev, .nr_spans = submit->nr_bos};
@@ -352,8 +426,11 @@ sweet_walk_submit(struct fd_submit_sp *submit, const struct drm_msm_gem_submit_c
       one.cmd = c;
       one.group = ~0u;
       one.into = one.tex;
+      sweet_job++;
       const uint64_t iova = submit->bos[cmds[c].submit_idx]->iova + cmds[c].submit_offset;
       sweet_commands(&one, sweet_at(&one, iova, cmds[c].size / 4, "a job", c), cmds[c].size / 4);
+      if (one.draws)
+         sweet_draw_jobs++;
    }
    free(w.spans);
    if (!(sweet_walked[0] & 0x3ff)) {
@@ -361,6 +438,20 @@ sweet_walk_submit(struct fd_submit_sp *submit, const struct drm_msm_gem_submit_c
       snprintf(line, sizeof line, "walked %llu submits, %llu draws, %llu addresses, %llu wrong", (unsigned long long)sweet_walked[0],
                (unsigned long long)sweet_walked[1], (unsigned long long)sweet_walked[2], (unsigned long long)sweet_walked[3]);
       fprintf(stderr, "SweetNativeMetal: CHECK %s\n", line);
+      /* what some jobs write and others leave as it was: there the last job, possibly another program's, shows through */
+      unsigned at = 0, lines = 0;
+      for (uint32_t r = 0; r < 0x10000 && lines < 40; r++) {
+         if (!sweet_jobs_with[r] || sweet_jobs_with[r] >= sweet_draw_jobs)
+            continue;
+         at += snprintf(line + at, sizeof line - at, " %x:%u", r, sweet_jobs_with[r]);
+         if (at > sizeof line - 20) {
+            fprintf(stderr, "SweetNativeMetal: CHECK not in each of %u jobs:%s\n", sweet_draw_jobs, line);
+            at = 0;
+            lines++;
+         }
+      }
+      if (at)
+         fprintf(stderr, "SweetNativeMetal: CHECK not in each of %u jobs:%s\n", sweet_draw_jobs, line);
    }
    pthread_mutex_unlock(&sweet_walk_lock);
 }
