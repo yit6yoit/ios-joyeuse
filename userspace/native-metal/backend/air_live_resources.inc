@@ -186,6 +186,27 @@ native_prune_direct_resources(nir_shader *s, struct air_shader_info *info)
       if (native_resource_active(use, &info->resources[i]))
          info->resources[kept++] = info->resources[i];
    info->num_resources = kept;
-   /* NIR resource counts/binding numbers are unchanged: no compaction of slots. */
+   /* Binding numbers are unchanged: no compaction of slots. But what is no longer bound must not be announced either:
+    * ir3 takes the number of textures a draw has from textures_used, only the bound ones are loaded, and the slots
+    * between hold what an earlier job left there, about memory that may be gone. SWEET_DECLARED_TEXTURES=1 in
+    * sweet-native-env = the old way. */
+   static int declared = -1;
+   if (declared < 0)
+      declared = getenv("SWEET_DECLARED_TEXTURES") != NULL;
+   if (!declared) {
+      s->info.num_textures = s->info.num_images = 0;
+      BITSET_ZERO(s->info.textures_used);
+      BITSET_ZERO(s->info.images_used);
+      for (unsigned i = 0; i < kept; i++) {
+         const struct air_resource *r = &info->resources[i];
+         if (r->kind == AIR_RESOURCE_TEXTURE) {
+            s->info.num_textures = MAX2(s->info.num_textures, r->index + 1);
+            BITSET_SET(s->info.textures_used, r->index);
+         } else if (r->kind == AIR_RESOURCE_IMAGE) {
+            s->info.num_images = MAX2(s->info.num_images, r->index + 1);
+            BITSET_SET(s->info.images_used, r->index);
+         }
+      }
+   }
    return old_count - kept;
 }

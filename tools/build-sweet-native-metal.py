@@ -425,6 +425,46 @@ sweet_block_overflow(struct fd_ringbuffer *ring)
 #include "freedreno_ringbuffer_sp_reloc.h"
 """))
 
+def adapt_leftovers(mesa):
+    # A job starts with whatever the last one, possibly another program's, left in the texture and vertex buffer slots.
+    # Mesa loads only the slots that have something bound; what a draw is told to have beyond them (NTEX, FETCH_CNT)
+    # are descriptions of memory that may be gone by now. Every job begins with empty slots.
+    # SWEET_KEEP_LEFTOVERS=1 in sweet-native-env = the old way.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
+    s=exact(s,"""   OUT_PKT4(ring, REG_A6XX_VPC_SO_STREAM_CNTL, 1);
+   OUT_RING(ring, 0x00000000); /* VPC_SO_STREAM_CNTL */
+""","""   if (CHIP == A6XX && !getenv("SWEET_KEEP_LEFTOVERS")) {
+      static const struct {unsigned opcode; enum a6xx_state_block block;} stages[] = {
+         {CP_LOAD_STATE6_GEOM, SB6_VS_TEX},
+         {CP_LOAD_STATE6_FRAG, SB6_FS_TEX},
+         {CP_LOAD_STATE6_FRAG, SB6_CS_TEX},
+      };
+      struct fd_ringbuffer *nothing = fd_ringbuffer_new_object(ctx->pipe, 16 * 16 * 4);
+      for (unsigned i = 0; i < 16 * 16; i++)
+         OUT_RING(nothing, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+         OUT_PKT7(ring, stages[i].opcode, 3);
+         OUT_RING(ring, CP_LOAD_STATE6_0_DST_OFF(0) |
+                           CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                           CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+                           CP_LOAD_STATE6_0_STATE_BLOCK(stages[i].block) |
+                           CP_LOAD_STATE6_0_NUM_UNIT(16));
+         OUT_RB(ring, nothing);
+      }
+      fd_ringbuffer_del(nothing);
+      for (unsigned i = 0; i < 32; i++) {
+         OUT_PKT4(ring, REG_A6XX_VFD_FETCH(i), 3);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+      }
+   }
+
+   OUT_PKT4(ring, REG_A6XX_VPC_SO_STREAM_CNTL, 1);
+   OUT_RING(ring, 0x00000000); /* VPC_SO_STREAM_CNTL */
+""")
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -565,6 +605,7 @@ def prepare_mesa(donor,archive):
     adapt_depth_tiles(mesa)
     adapt_fb_read_wait(mesa)
     adapt_block_sizes(mesa)
+    adapt_leftovers(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
