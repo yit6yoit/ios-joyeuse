@@ -356,6 +356,74 @@ def adapt_fb_read_wait(mesa):
    }
 """))
 
+def adapt_block_sizes(mesa):
+    # The state of a program (registers, and the constants the compiler put aside: up to 512 vec4 = 8 KB a stage) goes into
+    # a block of fixed size, 4 KB. Only a debug build of Mesa notices when it does not fit. The rest lands in the next block
+    # of the same memory: descriptions of textures, commands of other programs. From then on things that use them are drawn
+    # with the wrong texture or none (black squares, the GPU reads from address 0) or the GPU hangs, until that block goes.
+    # Now the block is as large as its constants need. Every block is checked when it is used, and what does not fit is
+    # reported. SWEET_SMALL_PROGRAMS=1 in sweet-native-env = the old size.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_program.h'
+    p.write_text(exact(p.read_text(),"""struct fd6_program_state {
+""","""#include <stdio.h>
+#include <stdlib.h>
+/* bytes of the state block of a program with these stages */
+static inline unsigned
+sweet_program_bytes(const struct ir3_shader_variant *const *stages, unsigned n)
+{
+   unsigned bytes = 0x1000;
+   for (unsigned i = 0; i < n; i++)
+      if (stages[i])
+         bytes += 4 * align(ir3_const_state(stages[i])->immediates_count, 4) + 256;
+   static int small = -1, said = 0;
+   if (small < 0)
+      small = getenv("SWEET_SMALL_PROGRAMS") != NULL;
+   if (bytes > 0x1000 + 256 * n + 0xc00 && said < 24) {
+      said++;
+      fprintf(stderr, "SweetNativeMetal: a program with %u bytes of constants%s\\n", bytes - 0x1000 - 256 * n,
+              small ? " in a block of 4096" : "");
+   }
+   return small ? 0x1000 : align(bytes, 64);
+}
+
+struct fd6_program_state {
+"""))
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_program.cc'
+    p.write_text(exact(p.read_text(),"""   state->binning_stateobj = fd_ringbuffer_new_object(ctx->pipe, 0x1000);
+   state->stateobj = fd_ringbuffer_new_object(ctx->pipe, 0x1000);
+""","""   const struct ir3_shader_variant *sweet_stages[] = { vs, hs, ds, gs, fs };
+   const unsigned sweet_bytes = sweet_program_bytes(sweet_stages, ARRAY_SIZE(sweet_stages));
+   state->binning_stateobj = fd_ringbuffer_new_object(ctx->pipe, sweet_bytes);
+   state->stateobj = fd_ringbuffer_new_object(ctx->pipe, sweet_bytes);
+"""))
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_compute.cc'
+    p.write_text(exact(p.read_text(),"""      cs->stateobj = fd_ringbuffer_new_object(ctx->pipe, 0x1000);
+""","""      cs->stateobj = fd_ringbuffer_new_object(ctx->pipe, sweet_program_bytes(&cs->v, 1));
+"""))
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp_reloc.h'
+    p.write_text(exact(p.read_text(),"""      size = offset_bytes(target->cur, target->start);
+   }
+""","""      size = offset_bytes(target->cur, target->start);
+      if (unlikely(target->cur > target->end))
+         sweet_block_overflow(target);
+   }
+"""))
+    p=mesa/'src/freedreno/drm/freedreno_ringbuffer_sp.c'
+    p.write_text(exact(p.read_text(),"""#define PTRSZ 64
+#include "freedreno_ringbuffer_sp_reloc.h"
+""","""static void
+sweet_block_overflow(struct fd_ringbuffer *ring)
+{
+   static int said = 0;
+   if (said++ < 40)
+      fprintf(stderr, "SweetNativeMetal: OVERFLOW: a command block of %u bytes got %u (flags %#x)\\n",
+              (unsigned)offset_bytes(ring->end, ring->start), (unsigned)offset_bytes(ring->cur, ring->start), ring->flags);
+}
+
+#define PTRSZ 64
+#include "freedreno_ringbuffer_sp_reloc.h"
+"""))
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -379,6 +447,7 @@ def prepare_mesa(donor,archive):
     adapt_buffer_images(mesa)
     adapt_depth_tiles(mesa)
     adapt_fb_read_wait(mesa)
+    adapt_block_sizes(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()
