@@ -1,0 +1,172 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: shut down when the battery is empty
+
+The battery driver always told iOS "not critical", so iOS ran a cell down to 2.85 V and never shut down. Below 3.3 V under load
+for a minute, while the battery is being emptied (also with a cable in that brings too little), iOS now hears "critical" and shuts
+down itself. If it is still running two minutes later, or the voltage falls below 3.1 V, the kernel shuts down in order.
+sweetlowbatt=N changes the limit in mV (0 = off); sweetlowbatttest=1 restarts instead of switching off.
+
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 2d77b93..5779fd4 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -13,6 +13,8 @@
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
++#include <kern/thread.h>
++#include <mach/thread_act.h>
+ #include <pexpert/pexpert.h>
+ #include "SweetBatteryProfile.h"
+ #include "SweetBatterySched.h"
+@@ -21,6 +23,7 @@
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern "C" int sweet_pon_reason_prepare(void);
++extern "C" int reboot_kernel(int howto, char *message);   /* bsd/kern/kern_shutdown.c */
+ extern "C" void sweet_panic_reset_arm(int pon_ready);     /* SweetPower.cpp, sweetpanicboot=1 */
+ 
+ class SweetBattery : public IOPMPowerSource {
+@@ -50,6 +53,11 @@ private:
+ 	int fSdamTemp;          /* Android's last saved temperature, dC, diagnostic only (stale) */
+ 	unsigned fTempBand;     /* from CHGR status 7: 0 normal 1 soft cold 2 soft hot 3 too cold 4 too hot */
+ 	bool fSocFromProfile;
++	struct sweetbat_low fLow;       /* empty battery: tell iOS, then shut down (0131) */
++	unsigned fLowLimitMv;   /* sweetlowbatt=N in mV, 0 = off */
++	bool fLowCritical, fLowOff;
++	void lowBattery(unsigned mv, int ma, bool currentValid, bool charging, unsigned dtMs);
++	static void lowBatteryOff(void *, wait_result_t);
+ 	struct sweetbat_sched fSched;   /* fast charger-state tick, see SweetBatterySched.h */
+ 	void readSdam(void);
+ 	void readQgAnchors(void);
+@@ -82,6 +90,10 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fFailCount = 0;
+ 	fTicksSincePoll = 0;
+ 	fFullLatched = false;
++	bzero(&fLow, sizeof(fLow));
++	fLowLimitMv = SWEETBAT_LOW_LIMIT_MV;
++	(void)PE_parse_boot_argn("sweetlowbatt", &fLowLimitMv, sizeof(fLowLimitMv));
++	fLowCritical = fLowOff = false;
+ 	fSdamValid = false;
+ 	fRbatMohm = fSdamSoc = fTempBand = 0;
+ 	fSdamSeed = fPonSeed = -1;
+@@ -148,8 +160,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+ 	setAtWarnLevel(false);
+-	/* An uncalibrated voltage curve must not assert a critical shutdown. */
+-	setAtCriticalLevel(false);
++	/* Only a voltage below the cutoff for a while counts, never the estimated percentage (lowBattery). */
++	setAtCriticalLevel(fLowCritical);
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+ 	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
+@@ -414,10 +426,48 @@ SweetBattery::poll(void)
+ 	IOLog("SWEET BATTERY: poll %umV %dmA(valid=%d) ocv=%u.%umV raw=%d.%02d%% track=%d.%02d%% shown=%d.%02d%% ext=%d cap=%d chg=%d term=%d full=%d state=%u band=%u rbat=%u(%s) dt=%ums\n",
+ 	    mv, ma, currentValid, ocv / 10, ocv % 10, raw / 100, raw % 100, soc / 100, soc % 100, shown / 100, shown % 100,
+ 	    external, capable, charging, terminate, full, state, fTempBand, rbatEff, rbatKnown ? "gauge" : "assumed", dtMs);
++	lowBattery(mv, ma, currentValid, charging, dtMs);
+ 	publish((unsigned)((shown + 50) / 100), mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+ }
+ 
++/* An orderly shutdown (programs end, disks are written) on a thread of its own: it takes seconds and stops the timers. */
++void
++SweetBattery::lowBatteryOff(void *, wait_result_t)
++{
++	char why[] = "battery empty";
++	int howto = 0x08;       /* RB_HALT */
++	unsigned test = 0;
++
++	/* sweetlowbatttest=1 restarts instead, so that the path can be tried on a phone nobody is next to */
++	if (PE_parse_boot_argn("sweetlowbatttest", &test, sizeof(test)) && test == 1) {
++		howto = 0;      /* RB_AUTOBOOT */
++	}
++	const int error = reboot_kernel(howto, why);
++	IOLog("SWEET BATTERY: the shutdown came back with %d (16 = iOS is already shutting down)\n", error);
++	(void)thread_terminate(current_thread());
++}
++
++void
++SweetBattery::lowBattery(unsigned mv, int ma, bool currentValid, bool charging, unsigned dtMs)
++{
++	const int step = sweetbat_low_step(&fLow, fLowLimitMv, mv, ma, currentValid, charging, dtMs);
++
++	if (fLowCritical != (step != SWEETBAT_LOW_OK)) {
++		fLowCritical = step != SWEETBAT_LOW_OK;
++		IOLog("SWEET BATTERY: %umV %dmA: %s\n", mv, ma, fLowCritical ?
++		    "empty, telling iOS to shut down" : "no longer empty");
++	}
++	if (step == SWEETBAT_LOW_OFF && !fLowOff) {
++		thread_t thread = THREAD_NULL;
++		if (kernel_thread_start(&SweetBattery::lowBatteryOff, NULL, &thread) == KERN_SUCCESS) {
++			fLowOff = true;
++			thread_deallocate(thread);
++			IOLog("SWEET BATTERY: %umV %dmA: still running on an empty battery, shutting down now\n", mv, ma);
++		}
++	}
++}
++
+ /* Cheap fingerprint of every input that decides external/capable/charging/full: five single-byte
+  * observer reads. A failed read returns false and is never treated as a change. */
+ bool
+diff --git a/iokit/Kernel/arm/SweetBatterySoc.h b/iokit/Kernel/arm/SweetBatterySoc.h
+index dce238f..84fafce 100644
+--- a/iokit/Kernel/arm/SweetBatterySoc.h
++++ b/iokit/Kernel/arm/SweetBatterySoc.h
+@@ -221,4 +221,55 @@ sweetbat_lowv_cap(unsigned mv, int charging)
+ 	return mv < 3400 ? 100 : (mv < 3500 ? 500 : 10000);
+ }
+ 
++/*
++ * joyeuse 0131: an empty battery has to end in a shutdown; running a lithium cell far below its cutoff damages it (seen: 2.85 V).
++ * Counts how long the loaded voltage stays below the limit while the battery is being emptied, also with a cable in that brings
++ * too little: first iOS is told (it then shuts down by itself), and when that does not happen the kernel does it.
++ * dtMs = time since the previous sample. A little hysteresis keeps a changing load from starting the count again.
++ */
++enum { SWEETBAT_LOW_OK = 0, SWEETBAT_LOW_CRITICAL = 1, SWEETBAT_LOW_OFF = 2 };
++#define SWEETBAT_LOW_LIMIT_MV   3300u   /* Android's cutoff is 3.4 V */
++#define SWEETBAT_LOW_HYST_MV    50u
++#define SWEETBAT_LOW_DEEP_MV    200u    /* this far below the limit: no more waiting for iOS */
++#define SWEETBAT_LOW_DRAIN_MA   20
++#define SWEETBAT_LOW_TELL_MS    60000u
++#define SWEETBAT_LOW_OFF_MS     180000u
++#define SWEETBAT_LOW_DEEP_MS    30000u
++struct sweetbat_low {
++	unsigned ms, deepMs;
++	bool low, deep;
++};
++
++static inline int
++sweetbat_low_step(struct sweetbat_low *s, unsigned limitMv, unsigned mv, int ma, bool currentValid, bool charging, unsigned dtMs)
++{
++	const bool drains = currentValid ? ma < -SWEETBAT_LOW_DRAIN_MA : !charging;     /* ma: positive = charging */
++
++	if (limitMv == 0 || !drains || mv >= limitMv + SWEETBAT_LOW_HYST_MV || (!s->low && mv >= limitMv)) {
++		s->ms = s->deepMs = 0;
++		s->low = s->deep = false;
++		return SWEETBAT_LOW_OK;
++	}
++	if (dtMs > 60000) {
++		dtMs = 60000;   /* the phone slept: one sample is still one sample */
++	}
++	if (s->low) {
++		s->ms += dtMs;
++	}
++	s->low = true;
++	if (mv + SWEETBAT_LOW_DEEP_MV < limitMv) {
++		if (s->deep) {
++			s->deepMs += dtMs;
++		}
++		s->deep = true;
++	} else {
++		s->deep = false;
++		s->deepMs = 0;
++	}
++	if (s->ms >= SWEETBAT_LOW_OFF_MS || s->deepMs >= SWEETBAT_LOW_DEEP_MS) {
++		return SWEETBAT_LOW_OFF;
++	}
++	return s->ms >= SWEETBAT_LOW_TELL_MS ? SWEETBAT_LOW_CRITICAL : SWEETBAT_LOW_OK;
++}
++
+ #endif /* SWEET_BATTERY_SOC_H */
