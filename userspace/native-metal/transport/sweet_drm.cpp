@@ -24,6 +24,7 @@
 #include <new>
 #include <vector>
 
+extern "C" {extern int sweet_live_fb_wait,sweet_live_clean,sweet_live_pool,sweet_live_sync;}
 namespace {
 constexpr unsigned MaxBO = 4096;
 constexpr uint64_t HostPage = 16384, GuardBytes = HostPage;
@@ -269,7 +270,7 @@ int release(Buffer &b) {
         b.shadow_convert=false;b.shadow_planes=0;b.shadow_matrix=0;
     }
     if(b.gpu_dirty) {cache_clean_invalidate(b);b.gpu_dirty=false;}
-    if(!b.surface && b.cpu_mapped && b.cpu_lease && b.iova && !b.closing && b.size<=PoolMaxBuffer && !state.lost) {
+    if(!b.surface && b.cpu_mapped && b.cpu_lease && b.iova && !b.closing && b.size<=PoolMaxBuffer && !state.lost && sweet_live_pool!=0) {
         while(pool_bytes+b.size>PoolBytes && !pool.empty()) {
             Buffer old=std::move(pool.front());
             pool.erase(pool.begin());pool_bytes-=old.size;
@@ -728,7 +729,7 @@ int submit(drm_msm_gem_submit *s) {
         if(!b->surface || (state.command_active && b->imported_published))continue;
         if(state.strict_publish || !writing(*b)) {
             const uint32_t seed=IOSurfaceGetSeed(b->surface);
-            if(state.always_clean || !b->clean_valid || b->clean_seed!=seed){cache_clean_invalidate(*b);++state.cleans;}
+            if(state.always_clean || sweet_live_clean>0 || !b->clean_valid || b->clean_seed!=seed){cache_clean_invalidate(*b);++state.cleans;}
             else ++state.clean_skips;
             b->clean_seed=seed;b->clean_valid=true;
         }
@@ -789,6 +790,7 @@ int submit(drm_msm_gem_submit *s) {
         state.fences.erase(std::remove_if(state.fences.begin(),state.fences.end(),[](const Fence &f){return f.kernel<=state.completed;}),state.fences.end());
     }
     state.submitted=std::max(state.submitted,last);
+    if(sweet_live_sync>0)(void)wait(last,WaitNS);
     s->fence=state.next++;s->fence_fd=-1;
     state.fences.push_back({s->fence,last,s->queueid});
     if(state.gpu_inuse && last>state.completed) {
@@ -886,6 +888,8 @@ int dispatch(unsigned n,void *data,size_t bytes) {
 } // namespace
 
 // Called only by the native backend's serialized command transaction.
+// Set by native_live() (sweet_native_ext.c) from /var/local/sweet-native-live while a program runs; -1 = as started.
+extern "C" {int sweet_live_fb_wait=-1,sweet_live_clean=-1,sweet_live_pool=-1,sweet_live_sync=-1;}
 extern "C" int sweet_transport_command_begin(void) {
     Lock lock;if(state.command_active)return EBUSY;
     for(auto &b:state.buffers)b.imported_published=false;

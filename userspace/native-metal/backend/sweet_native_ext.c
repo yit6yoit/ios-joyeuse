@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Included after air_metal.c; Gallium/NIR stay inside this library. */
 #include <errno.h>
+#include <sys/stat.h>
+#include <time.h>
 unsigned rwa_native_abi(void) { return SWEET_NATIVE_METAL_ABI; }
 struct rwa_library {
    void *ctx;
@@ -142,8 +144,48 @@ static unsigned native_cpu(void)
 }
 static unsigned native_begin_cpu;
 static uint64_t native_cpu_commands[8],native_cpu_encode_ns[8],native_cpu_draws[8],native_cpu_draw_count_at_begin;
+/*
+ * Switches for a program that has been running for long, when a restart would make the fault go away: the file
+ * /var/local/sweet-native-live, looked at once a second. "wait=N" as SWEET_FB_READ_WAIT, "debug=0xN" bits added to
+ * FD_MESA_DEBUG (0x40 tiles, 0x200 direct, 0x1000 wait after every draw), "clean=1" as sweet-native-always-clean,
+ * "sync=1" waits for every submission, "pool=0" keeps no freed buffers. Without the file: as started.
+ */
+extern int fd_mesa_debug,sweet_live_fb_wait,sweet_live_clean,sweet_live_pool,sweet_live_sync;
+static void native_live(void)
+{
+   static time_t checked;
+   static struct timespec seen;
+   static bool active;
+   static int started;
+   struct timespec now;
+   clock_gettime(CLOCK_MONOTONIC,&now);
+   if(now.tv_sec==checked)return;
+   checked=now.tv_sec;
+   struct stat st;
+   FILE *f=stat("/var/local/sweet-native-live",&st)?NULL:fopen("/var/local/sweet-native-live","r");
+   if(!f && !active)return;
+   if(f && active && st.st_mtimespec.tv_sec==seen.tv_sec && st.st_mtimespec.tv_nsec==seen.tv_nsec){fclose(f);return;}
+   if(!active)started=fd_mesa_debug;
+   int debug=started;char word[64];
+   sweet_live_fb_wait=sweet_live_clean=sweet_live_pool=sweet_live_sync=-1;
+   while(f && fscanf(f,"%63s",word)==1) {
+      const char *v=strchr(word,'=');
+      const int x=v?(int)strtol(v+1,NULL,0):0;
+      if(!strncmp(word,"wait=",5))sweet_live_fb_wait=x;
+      else if(!strncmp(word,"debug=",6))debug|=x;
+      else if(!strncmp(word,"clean=",6))sweet_live_clean=x;
+      else if(!strncmp(word,"pool=",5))sweet_live_pool=x;
+      else if(!strncmp(word,"sync=",5))sweet_live_sync=x;
+   }
+   active=f!=NULL;
+   if(f){seen=st.st_mtimespec;fclose(f);}
+   fd_mesa_debug=debug;
+   fprintf(stderr,"SweetNativeMetal: live: wait=%d debug=%#x clean=%d pool=%d sync=%d\n",sweet_live_fb_wait,debug,
+           sweet_live_clean,sweet_live_pool,sweet_live_sync);
+}
 int rwa_command_begin(struct rwa_device *d,char *why,size_t n)
 {
+   native_live();
    native_begin_cpu=native_cpu();native_cpu_draw_count_at_begin=d?d->native_draw_count:0;
    if(!d || d->lost || d->in_command){say(why,n,"device lost or command buffer already executing");return -1;}
    if(sweet_transport_command_begin()){say(why,n,"transport transaction already active");return -1;}
