@@ -638,6 +638,121 @@ def adapt_flag_addresses(mesa):
 """)
     p.write_text(s)
 
+def adapt_tile_choice(mesa):
+    # QuartzCore's second colour target is bound to nearly every pass and written by hardly any. In tiles it halves their
+    # size and is written back with every one of them. Known is what the draws of a pass write; what none does goes before
+    # the tiles are laid out. SWEET_ALL_TARGETS=1 keeps it.
+    # And which way is faster? A618, 1125x2436 (2026-12-25): direct 0.65 ns per sample, every layer goes through memory;
+    # tiles 0.33 ns plus about 2 ms for writing back, 1.5 ms more for loading. Mesa asks for 3000 (cost x samples / draws),
+    # i.e. nearly always tiles. Here: from SWEET_TILES_FROM tenths of a layer over the whole picture (30), 20 more with
+    # loading; what a pass covers is known from the last ones with as many draws in the same target. 0 = Mesa's way.
+    # SWEET_TILES_LOG=1 tells what was chosen.
+    d=mesa/'src/gallium/drivers/freedreno'
+    p=d/'freedreno_batch.h';s=p.read_text()
+    s=exact(s,"   BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;\n",
+"""   BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
+
+   uint8_t sweet_written; /* colour targets a draw may have written */
+""")
+    p.write_text(s)
+    p=d/'a6xx/fd6_emit.cc';s=p.read_text()
+    s=exact(s,"""      unsigned used = 0;
+      for (unsigned i = 0; i < nr; i++) {
+""","""      unsigned used = 0;
+      for (unsigned i = 0; i < nr && i < 8; i++) {
+""")
+    s=exact(s,"            used = i + 1;\n","""         {
+            used = i + 1;
+            ctx->batch->sweet_written |= 1u << i;
+         }
+""")
+    s=exact(s,"""      nr = used;
+   }
+""","""      nr = used;
+   } else {
+      ctx->batch->sweet_written = 0xff;
+   }
+""")
+    p.write_text(s)
+    p=d/'freedreno_gmem.c';s=p.read_text()
+    s=exact(s,"""   if (!batch->nondraw) {
+#if HAVE_PERFETTO
+""","""   if (is_a6xx(ctx->screen) && !batch->nondraw && !(batch->gmem_reason & FD_GMEM_FB_READ)) {
+      for (unsigned i = 1; i < pfb->nr_cbufs; i++) {
+         if (!pfb->cbufs[i] || (batch->sweet_written & (1u << i)) || (batch->cleared & (PIPE_CLEAR_COLOR0 << i)))
+            continue;
+         pipe_surface_reference(&pfb->cbufs[i], NULL);
+         batch->restore &= ~(PIPE_CLEAR_COLOR0 << i);
+         batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
+      }
+      while (pfb->nr_cbufs > 1 && !pfb->cbufs[pfb->nr_cbufs - 1])
+         pfb->nr_cbufs--;
+   }
+
+   if (!batch->nondraw) {
+#if HAVE_PERFETTO
+""")
+    p.write_text(s)
+    p=d/'freedreno_autotune.h';s=p.read_text()
+    s=exact(s,"   uint32_t cost;\n   uint64_t samples_passed;\n","   uint32_t cost;\n   uint32_t draws;\n   uint64_t samples_passed;\n")
+    p.write_text(s)
+    p=d/'freedreno_autotune.c';s=p.read_text()
+    s=exact(s,"#define MAX_RESULTS 5\n","#define MAX_RESULTS 32\n")
+    s=exact(s,"""bool
+fd_autotune_use_bypass(""","""static int
+sweet_tiles_env(const char *name, int otherwise)
+{
+   const char *e = getenv(name);
+   return e ? atoi(e) : otherwise;
+}
+
+/* -1: cannot tell */
+static int
+sweet_use_bypass(struct fd_batch *batch, struct fd_batch_history *history)
+{
+   static int from = -1, tell;
+   if (from < 0) {
+      tell = sweet_tiles_env("SWEET_TILES_LOG", 0);
+      from = MAX2(sweet_tiles_env("SWEET_TILES_FROM", 30), 0);
+   }
+   const uint64_t area = (uint64_t)batch->framebuffer.width * batch->framebuffer.height;
+   if (!from || !area)
+      return -1;
+
+   const struct fd_batch_result *best = NULL;
+   unsigned off = MAX2(2, batch->num_draws / 8) + 1;
+   list_for_each_entry (struct fd_batch_result, result, &history->results, node) {
+      const unsigned d = abs((int)result->draws - (int)batch->num_draws);
+      if (d < off) {
+         off = d;
+         best = result;
+      }
+   }
+   const unsigned limit = from + ((batch->restore & FD_BUFFER_COLOR) ? 20 : 0);
+   const uint64_t tenths = best ? best->samples_passed * 10 / area : batch->num_draws > 30 ? ~0ull : 0;
+   const bool bypass = area < 200 * 200 || tenths < limit;
+   if (tell) {
+      static unsigned told;
+      if (told++ < 6000)
+         fprintf(stderr, "SweetNativeMetal: TILES %ux%u draws %u targets %u load %#x covers %lld/10 -> %s\\n", batch->framebuffer.width,
+                 batch->framebuffer.height, batch->num_draws, batch->framebuffer.nr_cbufs, batch->restore,
+                 best ? (long long)tenths : -1ll, bypass ? "direct" : "tiles");
+   }
+   return bypass;
+}
+
+bool
+fd_autotune_use_bypass(""")
+    s=exact(s,"""   batch->autotune_result->cost = batch->cost;
+""","""   batch->autotune_result->cost = batch->cost;
+   batch->autotune_result->draws = batch->num_draws;
+
+   const int sweet = sweet_use_bypass(batch, history);
+   if (sweet >= 0)
+      return sweet;
+""")
+    p.write_text(s)
+
 def adapt_checks(mesa):
     """SWEET_CHECKS=1: a build that looks for its own mistakes, not one to use every day.
 
@@ -877,6 +992,7 @@ def prepare_mesa(donor,archive):
     adapt_leftovers(mesa)
     adapt_direct_mode(mesa)
     adapt_flag_addresses(mesa)
+    adapt_tile_choice(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
