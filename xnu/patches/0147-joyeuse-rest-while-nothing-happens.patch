@@ -1,0 +1,772 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: everything rests while nothing happens
+
+With the display on and nothing going on the chip stayed at 63 degC, with the display off at 50: all clocks and rails were at their highest for
+good. The cores ran at 1.8 and 2.3 GHz (0.86 and 0.91 V) while the display was on, the GPU at 750 MHz always, with floors for the fastest
+level under its own rail and the memory rail, and the vote for memory bandwidth was the highest there is.
+
+Now a touch, a key or a new picture asks for full speed for a moment. Without that, and with no core busy, the cores go to the fastest clock
+at the lowest voltage (768 and 825 MHz, 0.6 V), the GPU to 267 MHz with both floors back at what the bootloader left, and the memory to
+768 MHz. kern.sweet_rest / sweetrest=N chooses what rests (0 = nothing), kern.sweet_ddr_rest the memory clock, kern.sweet_rest_info counts.
+
+diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
+--- a/bsd/dev/sweet_dark.c
++++ b/bsd/dev/sweet_dark.c
+@@ -39,6 +39,34 @@
+ SYSCTL_INT(_kern, OID_AUTO, sweet_display_dark, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_display_dark, 0,
+     "SWEET: display off, kernel pollers slowed (0200)");
+ 
++/* joyeuse 0147: what may rest while nothing happens (iokit/Kernel/arm/SweetCPU.cpp, sweet_gpu.c) */
++int sweet_rest_mode = 7;
++int sweet_ddr_rest_mhz = 768;
++extern void sweet_boost(uint32_t ms);
++extern uint64_t sweet_rest_count(int which, uint64_t *ms);
++extern uint64_t sweet_gpu_rest_count(uint64_t *ms, uint64_t *ddr_n, uint64_t *ddr_ms, int *die);
++SYSCTL_INT(_kern, OID_AUTO, sweet_rest, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_rest_mode, 0,
++    "what rests while nothing happens: 1 processor, 2 graphics, 4 memory");
++SYSCTL_INT(_kern, OID_AUTO, sweet_ddr_rest, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_ddr_rest_mhz, 0,
++    "memory clock to ask for at rest, MHz");
++
++static int
++sweet_rest_info SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char text[200];
++	uint64_t cpu_ms = 0, gpu_ms = 0, ddr_n = 0, ddr_ms = 0, now_ns;
++	int die = 0;
++	const uint64_t cpu_n = sweet_rest_count(0, &cpu_ms), gpu_n = sweet_gpu_rest_count(&gpu_ms, &ddr_n, &ddr_ms, &die);
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	snprintf(text, sizeof(text), "ms %llu cpu %llu %llu gpu %llu %llu ddr %llu %llu die %d", now_ns / NSEC_PER_MSEC, cpu_ms, cpu_n,
++	    gpu_ms, gpu_n, ddr_ms, ddr_n, die);
++	return sysctl_io_string(req, text, sizeof(text), 0, NULL);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_rest_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sweet_rest_info, "A",
++    "milliseconds and times of rest; chip temperature in 0.1 C");
++
+ void
+ sweet_dark_set(int dark)
+ {
+@@ -63,6 +91,9 @@
+ 	if (sweet_dark_clk) {
+ 		sweet_cpufreq_dark(dark);
+ 	}
++	if (!dark) {
++		sweet_boost(1500);
++	}
+ 	if (dark) {
+ 		sweet_dark_cycles++;
+ 	}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -365,16 +365,49 @@
+ static int sweet_gpu_khz;
+ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_khz, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_gpu_khz, 0, "highest GPU clock in kHz");
+ 
++/*
++ * joyeuse 0147: rest (see iokit/Kernel/arm/SweetCPU.cpp). While no picture is drawn, the GPU goes to its lowest level and the
++ * floors under its rails go back to what the bootloader had left (gfx.lvl off, mx.lvl two steps down); while the processor
++ * rests too, less memory bandwidth is asked for. Up: rails, then clock. Down: clock, then rails.
++ */
++extern int sweet_rest_mode, sweet_ddr_rest_mhz;
++extern int sweet_rest_state(void);
++extern event_t sweet_rest_event(void);
++extern int sweet_native_adreno_pending(void);
++extern int sweet_rpmh_gfx_floor(int high);
++extern int sweet_rpmh_ddr_clock(unsigned mhz);
++int sweet_power_rests;
++static uint64_t sweet_gpu_rest_n, sweet_gpu_rest_ms, sweet_ddr_rest_n, sweet_ddr_rest_ms;
++static int sweet_die_temp;
++uint64_t sweet_gpu_rest_count(uint64_t *ms, uint64_t *ddr_n, uint64_t *ddr_ms, int *die);
++
++uint64_t
++sweet_gpu_rest_count(uint64_t *ms, uint64_t *ddr_n, uint64_t *ddr_ms, int *die)
++{
++	*ms = sweet_gpu_rest_ms;
++	*ddr_n = sweet_ddr_rest_n;
++	*ddr_ms = sweet_ddr_rest_ms;
++	*die = sweet_die_temp;
++	return sweet_gpu_rest_n;
++}
++
++static uint64_t
++sweet_gpu_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
+ static void
+ sweet_gpu_guard_thread(void *arg, wait_result_t result)
+ {
+ 	(void)arg;
+ 	(void)result;
+-	static int chan;
+ 	const struct a618_io gmu_io = {(void *)sweet_gpu_guard_gmu,
+ 	    sweet_adreno_read, sweet_adreno_write, sweet_adreno_delay};
+ 	const unsigned top = a618_gpu_level_count - 1;
+-	unsigned level = top, safe = top, low = 0;
++	unsigned level = top, cap = top, safe = top, low = 0;
+ 	for (unsigned i = 0; i <= top; ++i) {
+ 		if (a618_gpu_levels[i].khz <= 565000u) {
+ 			safe = i;
+@@ -384,51 +417,124 @@
+ 		}
+ 	}
+ 	vm_offset_t tm = ml_io_map(SWEET_GPU_TSENS_PA, 0x4000);
+-	int hottest = -1000;
+-	unsigned changes = 0;
+-	for (unsigned tick = 0;; ++tick) {
+-		const int t = tm ? sweet_gpu_die_temp(tm) : -1000;
+-		if (t > hottest) {
+-			hottest = t;
+-		}
+-		unsigned want = level;
+-		if (t <= -1000) {
+-			want = level > safe ? safe : level;
+-		} else if (t >= 800 && level > low) {
+-			want = level - 1;
+-		} else if (t < 700 && level < top) {
+-			want = level + 1;
++	int hottest = -1000, t = -1000;
++	unsigned changes = 0, looks = 0, failures = 0;
++	bool gmu_gone = false, floor_high = true, floor_known = true;
++	unsigned ddr = 0;                       /* MHz asked for, 0 = all */
++	uint64_t next_look = 0, before = sweet_gpu_ms();
++	for (;;) {
++		const uint64_t now = sweet_gpu_ms();
++		if (level == 0 && !floor_high) {
++			sweet_gpu_rest_ms += now - before;
++		}
++		if (ddr) {
++			sweet_ddr_rest_ms += now - before;
++		}
++		before = now;
++		if (now >= next_look) {
++			t = tm ? sweet_gpu_die_temp(tm) : -1000;
++			sweet_die_temp = t;
++			if (t > hottest) {
++				hottest = t;
++			}
++			if (t <= -1000) {
++				cap = cap > safe ? safe : cap;
++			} else if (t >= 800 && cap > low) {
++				--cap;
++			} else if (t < 700 && cap < top) {
++				++cap;
++			}
++			if (looks++ % 30 == 0) {
++				printf("SWEET GPU: die %d.%d C, hottest %d.%d C, %u kHz\n", t / 10, t < 0 ? 0 : t % 10,
++				    hottest / 10, hottest < 0 ? 0 : hottest % 10, a618_gpu_levels[level].khz);
++				hottest = -1000;
++			}
++			next_look = now + 2000;
++		}
++
++		/* set before asking what may rest: a boost from here on wakes this thread */
++		__atomic_store_n(&sweet_power_rests, 1, __ATOMIC_SEQ_CST);
++		const int state = sweet_rest_state(), mode = sweet_rest_mode;
++		const bool gpu_rests = (mode & 2) && (state & 2) && (level == 0 || !sweet_native_adreno_pending());
++		const unsigned ddr_want = (mode & 4) && state == 3 && sweet_ddr_rest_mhz > 0 ? (unsigned)sweet_ddr_rest_mhz : 0;
++		bool failed = false;
++
++		if (ddr && !ddr_want) {
++			failed |= sweet_rpmh_ddr_clock(0) != 0;
++			ddr = failed ? ddr : 0;
+ 		}
++		unsigned want = gpu_rests ? 0 : cap;
+ 		const int limit = sweet_gpu_khz;
+ 		while (limit > 0 && want > 0 && a618_gpu_levels[want].khz > (uint32_t)limit) {
+ 			--want;
+ 		}
+-		if (want != level) {
++		if (want > 0 && !floor_high) {
++			if (sweet_rpmh_gfx_floor(1)) {
++				failed = true;
++				want = 0;
++			} else {
++				floor_high = true;
++			}
++		}
++		if (want != level && !gmu_gone) {
+ 			const int error = a618_gmu_dcvs(&gmu_io, want + 1);
+-			if (changes++ < 100) {
++			if ((error || (want && level)) && changes++ < 100) {
+ 				printf("SWEET GPU: guard %d.%d C: %u -> %u kHz errno=%d\n", t / 10, t < 0 ? 0 : t % 10,
+ 				    a618_gpu_levels[level].khz, a618_gpu_levels[want].khz, error);
+ 			}
+ 			if (error == ETIMEDOUT) {
+-				printf("SWEET GPU: guard stopped, the GMU did not answer\n");
+-				break;
++				printf("SWEET GPU: guard: the GMU did not answer, the clock stays\n");
++				gmu_gone = true;
+ 			}
+ 			if (!error) {
+ 				level = want;
++			} else {
++				failed = true;
+ 			}
+ 		}
+-		if (tick % 30 == 0) {
+-			printf("SWEET GPU: die %d.%d C, hottest %d.%d C, %u kHz\n", t / 10, t < 0 ? 0 : t % 10,
+-			    hottest / 10, hottest < 0 ? 0 : hottest % 10, a618_gpu_levels[level].khz);
+-			hottest = -1000;
++		if (level == 0 && gpu_rests && floor_high && floor_known && !gmu_gone) {
++			const int error = sweet_rpmh_gfx_floor(0);
++			if (!error) {
++				floor_high = false;
++				if (sweet_gpu_rest_n++ == 0) {
++					printf("SWEET REST: graphics at %u kHz, rails back to the bootloader's level\n", a618_gpu_levels[0].khz);
++				}
++			} else {
++				/* one of the two may be down already: up again before the clock is */
++				floor_high = false;
++				failed = true;
++				if (error == ENXIO) {
++					floor_high = true;
++					floor_known = false;    /* never raised: nothing to lower */
++					failed = false;
++				}
++			}
+ 		}
++		if (ddr_want && ddr != ddr_want) {
++			if (sweet_rpmh_ddr_clock(ddr_want)) {
++				failed = true;
++			} else {
++				sweet_ddr_rest_n += ddr == 0;
++				ddr = ddr_want;
++			}
++		}
++		if (failed && failures++ < 20) {
++			printf("SWEET REST: a change failed (level %u, floor %d, memory %u); again in 200 ms\n", level, floor_high, ddr);
++		}
++
++		/* resting: until a boost, or the next look at the temperature. Otherwise look again soon whether it may rest. */
++		const bool rests = level == 0 && gpu_rests;
++		__atomic_store_n(&sweet_power_rests, rests || ddr ? 1 : 0, __ATOMIC_SEQ_CST);
++		const uint32_t pause_ms = failed ? 200 : rests && ddr ? 2000 : rests ? 250 : 100;
+ 		uint64_t deadline;
+-		clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+-		(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++		clock_interval_to_deadline(pause_ms, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(sweet_rest_event(), THREAD_UNINT, deadline);
++		if (!failed && (rests || ddr) && ((~sweet_rest_state() & 2) || (ddr && sweet_rest_state() != 3))) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			continue;
++		}
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+-	(void)thread_terminate(current_thread());
+-	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+ static void
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -80,6 +80,8 @@
+ static unsigned rh_lock;
+ static bool rh_poisoned;
+ static bool rh_touch_ready; /* protected by rh_lock; ARC reads run after L11C */
++static bool rh_quiet;       /* protected by rh_lock; joyeuse 0147: the votes for rest come too often for the log */
++#define RH_SAY(...) do { if (!rh_quiet) { printf(__VA_ARGS__); } } while (0)
+ 
+ /*
+  * joyeuse: takes the lock; true = still taken after 500 ms. Giving up at once lost the GPU for the whole session when
+@@ -380,7 +382,7 @@
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+ 		uint32_t b = t * RH_TCS_STRIDE;
+ 		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
+-		printf("SWEET RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
++		RH_SAY("SWEET RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
+ 		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
+ 		    enabled, rh_read(rh_tcs, b + RH_WAIT));
+ 		if (enabled & ~((1u << rh_ncpt) - 1u)) {
+@@ -425,7 +427,7 @@
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+-	printf("SWEET RPMH: TCS%u ACTIVE %s %s commands=%u irq-enable=%#x\n",
++	RH_SAY("SWEET RPMH: TCS%u ACTIVE %s %s commands=%u irq-enable=%#x\n",
+ 	    t, response ? "READ" : "WRITE", res, n, irq_en);
+ 	for (unsigned c = 0; c < n; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+@@ -475,12 +477,12 @@
+ 		}
+ 		delay(1);
+ 	}
+-	printf("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x",
++	RH_SAY("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x",
+ 	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL));
+ 	for (unsigned c = 0; c < n; ++c) {
+-		printf(" status%u=%#x", c, status[c]);
++		RH_SAY(" status%u=%#x", c, status[c]);
+ 	}
+-	printf("\n");
++	RH_SAY("\n");
+ 	if (!done) {
+ 		rh_quarantine_source(bit);
+ 		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
+@@ -502,9 +504,9 @@
+ 	rh_poisoned = false;
+ 	if (response) {
+ 		*response = reply;
+-		printf("SWEET RPMH: %s ACTIVE read complete raw=%#x\n", res, reply);
++		RH_SAY("SWEET RPMH: %s ACTIVE read complete raw=%#x\n", res, reply);
+ 	} else {
+-		printf("SWEET RPMH: %s ACTIVE vote complete\n", res);
++		RH_SAY("SWEET RPMH: %s ACTIVE vote complete\n", res);
+ 	}
+ 	return 0;
+ }
+@@ -951,6 +953,9 @@
+  * GPU clock above the bootloader corner first raises both APPS floors so the
+  * rails cannot depend solely on the GMU's own votes. cx.lvl stays untouched.
+  */
++/* joyeuse 0147: the two floors: address, selector found at the first raise, selector raised to. Under rh_lock. */
++static struct { uint32_t addr, low, high; bool known; } rh_floor[2];    /* 0 mx.lvl, 1 gfx.lvl */
++
+ int
+ sweet_rpmh_arc_raise(const char *res, unsigned target_vlvl)
+ {
+@@ -1029,6 +1034,13 @@
+ 	} else {
+ 		printf("SWEET RPMH: ARC %s raise verified selector=%u vlvl=%u\n",
+ 		    res, selector, level[after]);
++		const unsigned which = strcmp(res, "mx.lvl") ? 1 : 0;
++		if (!rh_floor[which].known) {
++			rh_floor[which].addr = found.addr;
++			rh_floor[which].low = before;
++			rh_floor[which].high = selector;
++			rh_floor[which].known = true;
++		}
+ 	}
+ out:
+ 	if (error) {
+@@ -1068,6 +1080,92 @@
+ 	return error;
+ }
+ 
++/*
++ * joyeuse 0147. The votes that may rest, one short transaction each (some 100 us), without lines in the log.
++ *
++ * gfx: 1 = the floors sweet_rpmh_arc_raise() set for the fastest GPU level, 0 = what it found: gfx.lvl off and mx.lvl as the
++ * bootloader left it, with which the GPU came up at its lowest level. Call it with 0 only at that level, and with 1 before
++ * leaving it. ddr: the clock to ask for in MHz, 0 = the vote made at the start (all there is).
++ */
++static uint32_t rh_ddr_full;    /* 0 = no vote was made, so none is changed */
++static struct { uint32_t addr, unit, width; } rh_bw[2];         /* MC0, SH0 */
++int sweet_rpmh_gfx_floor(int high);
++int sweet_rpmh_ddr_clock(unsigned mhz);
++
++int
++sweet_rpmh_gfx_floor(int high)
++{
++	if (rh_busy()) {
++		return EBUSY;
++	}
++	int error = ENXIO;
++	if (!rh_poisoned && rh_floor[0].known && rh_floor[1].known) {
++		const uint32_t offset = 0;
++		error = 0;
++		rh_quiet = true;
++		for (unsigned i = 0; !error && i < 2; ++i) {
++			const unsigned f = high ? i : 1 - i;    /* the memory rail first up and last down */
++			const uint32_t value = high ? rh_floor[f].high : rh_floor[f].low;
++			error = rh_send_cmds(f ? "gfx.lvl" : "mx.lvl", rh_floor[f].addr, 3u, &offset, &value, 1, RH_ARC_TIMEOUT_US, NULL);
++		}
++		rh_quiet = false;
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
++int
++sweet_rpmh_ddr_clock(unsigned mhz)
++{
++	static const char *const name[2] = {"MC0", "SH0"};
++	static const unsigned bus[2] = {4, 16};         /* bytes per clock and channel; 2 channels each (Linux sm7150 icc) */
++	static unsigned told;
++
++	if (rh_busy()) {
++		return EBUSY;
++	}
++	int error = rh_poisoned || !rh_ddr_full ? ENXIO : 0;
++	for (unsigned i = 0; !error && i < 2; ++i) {
++		if (rh_bw[i].addr) {
++			continue;
++		}
++		struct rh_res found = {0};
++		error = rh_lookup(name[i], RH_BCM, &found);
++		if (!error && found.aux_len >= 8) {
++			rh_bw[i].unit = rh_read(rh_db, found.aux);
++			rh_bw[i].width = rh_db16(found.aux + 4);
++			printf("SWEET REST: %s counts in units of %u, width %u\n", name[i], rh_bw[i].unit, rh_bw[i].width);
++		}
++		if (!error && (!rh_bw[i].unit || !rh_bw[i].width)) {
++			error = ERANGE;
++		}
++		if (!error) {
++			rh_bw[i].addr = found.addr;
++		}
++	}
++	rh_quiet = true;
++	for (unsigned i = 0; !error && i < 2; ++i) {
++		uint32_t x = rh_ddr_full, y = rh_ddr_full;
++		if (mhz) {
++			/* as Linux: peak = bandwidth of one channel, average here a third of all; both in the resource's units */
++			const uint64_t kbps = (uint64_t)mhz * 1000 * 4;
++			const uint64_t peak = kbps * rh_bw[i].width / bus[i] * 1000 / rh_bw[i].unit;
++			const uint64_t average = kbps * 2 / 3 * rh_bw[i].width / (bus[i] * 2) * 1000 / rh_bw[i].unit;
++			y = peak < 1 ? 1 : peak > rh_ddr_full ? rh_ddr_full : (uint32_t)peak;
++			x = average < 1 ? 1 : average > rh_ddr_full ? rh_ddr_full : (uint32_t)average;
++		}
++		const uint32_t offset = 0, value = 1u << 30 | 1u << 29 | x << 14 | y;
++		error = rh_send_cmds(name[i], rh_bw[i].addr, 3u, &offset, &value, 1, RH_TIMEOUT_US, NULL);
++		if (told < 8) {
++			told++;
++			printf("SWEET REST: %s asks for %u MHz: average %u, peak %u -> %d\n", name[i], mhz, x, y, error);
++		}
++	}
++	rh_quiet = false;
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
+ void sweet_rpmh_ddr_raise(void);
+ void
+ sweet_rpmh_ddr_raise(void)
+@@ -1082,6 +1180,9 @@
+ 	const int mc0 = rh_bcm_vote("MC0", vote, vote);
+ 	const int sh0 = rh_bcm_vote("SH0", vote, vote);
+ 	const int acv = rh_bcm_vote("ACV", 0, 8);
++	if (!mc0 && !sh0) {
++		rh_ddr_full = vote;
++	}
+ 	printf("SWEET DDR: memory bandwidth vote %u: MC0 %d, SH0 %d, ACV %d\n", vote, mc0, sh0, acv);
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -32,6 +32,7 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void sweet_boost(uint32_t ms);       /* SweetCPU.cpp: clocks up for a while */
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -549,6 +550,7 @@
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+ 	};
+ 
++	sweet_boost(1000);
+ 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
+ 		gSweetButtons->key(usages[key], down != 0);
+ 	}
+@@ -557,6 +559,7 @@
+ extern "C" void
+ sweet_hid_touch(int finger, int down, int x, int y)
+ {
++	sweet_boost(1000);
+ 	if (gSweetTouch) {
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -166,7 +166,7 @@
+  */
+ static struct {
+ 	volatile uint32_t *osm;
+-	unsigned bright_row, dark_row, warm_row;
++	unsigned bright_row, dark_row, warm_row, rest_row;
+ 	uint32_t bright_khz, dark_khz, warm_khz;
+ 	bool ready;
+ } sweet_dark_dom[3];
+@@ -175,6 +175,27 @@
+ static const uint32_t sweet_warm_target_khz[3] = {1324800u, 1555200u, 1132800u};
+ static int sweet_clock_dark, sweet_clock_heat;
+ 
++/*
++ * joyeuse 0147: rest. The clocks were at their highest whenever the display was on, with 0.91 V and 0.86 V on cores that wait
++ * most of the time; graphics, memory and their rails stayed at their highest for good (bsd/dev/sweet_gpu.c). Now everything rests
++ * while nothing happens: no touch, key or new picture (sweet_boost) for a moment, and no core busy. The rest row is the fastest
++ * one that still runs at the lowest voltage. A boost takes effect at once, load within 20 ms.
++ * kern.sweet_rest / boot-arg sweetrest: 1 processor, 2 graphics, 4 memory, 7 (default) all, 0 = as before.
++ */
++extern "C" {
++extern struct sweet_core_wait { volatile uint64_t since, total; } __attribute__((aligned(64))) sweet_core_wait[8];
++extern int sweet_rest_mode;                     /* bsd/dev/sweet_dark.c */
++extern int sweet_display_dark;
++extern int sweet_power_rests;                   /* bsd/dev/sweet_gpu.c: graphics or memory rest */
++void sweet_boost(uint32_t ms);
++int sweet_rest_state(void);
++uint64_t sweet_rest_count(int which, uint64_t *ms);
++}
++static uint64_t sweet_boost_until;              /* mach time */
++static int sweet_cpu_rests;                     /* 1 = the rest rows are chosen */
++static uint64_t sweet_cpu_rest_n, sweet_cpu_rest_ticks;
++static char sweet_governor_event;
++
+ extern "C" void sweet_cpufreq_dark(int dark);
+ extern "C" void sweet_cpufreq_heat(int level);
+ 
+@@ -189,8 +210,12 @@
+ 		if (!sweet_dark_dom[d].ready) {
+ 			continue;
+ 		}
+-		sweet_dark_dom[d].osm[SWEET_OSM_PERF_STATE / 4] = (dark || heat > 1) ? sweet_dark_dom[d].dark_row :
++		unsigned row = (dark || heat > 1) ? sweet_dark_dom[d].dark_row :
+ 		    heat ? sweet_dark_dom[d].warm_row : sweet_dark_dom[d].bright_row;
++		if (__atomic_load_n(&sweet_cpu_rests, __ATOMIC_SEQ_CST) && row > sweet_dark_dom[d].rest_row) {
++			row = sweet_dark_dom[d].rest_row;
++		}
++		sweet_dark_dom[d].osm[SWEET_OSM_PERF_STATE / 4] = row;
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
+ }
+@@ -224,6 +249,114 @@
+ 	}
+ }
+ 
++/* Full speed for the next ms milliseconds. Any thread; also called very often, so cheap when nothing changes. */
++void
++sweet_boost(uint32_t ms)
++{
++	uint64_t ticks;
++
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &ticks);
++	const uint64_t until = mach_absolute_time() + ticks;
++	uint64_t old = __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST);
++	while (old < until && !__atomic_compare_exchange_n(&sweet_boost_until, &old, until, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++	}
++	if (__atomic_exchange_n(&sweet_cpu_rests, 0, __ATOMIC_SEQ_CST)) {
++		sweet_cpufreq_apply();
++	}
++	if (__atomic_load_n(&sweet_power_rests, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&sweet_boost_until);     /* graphics and memory: bsd/dev/sweet_gpu.c */
++	}
++}
++
++/* What may rest now: 1 the memory (the processor rests), 2 graphics (no boost). */
++int
++sweet_rest_state(void)
++{
++	return (__atomic_load_n(&sweet_cpu_rests, __ATOMIC_SEQ_CST) ? 1 : 0) |
++	       (mach_absolute_time() >= __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST) ? 2 : 0);
++}
++
++/* How often and how long the processor has rested. */
++uint64_t
++sweet_rest_count(int which __unused, uint64_t *ms)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(sweet_cpu_rest_ticks, &ns);
++	*ms = ns / NSEC_PER_MSEC;
++	return sweet_cpu_rest_n;
++}
++
++extern "C" event_t sweet_rest_event(void);
++event_t
++sweet_rest_event(void)
++{
++	return (event_t)&sweet_boost_until;
++}
++
++/* Every 20 ms (50 ms with the display off): how busy was the busiest core since the last look? */
++static void
++sweet_governor(void *arg __unused, wait_result_t result __unused)
++{
++	uint64_t seen[8] = {0}, last = mach_absolute_time();
++	unsigned calm = 0;
++
++	for (;;) {
++		const bool dark = __atomic_load_n(&sweet_display_dark, __ATOMIC_RELAXED) != 0;
++		uint64_t deadline;
++		clock_interval_to_deadline(dark ? 50 : 20, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline((event_t)&sweet_governor_event, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++
++		const uint64_t now = mach_absolute_time(), span = now - last;
++		uint64_t least = span;
++		for (unsigned i = 0; i < 8; i++) {
++			uint64_t since, total;
++			do {
++				since = sweet_core_wait[i].since;
++				total = sweet_core_wait[i].total;
++			} while (since != sweet_core_wait[i].since);    /* it woke up in between */
++			if (since && since < now) {
++				total += now - since;
++			}
++			/* a core that never started has waited all the time */
++			const uint64_t waited = total ? (total > seen[i] ? total - seen[i] : 0) : span;
++			seen[i] = total;
++			if (waited < least) {
++				least = waited;
++			}
++		}
++		last = now;
++		const unsigned busy = span ? (unsigned)((span - least) * 100 / span) : 0;
++		const bool boosted = now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST);
++		const bool rests = __atomic_load_n(&sweet_cpu_rests, __ATOMIC_SEQ_CST) != 0;
++
++		if (rests) {
++			sweet_cpu_rest_ticks += span;
++		}
++		if (!(sweet_rest_mode & 1) || boosted || busy >= 65) {
++			calm = 0;
++			if (rests) {
++				__atomic_store_n(&sweet_cpu_rests, 0, __ATOMIC_SEQ_CST);
++				thread_wakeup((event_t)&sweet_boost_until);
++			}
++		} else if (!rests) {
++			/* full speed is 2.4 to 2.8 times as fast: 22 % there would be 60 % here */
++			calm = busy <= 22 ? calm + 1 : 0;
++			if (calm >= 5) {
++				calm = 0;
++				sweet_cpu_rest_n++;
++				__atomic_store_n(&sweet_cpu_rests, 1, __ATOMIC_SEQ_CST);
++				if (now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST)) {
++					__atomic_store_n(&sweet_cpu_rests, 0, __ATOMIC_SEQ_CST);
++				}
++			}
++		}
++		/* also puts right what two writers at the same time may have left */
++		sweet_cpufreq_apply();
++	}
++}
++
+ /* 64 dependent adds per iteration: one per cycle on both A55 and A76. */
+ static uint64_t
+ sweet_cpu_measure_khz(void)
+@@ -328,6 +461,16 @@
+ 			}
+ 			sweet_dark_dom[domain].warm_row = warm;
+ 			sweet_dark_dom[domain].warm_khz = khz[warm];
++			unsigned rest = 0;
++			const uint32_t lowest = osm[SWEET_OSM_VOLT_LUT / 4] & 0xfff;
++			for (unsigned i = 1; i < rows; i++) {
++				const uint32_t cores = (osm[(SWEET_OSM_FREQ_LUT + i * SWEET_OSM_LUT_ROW) / 4] >> 16) & 7;
++				if (cores != 1 && (osm[(SWEET_OSM_VOLT_LUT + i * SWEET_OSM_LUT_ROW) / 4] & 0xfff) <= lowest && khz[i] > khz[rest]) {
++					rest = i;
++				}
++			}
++			sweet_dark_dom[domain].rest_row = rest;
++			IOLog("SWEET REST: domain %u rests in row %u = %u kHz, %u mV\n", domain, rest, khz[rest], lowest);
+ 			sweet_dark_dom[domain].ready = true;
+ 			IOLog("SWEET CPUFREQ: domain %u dark row %u = %u kHz (bright row %u)\n", domain, dark, khz[dark], best);
+ 		}
+@@ -348,6 +491,12 @@
+ 	int l3 = 1;
+ 	PE_parse_boot_argn("sweetl3", &l3, sizeof(l3));
+ 	sweet_cpufreq_domain(topology, 2, 0x18321000ULL, 0, l3 ? mode : 0);
++	(void)PE_parse_boot_argn("sweetrest", &sweet_rest_mode, sizeof(sweet_rest_mode));
++	thread_t governor;
++	if (mode == 1 && sweet_dark_dom[0].ready && sweet_dark_dom[1].ready &&
++	    kernel_thread_start(sweet_governor, NULL, &governor) == KERN_SUCCESS) {
++		thread_deallocate(governor);
++	}
+ }
+ 
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -113,6 +113,7 @@
+ extern "C" int sweet_display_dark;
+ extern "C" const uint32_t sweet_dark_fb_ms, sweet_dark_fb_after_ms;
+ extern "C" void sweet_dark_set(int dark);
++extern "C" void sweet_boost(uint32_t ms);               /* SweetCPU.cpp */
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+ /*
+  * The iOS userland only has status bar / layout data for real iPhone
+@@ -2161,6 +2162,7 @@
+ 			break;
+ 		}
+ 		memcpy(rec, args->structureInput, sizeof(rec));
++		sweet_boost(300);
+ 		fFB->swap(rec);
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -124,6 +124,7 @@
+ // Release/acquire publishes the completed backend to the framebuffer workloop.
+ static bool presentation_ready=false;
+ char last_submitter[32];   // process of the newest successful submit (diagnostics)
++extern "C" void sweet_boost(uint32_t ms);   // SweetCPU.cpp: clocks up for a while
+ void blame(uint32_t queue);
+ extern "C" void sweet_native_adreno_where(uint64_t *base,uint32_t *left);   // SweetNativeAdreno.cpp: IB1, IB2
+ /* The commands the CP had read last before it stopped, of the first few hangs: which draw it was. The registers give the start of each
+@@ -311,6 +312,16 @@
+   sweet_nap_us(100);
+  }
+ }
++/* joyeuse 0147: is the GPU still at work? Asked before its clock goes down; somebody holding the lock counts as work. */
++extern "C" int sweet_native_adreno_pending(void)
++{
++ if(!__atomic_load_n(&presentation_ready,__ATOMIC_ACQUIRE) || !backend.ring)return 0;
++ if(!IOLockTryLock(backend.lock))return 1;
++ const uint32_t newest=healthy()?backend.ring->lastSubmitted():0;
++ const bool busy=newest && backend.submit->observeFence(newest,&backend.clock,0)==kIOReturnTimeout;
++ IOLockUnlock(backend.lock);
++ return busy;
++}
+ /* Newest fence handed out (0 before publication); read without the lock:
+  * a monotonic counter, used only to pick a wait target. */
+ extern "C" uint32_t sweet_native_adreno_last_fence(void)
+@@ -786,7 +797,7 @@
+     (unsigned long)backend.vm->spanCapacity(),backend.clock.now_us(backend.clock.cookie)-began,result);
+  }
+  if((selector==NativeAdrenoMethodSubmit || selector==NativeAdrenoMethodSubmitResources) && !result)
+-  proc_selfname(last_submitter,sizeof last_submitter);
++  {proc_selfname(last_submitter,sizeof last_submitter);sweet_boost(300);}
+  if(selector==NativeAdrenoMethodSubmit) {
+   // Window of 120 legacy submits: kernel time per call and jobs still in
+   // flight after it, i.e. whether the CPU actually ran ahead of the GPU.
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -477,6 +477,14 @@
+ 	return ipending || (nirqc != irqc);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* joyeuse 0147: how long each core has waited (iokit/Kernel/arm/SweetCPU.cpp chooses the clocks by it). Written by the core itself. */
++struct sweet_core_wait {
++	volatile uint64_t since, total;
++} __attribute__((aligned(64)));
++struct sweet_core_wait sweet_core_wait[8];
++#endif
++
+ /*
+  *	Routine:	cpu_idle
+  *	Function:
+@@ -589,12 +597,21 @@
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+ 		typhoon_prepare_for_wfi();
+ #endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		struct sweet_core_wait *const core_wait = &sweet_core_wait[cpu_data_ptr->cpu_id & 7];
++		const uint64_t wait_began = mach_absolute_time();
++		core_wait->since = wait_began;
++#endif
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		core_wait->since = 0;
++		core_wait->total += mach_absolute_time() - wait_began;
++#endif
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
