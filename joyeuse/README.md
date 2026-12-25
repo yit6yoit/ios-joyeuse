@@ -8,15 +8,15 @@ It is built on the community ports [olaffx/ios-miatoll](https://github.com/olaff
 xolizervlad-ctrl/ios16-joyeuse; our own changes (kernel patches 0101 and up, services, tools) are in `port/`,
 branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
 
-## What works (23 December 2026)
+## What works (25 December 2026)
 
 | Works | Not yet |
 | --- | --- |
-| Graphics on the phone's GPU: lists 57 fps, Notification Centre 50, Control Centre 45 | Calls, SMS, mobile data (the modem starts, iOS has no phone service) |
+| Graphics on the phone's GPU, pictures a second: home pages 57, Notification Centre 48, Control Centre 46, Today view 48, Settings 54 | Calls, SMS, mobile data (the modem starts, iOS has no phone service) |
 | Touch, gestures, buttons, screenshots, rotation, haptics, brightness, auto-lock | Camera, flashlight, Face ID, fingerprint, GPS, NFC |
 | Wi-Fi with internet: joins by itself, about 90 Mbit/s down and 49 up (802.11n, 2.4 GHz); Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
 | Speaker, sound engine, motion sensors | Headphones, microphone: untested |
-| Battery level, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
+| Battery level (from the measured cell voltage; 1.3 points off on average over recorded runs), screen really dark when off, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
 | About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store opens; installing apps and Apple ID: untested |
 | Video, H.264 and HEVC at full speed; Safari with fast JavaScript, video and WebGL 1 and 2, scrolling at 48-59 fps | Siri: blank |
 | 3D: shaders compiled while a program runs, SceneKit, SpriteKit, Core Image; Maps (about 23 pictures a second while dragged) | Programs that need more than some 200 MB of graphics memory |
@@ -68,6 +68,9 @@ python3 scripts/backup-ios.py
 scripts/usb.py screen a.png                            # picture of the screen; also tap, swipe, key, put, get
 scripts/ios-ssh.sh                                     # shell on the phone
 ```
+
+**"The system has been destroyed" on a black screen:** the bootloader says that after some restarts. Nothing is lost: Power + Volume Down, then
+`fastboot reboot bootloader` once (`scripts/phone.sh boot` does it by itself).
 
 **Black screen or hang:** hold Power + Volume Down, boot recovery, run `scripts/phone.sh log boot.txt`.
 Then try `scripts/build-boot.sh 1` for a single-core image.

@@ -32,7 +32,15 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0127 | Room for 512 frames on the way to `wland` (was 64): an upload's bursts were lost at 802.11n/ac speed |
 | 0128 | USB comes back after the cable was out. Not proven yet |
 | 0129 | The GPU for programs of their own (up to then only the display service used it), some 200 MB of memory each |
-| 0130 | A GPU that hangs is restarted (proven with a real hang: 0.6 ms, everything carried on) |
+| 0130, 0136, 0140 | A GPU that hangs is restarted (proven with a real hang: 0.6 ms, everything carried on), page flips come back after it, and only 100 restarts in a row end the session |
+| 0131 | Shuts down when the battery is empty |
+| 0132, 0135, 0137 | Reports of bad GPU accesses with the owner of the address; clock limit; settings readable over USB (`usb.py sysctl`) |
+| 0133 | The backlight driver goes off with the screen |
+| 0134, 0139 | Battery level, see below |
+| 0138 | Graphics memory stays write-combined |
+| 0142 | No dark-tone pass (made for the iPhone's OLED screen). `sweetluma=1` leaves it on |
+| 0143 | Goes on after half of an Objective-C method cache entry was read (see "Programs that end at random") |
+| 0144 | The GPU is restarted only when it needs it, and up to 4 times if a restart fails (see "Restarts of the GPU") |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -57,8 +65,9 @@ code and was seen in scans, but the router was too far away for it to be chosen,
 the fast rates goes wrong, the next one falls back to 802.11g by itself (`/var/local/wlan-ht.trying`).
 
 **3D graphics, 2026-12-23.** The graphics plug-in (`userspace/native-metal`) takes shaders as text, through iOS's own compiler, and
-says it is GPU family Apple 3, which WebKit asks for. Our test page: WebGL 14 of 15 in the last run (copying a 2D
-canvas into WebGL came out empty once, 15 of 15 before; still to be looked into), WebGL 2 21 of 21. What was in the way,
+says it is GPU family Apple 3, which WebKit asks for. Our test page: WebGL 15 of 15, WebGL 2 21 of 21, in
+8 of 8 loads with r7m on 25 December and without a crash in WebKit (copying a 2D canvas into WebGL used to come out empty in 2 of 3 loads); its scene of 301 draws at
+1125 x 1125 runs at 33 to 34 pictures a second (21 to 33 on 23 December). What was in the way,
 for the next time a picture stays empty:
 
 - *Shader outputs:* one that is switched off by a function constant must not be written at all, and the position has to be the
@@ -70,6 +79,59 @@ for the next time a picture stays empty:
 - *Measuring:* `MESA_GPU_TRACES=print` and `MESA_GPU_TRACEFILE=FILE` in `/var/local/sweet-native-env` time every GPU step.
   With the screen off the phone is much slower: wake it first.
 
+**Battery level, 2026-12-25.** The level counted current and drifted by up to 24 points. Now it comes from the cell's voltage and a model of the cell
+(100 mOhm, a second part of 40 mOhm that follows in 120 s), and is corrected all the time. Replayed over recorded runs: 1.3 points off on average, 8.4 at worst (before: 6.4 and 23.8).
+Not tested on the phone: below 20 %.
+
+**Black squares, black corners and flicker, 2026-12-25.** Five causes found and fixed:
+- *New buffers were replaced (the main one):* Core Animation lets the GPU use memory of its own and frees that memory when the picture is gone. The driver
+  then "gave it back", that is, it put ordinary memory at the address (up to r7f at once, while another thread was freeing it; r7g to r7k a tenth of a
+  second later, which made this more frequent). It recognised its own pages by the memory object only, but all graphics memory the kernel has set aside is
+  one object. If a new buffer had got the address meanwhile, that one was replaced: the driver wrote its commands, programs and descriptions into ordinary
+  memory, and the GPU went on reading what the buffer had held in an earlier life, for as long as it lived. Now the exact bytes are compared
+  (`patches/give-back.patch`). Test `reuse`: with r7k the GPU did not see what was written to 8 of 10 buffers.
+- *Cacheable graphics memory:* a buffer outside the kernel's own pool became cacheable when a program mapped it (driver, 0138).
+- *Lost jobs:* drawing jobs the kernel had no room for were given up after 100 ms (driver: tried again until there is room).
+- *Inherited texture addresses:* a job started with the registers of the job before it, often another program's. In 37 % of the jobs they said where that one's
+  texture descriptions lay; the GPU fetched them again from there, and by then something else was in that memory: bad accesses, hangs (driver r7f).
+- *Reads of a picture under construction* did not wait for the drawing before them (driver).
+
+How the main cause was found, for the next time the GPU "reads old data": `SWEET_DESC=64` in `sweet-native-env` makes the GPU copy the description of each pass's canvas
+as it finds it, and the driver compares (`SEEN` in the log; 192 = with planted errors, to see that the check works). It always found the *same* old
+value while the driver wrote new ones, so this was no cache: the driver was writing somewhere else. Before (r7k): in 3 of 4
+starts of the display server up to 5 % of the descriptions were wrong, and in 2 of them black corners appeared in 2 of 10 pictures. After (r7l): 10 starts,
+455,760 descriptions compared, none wrong, no hole in 100 pictures.
+Load (`both.sh`: the display server without program cache, a second drawing program beside it, a minute a run): with the drivers of that
+morning (r7b to r7f, partly with other switches) the GPU hung in 6 of 12 runs; repeated with r7f there were faults in 2 of 5, with r7m in 0 of 10 (6,201 pictures compared, none wrong). r7k, which still had the main fault, came through 4 runs as well, so
+this load alone does not show which of the changes ended the hangs. Ordinary use with r7m and kernel r36: 72 apps opened, scrolled and closed in 10 minutes
+without a restart of the display server: no crash, no GPU error, 1,300 to 1,450 graphics objects throughout, no hole in 10 pictures afterwards. All 68 graphics tests pass.
+Ruled out as the cause of the black corners, no need to try again: more waits and flushes before canvas reads, the program cache and the compiler, the order in which
+description caches are emptied, memory used again while a job still runs, the amount of graphics memory.
+Known weaknesses: between the last look at an address and giving the memory back lie some microseconds in which another thread could take the address. And a
+program may have 4,096 graphics objects (the display server uses about 1,500 under load): if the kernel refuses one, Mesa does not check for it and the program
+ends (`fd6_build_bindless_state`; seen with r7j only, an experiment that never gave objects back).
+
+**Restarts of the GPU, 2026-12-25.** After a bad access the memory unit keeps one more bit, "several of them" (`CB0_FSR=0x80000400`). The kernel took it
+for a new error and restarted a GPU that was fine, 10 or 11 times in the logs. Two of about 494 restarts failed, both right after this, and a failed restart
+ends in a kernel panic and fastboot. Kernel patch 0144 clears the bit like the others, tries a restart up to 4 times and logs the last error it saw.
+
+**Programs that end at random, 2026-12-25.** 8 of 291 crash reports (SpringBoard, Files, Fitness, `mediaserverd`...) are a jump to an
+Objective-C class: `objc_msgSend` reads {function, name} with one `LDP` and counts on both halves being of the same write. Cortex-A55 and A76
+have no FEAT_LSE2 and may read them apart: name there, function still 0. Kernel patch 0143 reads the pair again and goes on. Test `half-read`: about
+2 % of the pairs are read in halves when another core writes them all the time, and the test program survives it.
+Another 9 or 10 were Safari's graphics process: the driver gave borrowed memory back in pieces while Core Animation was freeing it in another thread
+(`patches/give-back.patch`: later, whole, and only where our pages still lie). Test `freed`: the old driver is killed, the new one passes.
+The display server's own four crashes were an unhandled lost GPU connection; none since driver r5l. The rest of the reports is not examined.
+
+**Speed of the display server, 2026-12-25.** What a picture costs is mostly layers over the whole screen, 0.5 to 1 ms each.
+- *Hidden layers:* under the wallpaper iOS paints 4 to 7 plain layers nobody sees. A draw that a later opaque rectangle covers is now left out
+  (`driver/sweet_hidden.h`, `SWEET_HIDDEN=0` turns it off). Test `hidden`: 550 random scenes drawn both ways, no byte differs.
+- *Measured and dropped:* 64 KB page groups (no difference), a compressed screen buffer (10 to 25 % of a layer at best), tiles instead of direct drawing (Settings list 50 to 38),
+  waiting for a picture inside the kernel instead of asking every 2 ms (no difference in pictures a second, no processor time saved: off, `SWEET_POLL=0` turns it on).
+- *Left:* one wallpaper picture lies in plain rows and costs 2 ms. The default wallpaper costs about 8 ms a picture, a plain photo would cost about 1.
+- *Measuring:* the kernel's 10 s windows must lie inside the movement, and fast swipes get lost: the test then ends in the Today view, which is much more
+  expensive than a home page. Check the page at the end. `echo hidden=0 > /var/local/sweet-native-live` switches a running program.
+
 All programs share the GPU's address space: a hostile native app could in theory read other programs' pictures. WebGL pages cannot
 form such addresses.
 
@@ -80,7 +142,6 @@ form such addresses.
 | Install an app from the App Store, Apple ID | You: your Apple account, Apple's terms |
 | Headphones, turning the phone, proximity | You: hands |
 | Start without a PC: `scripts/boot-partition.sh install IMAGE` | Your decision: it writes the `boot` partition |
-| More speed: compressed (UBWC) screen buffers | Work in the kernel's display driver and the graphics plug-in |
 | Big games: more graphics memory for one program, smoothing resolved inside the tiles | Kernel patch 0129 (address window) and the graphics plug-in |
 | Camera, calls, Face ID | Not planned: no driver or no matching hardware |
 
