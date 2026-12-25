@@ -29,6 +29,7 @@ namespace {
 constexpr unsigned MaxBO = 4096;
 constexpr uint64_t HostPage = 16384, GuardBytes = HostPage;
 constexpr uint64_t WaitNS = 5000000000ull;
+constexpr uint64_t BusyNS = 20000000000ull;   // see submit()
 struct Buffer {
     uint64_t kernel = 0, iova = 0, size = 0, cpu = 0, last = 0;
     IOSurfaceRef surface = nullptr;
@@ -142,7 +143,8 @@ int error(kern_return_t r) {
     case kIOReturnNoResources: return ENOSPC;
     case kIOReturnBadArgument: return EINVAL;
     case kIOReturnTimeout: return ETIMEDOUT;
-    case kIOReturnBusy: case kIOReturnNotReady: return EBUSY;
+    case kIOReturnBusy: return EBUSY;
+    case kIOReturnNotReady: return ENXIO;   // the GPU is gone for this program; asking again does not help
     case kIOReturnNotFound: return ENOENT;
     case kIOReturnUnsupported: return ENOTSUP;
     case kIOReturnNotPermitted: return EACCES;
@@ -749,24 +751,24 @@ int submit(drm_msm_gem_submit *s) {
         std::copy_n(ibs.data()+at,req->commands.buffer_count,req->commands.buffers);
         NativeAdrenoAbiSubmitReply reply{};
         e=call(NativeAdrenoMethodSubmitResources,req,sizeof *req,&reply,sizeof reply);
-        // Kernel job slots are full: retire the oldest outstanding job, not
-        // the whole queue, so asynchronous commits keep the GPU fed.
-        // 26bB: 10 backboardd command buffers per boot failed with EBUSY (lost frames): the slots were held by
-        // another client's jobs (extra Metal slots: SpringBoard, PosterBoard), so there was no own fence to
-        // wait for and the loop gave up at once. Without an own fence it now backs off 500 us and retries,
-        // up to 200 times (100 ms), before the command buffer fails.
-        for(unsigned tries=0,foreign=0;e==EBUSY && tries<8 && foreign<200;) {
+        // The kernel has no room for another job: this program has its share waiting, or other programs hold every slot. Retire the
+        // oldest own job (not the whole queue, so that asynchronous commits keep the GPU fed), or let the others get on, and ask
+        // again. A submission given up is a hole: its passes are never drawn, and whatever reads them shows what was there before
+        // (a neighbour's label, an empty place). This gave up after 8 rounds or 100 ms, which a busy compositor exceeds. Now only when
+        // no job has ended for BusyNS, which the kernel's own watch over a hung GPU does not let happen.
+        uint64_t since=clock_ns(),seen=state.completed;
+        while(e==EBUSY && clock_ns()-since<BusyNS) {
             uint64_t oldest=0;
             for(auto &f:state.fences)if(f.kernel>state.completed && (!oldest || f.kernel<oldest))oldest=f.kernel;
             if(!oldest && last>state.completed)oldest=last;
-            if(!oldest) {
-                ++foreign;++state.busy_backoffs;usleep(500);
-                e=call(NativeAdrenoMethodSubmitResources,req,sizeof *req,&reply,sizeof reply);
-                continue;
+            if(oldest) {
+                const int late=wait(oldest,WaitNS);
+                if(late && late!=ETIMEDOUT) {e=late;break;}
+            } else {
+                ++state.busy_backoffs;usleep(500);
             }
-            ++tries;
-            e=wait(oldest,WaitNS);
-            if(!e)e=call(NativeAdrenoMethodSubmitResources,req,sizeof *req,&reply,sizeof reply);
+            if(state.completed!=seen) {seen=state.completed;since=clock_ns();}
+            e=call(NativeAdrenoMethodSubmitResources,req,sizeof *req,&reply,sizeof reply);
         }
         if(!e && !reply.fence)e=EPROTO;
         if(!e) {
