@@ -175,13 +175,15 @@ A touch, a key, four pictures within 200 ms, a GPU that stays busy, a busy core 
 
 | | Before (r39) | After (r42) |
 | --- | --- | --- |
-| Home screen, nothing touched: chip | 62-64 °C | 45-46 °C |
-| the same, battery (same minute, `kern.sweet_rest` 0 / 7) | -331 mA | -153 to -163 mA |
-| Screen off: chip | 45-50 °C | 39-43 °C, still falling after 10 minutes |
+| Screen on, nothing touched: chip | 50 °C (picture still) | 44-46 °C (clock hand moving) |
+| Home screen, battery (r41, same minutes, `kern.sweet_rest` 0 / 7) | -331 mA | -153 to -163 mA |
+| Screen off for a while: chip | 44.6 °C, no longer falling | 39 °C (r40, after 15 minutes) |
 | the same, battery | +110 to +125 mA | +190 to +230 mA |
 | Pictures during the same 8 page swipes | 782 | 784 |
 | Download, average of 5 to 6 rounds | 56 Mbit/s | 64 Mbit/s |
 
+An animated page in Safari (35 pictures a second) took the chip to 62-64 °C on r39; that is work, not rest, and 0147 does not change it. One of our 3D test pages was
+probably left open there that afternoon; all of them are closed now.
 (Currents depend on the brightness and on how full the battery is; compare only values of the same minutes.) WebGL page 36 of 36, 32 pictures a second, no restart of the GPU.
 Memory at 300 MHz instead of 768 saves nothing that can be measured.
 
