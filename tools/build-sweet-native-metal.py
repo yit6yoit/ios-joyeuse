@@ -643,7 +643,7 @@ sweet_direct(unsigned point)
    static int old = -1;
    if (old < 0) {
       const char *e = getenv("SWEET_OLD_DIRECT");
-      old = e ? atoi(e) & 63 : 0;
+      old = e ? atoi(e) : 0;
    }
    return !(old & point);
 }
@@ -1049,6 +1049,28 @@ sweet_peek(struct fd_ringbuffer *ring, struct fd_screen *screen)
 }
 
 """+s[at:]
+    p.write_text(s)
+
+def adapt_absent_targets(mesa):
+    # A pass sets the registers of the colour targets it has. Those of the others kept what an earlier pass had put there: the address of
+    # an image that may be long gone, its layout, and that it is compressed. Nothing of that now (the addresses of the
+    # flags have been cleared for every pass before). SWEET_OLD_DIRECT with 128 in the sum = the old way.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc';s=p.read_text()
+    s=exact(s,"""   for (i = 0; i < pfb->nr_cbufs; i++) {
+      enum a3xx_color_swap swap = WZYX;
+""","""   if (CHIP == A6XX && sweet_direct(128)) {
+      for (i = 0; i < 8; i++) {
+         if (i < pfb->nr_cbufs && pfb->cbufs[i])
+            continue;
+         OUT_REG(ring, RB_MRT_BUF_INFO(CHIP, i), A6XX_RB_MRT_PITCH(i, 0), A6XX_RB_MRT_ARRAY_PITCH(i, 0), A6XX_RB_MRT_BASE(i, .qword = 0),
+                 A6XX_RB_MRT_BASE_GMEM(i, 0));
+         OUT_REG(ring, A6XX_SP_FS_MRT_REG(i));
+      }
+   }
+
+   for (i = 0; i < pfb->nr_cbufs; i++) {
+      enum a3xx_color_swap swap = WZYX;
+""")
     p.write_text(s)
 
 def adapt_history(mesa):
@@ -1557,6 +1579,7 @@ def prepare_mesa(donor,archive):
     adapt_chip_faults(mesa)
     adapt_draw_wait(mesa)
     adapt_unset_addresses(mesa)
+    adapt_absent_targets(mesa)
     adapt_history(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
