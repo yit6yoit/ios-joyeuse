@@ -357,6 +357,100 @@ def adapt_fb_read_wait(mesa):
    }
 """))
 
+def adapt_canvas_layer(mesa):
+    # A shader that reads the colour target under it reads (x, y, layer), and Mesa takes the layer from a varying. When the vertex
+    # shader writes no layer, which is nearly always, that place in the varying memory holds what an earlier draw left; only the
+    # interpolation mode "zero" (emit_interp_state) stands between it and the shader, and flat.b reads past the interpolation. Any
+    # layer but 0 lies outside the image, and the chip answers with zeroes for the whole triangle: black corners and boxes, the
+    # first triangle of a quad wrong and the second right. The variant for such pipelines has the 0 in it and reads nothing.
+    # SWEET_OLD_LAYER=1 in sweet-native-env = the old way.
+    p=mesa/'src/freedreno/ir3/ir3_shader.h'
+    p.write_text(exact(p.read_text(),"""         unsigned force_dual_color_blend : 1;
+      };
+      uint32_t global;
+""","""         unsigned force_dual_color_blend : 1;
+
+         /* The stage before the fragment shader writes gl_Layer. Without it
+          * the fragment shader's layer is a constant 0.
+          */
+         unsigned layer_written : 1;
+      };
+      uint32_t global;
+"""))
+    p=mesa/'src/freedreno/ir3/ir3_nir.c';s=p.read_text()
+    at=s.index("\nir3_nir_lower_variant(struct ir3_shader_variant *so,")
+    at=s.rindex("\nvoid",0,at)+1
+    s=s[:at]+"""static bool
+sweet_layer_zero(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+"""+s[at:]
+    s=exact(s,"""   progress |= OPT(s, nir_lower_io_to_scalar, nir_var_mem_ssbo,
+                   ir3_nir_should_scalarize_mem, so->compiler);
+
+   if (so->key.has_gs || so->key.tessellation) {
+""","""   progress |= OPT(s, nir_lower_io_to_scalar, nir_var_mem_ssbo,
+                   ir3_nir_should_scalarize_mem, so->compiler);
+
+   if (s->info.stage == MESA_SHADER_FRAGMENT && !so->key.layer_written)
+      progress |= OPT(s, nir_shader_intrinsics_pass, sweet_layer_zero,
+                      nir_metadata_control_flow, NULL);
+
+   if (so->key.has_gs || so->key.tessellation) {
+""")
+    p.write_text(s)
+    p=mesa/'src/gallium/drivers/freedreno/ir3/ir3_cache.c';s=p.read_text()
+    s=exact(s,"""struct ir3_program_state *
+ir3_cache_lookup(""","""static bool
+sweet_layer_written(const struct ir3_shader_variant **variants)
+{
+   static int old = -1;
+   if (old < 0)
+      old = getenv("SWEET_OLD_LAYER") != NULL;
+   if (old)
+      return true;
+
+   const struct ir3_shader_variant *last = variants[MESA_SHADER_VERTEX];
+   if (variants[MESA_SHADER_TESS_EVAL])
+      last = variants[MESA_SHADER_TESS_EVAL];
+   if (variants[MESA_SHADER_GEOMETRY])
+      last = variants[MESA_SHADER_GEOMETRY];
+   return ir3_find_output(last, VARYING_SLOT_LAYER) >= 0;
+}
+
+struct ir3_program_state *
+ir3_cache_lookup(""")
+    s=exact(s,"""      if (shaders[stage]) {
+         variants[stage] =
+""","""      if (shaders[stage]) {
+         shader_key.layer_written = stage == MESA_SHADER_FRAGMENT &&
+                                    sweet_layer_written(variants);
+         variants[stage] =
+""")
+    s=exact(s,"""      if (safe_constlens & (1 << stage)) {
+         variants[stage] =
+""","""      if (safe_constlens & (1 << stage)) {
+         shader_key.layer_written = stage == MESA_SHADER_FRAGMENT &&
+                                    sweet_layer_written(variants);
+         variants[stage] =
+""")
+    s=exact(s,"""   const struct ir3_shader_variant *bs;
+
+   if (ir3_has_binning_vs""","""   const struct ir3_shader_variant *bs;
+   shader_key.layer_written = false;
+
+   if (ir3_has_binning_vs""")
+    p.write_text(s if '#include <stdlib.h>' in s else '#include <stdlib.h>\n'+s)
+
 def adapt_block_sizes(mesa):
     # The state of a program (registers, and the constants the compiler put aside: up to 512 vec4 = 8 KB a stage) goes into
     # a block of fixed size, 4 KB. Only a debug build of Mesa notices when it does not fit. The rest lands in the next block
@@ -1315,6 +1409,7 @@ def prepare_mesa(donor,archive):
     adapt_buffer_images(mesa)
     adapt_depth_tiles(mesa)
     adapt_fb_read_wait(mesa)
+    adapt_canvas_layer(mesa)
     adapt_block_sizes(mesa)
     adapt_leftovers(mesa)
     adapt_direct_mode(mesa)
