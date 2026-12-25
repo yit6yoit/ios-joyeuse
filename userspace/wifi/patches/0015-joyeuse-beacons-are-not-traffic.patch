@@ -1,0 +1,41 @@
+joyeuse: the router's beacons are not traffic
+
+While joined the firmware hands up every beacon of the router: 10 a second, each of which kept the rounds at 1 ms for the next 100 ms.
+With 0014 alone the service therefore still used 12 % of a fast core (31 % of one at the resting clock) with the display on and the
+network idle. Beacons are now left out of the count that decides how often to look, except during a scan.
+
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index 8b8749d..92e8bd2 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -1091,6 +1091,12 @@ static void scan_security(const uint8_t *ie, uint32_t len, uint16_t capab, char
+ 
+ static void sta_mgmt_rx(const uint8_t *f, uint32_t len);
+ 
++/*
++ * joyeuse 0015: the router's beacons, 10 a second for ever, also come up while joined. They are not traffic: nobody
++ * waits for them, and counting them kept the rounds at 1 ms (link.c). Not while scanning, where every frame matters.
++ */
++static uint32_t idle_beacons;
++
+ static void scan_mgmt_rx(const uint8_t *t, uint32_t len)
+ {
+ 	uint32_t hdr[6];
+@@ -1116,6 +1122,8 @@ static void scan_mgmt_rx(const uint8_t *t, uint32_t len)
+ 	if (!have_hdr || !f)
+ 		return;
+ 	flen = MIN(hdr[4], flen);
++	if (flen >= 24 && f[0] == 0x80 && !scanning && radio_joined())
++		idle_beacons++;
+ 	if (flen >= 24 && (f[0] & 0x0c) == 0 && (f[0] >> 4) != 8 && (f[0] >> 4) != 5) {
+ 		sta_mgmt_rx(f, flen);			/* auth, assoc response, deauth, disassoc */
+ 		return;
+@@ -2779,7 +2787,7 @@ uint32_t radio_traffic(void)
+ 	uint32_t n = 0;
+ 	for (unsigned i = 0; i < CE_COUNT; i++)
+ 		n += (uint32_t)(ce[i].rx + ce[i].tx);
+-	return n;
++	return n - idle_beacons;
+ }
+ 
+ unsigned radio_scans(void)

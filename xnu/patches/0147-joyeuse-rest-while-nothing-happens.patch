@@ -276,6 +276,15 @@ diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
  
  /*
   * joyeuse: takes the lock; true = still taken after 500 ms. Giving up at once lost the GPU for the whole session when
+@@ -353,7 +355,7 @@
+ 	const uint32_t bit = 1u << (RH_GIC_INTID % 32u);
+ 	uint32_t enabled = rh_read(gicd, RH_GIC_ISENABLER + reg);
+ 	uint32_t active = rh_read(gicd, RH_GIC_ISACTIVER + reg);
+-	printf("SWEET RPMH: poll completion v2 GIC INTID%u enable=%#x active=%#x\n",
++	RH_SAY("SWEET RPMH: poll completion v2 GIC INTID%u enable=%#x active=%#x\n",
+ 	    RH_GIC_INTID, enabled, active);
+ 	return enabled != 0xffffffffu && active != 0xffffffffu &&
+ 	    !(enabled & bit) && !(active & bit);
 @@ -380,7 +382,7 @@
  	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
  		uint32_t b = t * RH_TCS_STRIDE;
