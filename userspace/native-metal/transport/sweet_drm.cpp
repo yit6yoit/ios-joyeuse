@@ -897,6 +897,12 @@ int dispatch(unsigned n,void *data,size_t bytes) {
 // Set by native_live() (sweet_native_ext.c) from /var/local/sweet-native-live while a program runs; -1 = as started.
 extern "C" int sweet_live_desc;
 int sweet_live_desc=-1;
+// Does the kernel know of a job of this program that uses the buffer and has not ended?
+extern "C" int sweet_bo_busy(uint32_t handle) {
+    Lock lock;
+    const Buffer *b=buffer(handle);
+    return b && b->last>state.completed && wait(b->last,0)!=0;
+}
 extern "C" int sweet_desc_mode(void) {
    static const int start=getenv("SWEET_DESC")?atoi(getenv("SWEET_DESC")):0;
    return sweet_live_desc>=0?sweet_live_desc:start;

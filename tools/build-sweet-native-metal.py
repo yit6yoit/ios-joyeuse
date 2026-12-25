@@ -393,7 +393,19 @@ def adapt_canvas_description(mesa):
     # The description of the canvas a shader reads lies in memory of its own ("bindless") and is fetched when the shader runs. To find out whether an old
     # one is ever used, SWEET_DESC (or "desc=N" in sweet-native-live) adds up: 1 = the cache of descriptions is emptied after the new address is
     # set, as Mesa's Vulkan driver does, not only before; 2 = the descriptions are loaded ahead of the draw; 4 = a wait after a draw that read the canvas; 8 = their memory is
-    # not used again for the next 4096 of them.
+    # not used again for the next 4096 of them; 32 = no change, but every buffer that comes back from the store is looked up in the kernel's own
+    # count of jobs: is one that uses it still running?
+    p=mesa/'src/freedreno/drm/freedreno_bo_cache.c'
+    p.write_text(exact(p.read_text(),"""         p_atomic_set(&bo->refcnt, 1);
+         bo->reloc_flags = FD_RELOC_FLAGS_INIT;
+         bucket->hits++;
+""","""         extern int sweet_desc_mode(void), sweet_bo_busy(uint32_t handle);
+         if ((sweet_desc_mode() & 32) && sweet_bo_busy(bo->handle))
+            fprintf(stderr, "SweetNativeMetal: CHECK MEMORY: a buffer of %u bytes comes back while a job still uses it\\n", bo->size);
+         p_atomic_set(&bo->refcnt, 1);
+         bo->reloc_flags = FD_RELOC_FLAGS_INIT;
+         bucket->hits++;
+"""))
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_image.cc';s=p.read_text()
     s='extern "C" int sweet_desc_mode(void);\n'+s
     s=exact(s,"""   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
