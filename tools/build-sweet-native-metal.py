@@ -1503,6 +1503,64 @@ def adapt_checks(mesa):
     s=exact(s,'nir_validate_shader(nir_shader *shader, const char *when)\n{\n','nir_validate_shader(nir_shader *shader, const char *when)\n{\n   if (!getenv("SWEET_VALIDATE"))\n      return;\n')
     p.write_text(s)
 
+    # SWEET_TWICE=1: every program is compiled a second time. Two results that differ mean that the compiler went by memory it had not set.
+    p=mesa/'src/freedreno/ir3/ir3_shader.c';s=p.read_text()
+    s=exact(s,"""static struct ir3_shader_variant *
+create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+""","""static void
+sweet_compare(const struct ir3_shader *shader, const struct ir3_shader_variant *a, const struct ir3_shader_variant *b)
+{
+   static unsigned programs, differ;
+   const unsigned n = __atomic_add_fetch(&programs, 1, __ATOMIC_RELAXED);
+   unsigned at = 0, words = MIN2(a->info.size, b->info.size) / 4, wrong = 0;
+   for (unsigned i = 0; i < words; i++)
+      if (a->bin[i] != b->bin[i] && !wrong++)
+         at = i;
+   if (wrong || a->info.size != b->info.size || a->constlen != b->constlen || a->num_samp != b->num_samp ||
+       a->info.max_reg != b->info.max_reg || a->info.max_half_reg != b->info.max_half_reg || a->instrlen != b->instrlen ||
+       a->pvtmem_size != b->pvtmem_size || a->total_in != b->total_in || a->outputs_count != b->outputs_count ||
+       a->branchstack != b->branchstack || a->fb_read != b->fb_read || a->need_pixlod != b->need_pixlod)
+      fprintf(stderr, "SweetNativeMetal: CHECK COMPILED DIFFERENTLY %u: program %x type %d%s, %u and %u bytes, %u words differ, the first is %u: "
+              "%08x %08x; constlen %u %u, samplers %u %u, registers %d.%d %d.%d\\n", __atomic_add_fetch(&differ, 1, __ATOMIC_RELAXED),
+              shader->id, a->type, a->binning_pass ? " (binning)" : "", a->info.size, b->info.size, wrong, at, wrong ? a->bin[at] : 0,
+              wrong ? b->bin[at] : 0, a->constlen, b->constlen, a->num_samp, b->num_samp, a->info.max_reg, a->info.max_half_reg,
+              b->info.max_reg, b->info.max_half_reg);
+   if (!(n % 100))
+      fprintf(stderr, "SweetNativeMetal: CHECK compiled twice: %u programs, %u differ\\n", n, __atomic_load_n(&differ, __ATOMIC_RELAXED));
+}
+
+static void
+sweet_compile_again(struct ir3_shader *shader, const struct ir3_shader_key *key, const struct ir3_shader_variant *v)
+{
+   const unsigned count = shader->variant_count;
+   struct ir3_shader_variant *again = alloc_variant(shader, key, NULL, NULL);
+   if (!again)
+      return;
+   again->cs.force_linear_dispatch = v->cs.force_linear_dispatch;
+   ir3_const_state_mut(again)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+   if (compile_variant(shader, again)) {
+      sweet_compare(shader, v, again);
+      if (v->binning && (again->binning = alloc_variant(shader, key, again, NULL)) && compile_variant(shader, again->binning))
+         sweet_compare(shader, v->binning, again->binning);
+   }
+   ralloc_free(again);
+   shader->variant_count = count;
+}
+
+static struct ir3_shader_variant *
+create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+""")
+    s=exact(s,"""   ir3_disk_cache_store(shader, v);
+
+   return v;
+""","""   ir3_disk_cache_store(shader, v);
+   if (getenv("SWEET_TWICE"))
+      sweet_compile_again(shader, key, v);
+
+   return v;
+""")
+    p.write_text(s)
+
 def adapt_hidden_draws(mesa):
     # What a later opaque rectangle hides is not drawn (driver/sweet_hidden.h). The rectangle comes with the draw: air_metal.c works it out
     # (driver/sweet_quad.h). After the copy of the AIR frontend.
