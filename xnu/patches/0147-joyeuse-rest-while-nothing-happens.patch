@@ -5,7 +5,8 @@ With the display on and nothing going on the chip stayed at 63 degC, with the di
 good. The cores ran at 1.8 and 2.3 GHz (0.86 and 0.91 V) while the display was on, the GPU at 750 MHz always, with floors for the fastest
 level under its own rail and the memory rail, and the vote for memory bandwidth was the highest there is.
 
-Now a touch, a key or a new picture asks for full speed for a moment. Without that, and with no core busy, the cores go to the fastest clock
+Now a touch, a key, pictures in quick succession or a GPU that stays busy ask for full speed for a moment. A single picture does not:
+the second hand of the clock on the home screen makes 10 a second for ever. Without that, and with no core busy, the cores go to the fastest clock
 at the lowest voltage (768 and 825 MHz, 0.6 V), the GPU to 267 MHz with both floors back at what the bootloader left, and the memory to
 768 MHz. kern.sweet_rest / sweetrest=N chooses what rests (0 = nothing), kern.sweet_ddr_rest the memory clock, kern.sweet_rest_info counts.
 
@@ -529,7 +530,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  	}
  	__builtin_arm_dsb(DSB_SY);
  }
-@@ -224,6 +249,114 @@
+@@ -224,6 +249,154 @@
  	}
  }
  
@@ -550,6 +551,37 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +	if (__atomic_load_n(&sweet_power_rests, __ATOMIC_SEQ_CST)) {
 +		thread_wakeup((event_t)&sweet_boost_until);     /* graphics and memory: bsd/dev/sweet_gpu.c */
 +	}
++}
++
++/*
++ * A new picture. One now and then may be drawn at rest (the second hand of the clock on the home screen: 10 a second, for
++ * ever); the fourth within 200 ms is motion and gets full speed. Called by the one thread that shows pictures.
++ */
++extern "C" void sweet_boost_picture(void);
++void
++sweet_boost_picture(void)
++{
++	static uint64_t shown[4];
++	static unsigned next;
++	uint64_t ticks;
++
++	nanoseconds_to_absolutetime(200 * NSEC_PER_MSEC, &ticks);
++	const uint64_t now = mach_absolute_time();
++	const uint64_t oldest = shown[(next + 1) % 4];  /* the third before this one */
++	shown[next++ % 4] = now;
++	if (oldest && now - oldest < ticks) {
++		sweet_boost(300);
++	}
++}
++
++/* Work for the GPU: only noted. The governor looks whether it keeps the GPU busy. */
++static uint64_t sweet_gpu_work_at;
++extern "C" void sweet_boost_work(void);
++extern "C" int sweet_native_adreno_pending(void);
++void
++sweet_boost_work(void)
++{
++	__atomic_store_n(&sweet_gpu_work_at, mach_absolute_time(), __ATOMIC_RELAXED);
 +}
 +
 +/* What may rest now: 1 the memory (the processor rests), 2 graphics (no boost). */
@@ -583,8 +615,10 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +sweet_governor(void *arg __unused, wait_result_t result __unused)
 +{
 +	uint64_t seen[8] = {0}, last = mach_absolute_time();
-+	unsigned calm = 0;
++	unsigned calm = 0, drawing = 0;
++	uint64_t recent;
 +
++	nanoseconds_to_absolutetime(200 * NSEC_PER_MSEC, &recent);
 +	for (;;) {
 +		const bool dark = __atomic_load_n(&sweet_display_dark, __ATOMIC_RELAXED) != 0;
 +		uint64_t deadline;
@@ -611,6 +645,13 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			}
 +		}
 +		last = now;
++		/* the GPU at work at four looks in a row: too much for its lowest level */
++		const uint64_t work_at = __atomic_load_n(&sweet_gpu_work_at, __ATOMIC_RELAXED);
++		const bool gpu_busy = work_at && (now < work_at || now - work_at < recent) && sweet_native_adreno_pending();
++		drawing = gpu_busy ? drawing + 1 : 0;
++		if (drawing >= 4) {
++			sweet_boost(300);
++		}
 +		const unsigned busy = span ? (unsigned)((span - least) * 100 / span) : 0;
 +		const bool boosted = now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST);
 +		const bool rests = __atomic_load_n(&sweet_cpu_rests, __ATOMIC_SEQ_CST) != 0;
@@ -644,7 +685,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  /* 64 dependent adds per iteration: one per cycle on both A55 and A76. */
  static uint64_t
  sweet_cpu_measure_khz(void)
-@@ -328,6 +461,16 @@
+@@ -328,6 +501,16 @@
  			}
  			sweet_dark_dom[domain].warm_row = warm;
  			sweet_dark_dom[domain].warm_khz = khz[warm];
@@ -661,7 +702,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  			sweet_dark_dom[domain].ready = true;
  			IOLog("SWEET CPUFREQ: domain %u dark row %u = %u kHz (bright row %u)\n", domain, dark, khz[dark], best);
  		}
-@@ -348,6 +491,12 @@
+@@ -348,6 +531,12 @@
  	int l3 = 1;
  	PE_parse_boot_argn("sweetl3", &l3, sizeof(l3));
  	sweet_cpufreq_domain(topology, 2, 0x18321000ULL, 0, l3 ? mode : 0);
@@ -681,7 +722,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  extern "C" int sweet_display_dark;
  extern "C" const uint32_t sweet_dark_fb_ms, sweet_dark_fb_after_ms;
  extern "C" void sweet_dark_set(int dark);
-+extern "C" void sweet_boost(uint32_t ms);               /* SweetCPU.cpp */
++extern "C" void sweet_boost_picture(void);              /* SweetCPU.cpp: clocks up while pictures follow quickly */
  #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
  /*
   * The iOS userland only has status bar / layout data for real iPhone
@@ -689,7 +730,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  			break;
  		}
  		memcpy(rec, args->structureInput, sizeof(rec));
-+		sweet_boost(300);
++		sweet_boost_picture();
  		fFB->swap(rec);
  		break;
  	}
@@ -700,7 +741,7 @@ diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/Swe
  // Release/acquire publishes the completed backend to the framebuffer workloop.
  static bool presentation_ready=false;
  char last_submitter[32];   // process of the newest successful submit (diagnostics)
-+extern "C" void sweet_boost(uint32_t ms);   // SweetCPU.cpp: clocks up for a while
++extern "C" void sweet_boost_work(void);     // SweetCPU.cpp: clocks up if this keeps the GPU busy
  void blame(uint32_t queue);
  extern "C" void sweet_native_adreno_where(uint64_t *base,uint32_t *left);   // SweetNativeAdreno.cpp: IB1, IB2
  /* The commands the CP had read last before it stopped, of the first few hangs: which draw it was. The registers give the start of each
@@ -726,7 +767,7 @@ diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/Swe
   }
   if((selector==NativeAdrenoMethodSubmit || selector==NativeAdrenoMethodSubmitResources) && !result)
 -  proc_selfname(last_submitter,sizeof last_submitter);
-+  {proc_selfname(last_submitter,sizeof last_submitter);sweet_boost(300);}
++  {proc_selfname(last_submitter,sizeof last_submitter);sweet_boost_work();}
   if(selector==NativeAdrenoMethodSubmit) {
    // Window of 120 legacy submits: kernel time per call and jobs still in
    // flight after it, i.e. whether the CPU actually ran ahead of the GPU.
