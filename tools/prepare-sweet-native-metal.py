@@ -1122,9 +1122,6 @@ static void native_completion_finish(struct native_completion *item)
          * submits need too: back off 250 us -> 2 ms instead of a fixed 200 us
          * (CA commands run ~15-25 ms on the GPU). */
         useconds_t pause=250;
-        static int old_poll=-1;
-        if(old_poll<0) {const char *v=getenv("SWEET_POLL");old_poll=v && *v=='1';}
-        extern int sweet_live_poll;   /* "poll=1" in sweet-native-live */
         /* iOS 26 (26b5h/26b5i): one command buffer per backboardd outlived the
          * old 2 s budget, the device was then marked lost and every later draw
          * refused (lock screen frozen, updating only on touch). Say so at 2 s,
@@ -1133,7 +1130,7 @@ static void native_completion_finish(struct native_completion *item)
         bool slow=false;
         for(;;) {
             const uint64_t spent=native_completion_now()-began;
-            const bool give_up=spent>=20000000000ull,ask_only=sweet_live_poll>=0?sweet_live_poll:old_poll;
+            const bool give_up=spent>=20000000000ull,ask_only=rwa_command_ask_only();
             if(!slow && spent>=2000000000ull) {
                 slow=true;
                 NSString *label=[commandBuffer_label_of(item->commandBuffer) retain];

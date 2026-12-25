@@ -301,6 +301,12 @@ int rwa_command_poll(struct rwa_device *d,uint64_t fence,bool give_up,char *why,
 {
    return rwa_command_wait(d,fence,0,give_up,why,n);
 }
+bool rwa_command_ask_only(void)
+{
+   static int asked=-1;
+   if(asked<0){const char *v=getenv("SWEET_POLL");asked=v && *v=='1';}
+   return sweet_live_poll>=0?sweet_live_poll!=0:asked!=0;
+}
 /* 0 done, 1 not yet (after ns), -1 lost. give_up: the caller's own time is over, so "not yet" means a hung GPU. */
 int rwa_command_wait(struct rwa_device *d,uint64_t fence,uint64_t ns,bool give_up,char *why,size_t n)
 {
