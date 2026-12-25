@@ -1438,6 +1438,80 @@ def adapt_checks(mesa):
     s=exact(s,'nir_validate_shader(nir_shader *shader, const char *when)\n{\n','nir_validate_shader(nir_shader *shader, const char *when)\n{\n   if (!getenv("SWEET_VALIDATE"))\n      return;\n')
     p.write_text(s)
 
+def adapt_hidden_draws(mesa):
+    # What a later opaque rectangle hides is not drawn (driver/sweet_hidden.h). The rectangle comes with the draw: air_metal.c works it out
+    # (driver/sweet_quad.h). After the copy of the AIR frontend.
+    p=mesa/'src/gallium/include/pipe/p_state.h';s=p.read_text()
+    s=exact(s,"""   } index;
+
+   /* These must be last for better packing in u_threaded_context. */
+""","""   } index;
+
+   const float *sweet_quad; /**< NULL, or this draw is one upright rectangle: left, bottom, right, top in clip space */
+
+   /* These must be last for better packing in u_threaded_context. */
+""")
+    p.write_text(s)
+    d=mesa/'src/gallium/drivers/freedreno'
+    shutil.copy2(NATIVE/'driver'/'sweet_hidden.h',d/'a6xx/sweet_hidden.h')
+    p=d/'freedreno_batch.h';s=p.read_text()
+    s=exact(s,"   uint8_t sweet_written; /* colour targets a draw may have written */\n","""   uint8_t sweet_written; /* colour targets a draw may have written */
+
+   struct sweet_drawn sweet_drawn[128];
+   unsigned sweet_drawn_count;
+""")
+    s=exact(s,"struct fd_batch {\n","""/* a draw that a later one may hide (a6xx/sweet_hidden.h) */
+struct sweet_drawn {
+   uint32_t *head;   /* of the draw packet */
+   int16_t box[4];   /* pixels it can touch: left, top, right, bottom */
+   uint8_t words, writes;
+};
+
+struct fd_batch {
+""")
+    p.write_text(s)
+    p=d/'a6xx/fd6_draw.cc';s=p.read_text()
+    s=exact(s,"""template <chip CHIP, fd6_pipeline_type PIPELINE, draw_type DRAW>
+static void
+draw_vbos(""","""#include "sweet_hidden.h"
+
+template <chip CHIP, fd6_pipeline_type PIPELINE, draw_type DRAW>
+static void
+draw_vbos(""")
+    s=exact(s,"""   } else {
+      draw_emit<DRAW>(ring, &draw0, info, &draws[0], index_offset);
+
+      if (unlikely(num_draws > 1)) {
+""","""   } else {
+      BEGIN_RING(ring, 16);
+      uint32_t *sweet_head = ring->cur;
+      draw_emit<DRAW>(ring, &draw0, info, &draws[0], index_offset);
+      if (sweet_hidden_mode())
+         sweet_hide(ctx, info, &emit, sweet_head, ring->cur - sweet_head,
+                    PIPELINE == NO_TESS_GS && num_draws == 1 && !emit.prog->stream_output);
+
+      if (unlikely(num_draws > 1)) {
+""")
+    p.write_text(s)
+    d=mesa/'src/compiler/air'
+    shutil.copy2(NATIVE/'driver'/'sweet_quad.h',d/'sweet_quad.h')
+    p=d/'air_metal.c';s=p.read_text()
+    s=exact(s,"   bool native_writes_psize, native_no_fragment;\n","   bool native_writes_psize, native_no_fragment;\n   bool sweet_plain_quads;  /* opaque, and its vertices are only multiplied by a matrix (sweet_quad.h) */\n")
+    s=exact(s,"   render->blend = device->pipe->create_blend_state(device->pipe, &blend);\n","""   render->blend = device->pipe->create_blend_state(device->pipe, &blend);
+   render->sweet_plain_quads = !blend.rt[0].blend_enable && !render->generated_vertex && render->vinfo.entry_point &&
+                               !strcmp(render->vinfo.entry_point, "fixed_vert_lph_spc");
+""")
+    s=exact(s,"static uint64_t native_now_ns(void);\nstatic void native_draw_checkpoint(",'#include "sweet_quad.h"\nstatic uint64_t native_now_ns(void);\nstatic void native_draw_checkpoint(')
+    s=exact(s,"""         info.index.resource = draw->index_buffer->res;
+      struct pipe_draw_start_count_bias sc = {
+""","""         info.index.resource = draw->index_buffer->res;
+      float quad[4];
+      if (sweet_quad(render, draw, prim, instances, index_size, streams, vtable, vtable_count, quad))
+         info.sweet_quad = quad;
+      struct pipe_draw_start_count_bias sc = {
+""")
+    p.write_text(s)
+
 def prepare_mesa(donor,archive):
     if archive is None:
         archive=WORK/('mesa-'+INPUTS['mesa_version']+'.tar.xz')
@@ -1473,6 +1547,7 @@ def prepare_mesa(donor,archive):
     adapt_history(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
+    adapt_hidden_draws(mesa)
     shutil.copytree(NATIVE/'transport',mesa/'src/redwood-drm')
     header=kernel_abi_header()
     shutil.copy2(header,mesa/'src/redwood-drm/NativeAdrenoABI.h')
