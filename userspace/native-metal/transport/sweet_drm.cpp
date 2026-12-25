@@ -483,10 +483,14 @@ int allocate(uint64_t bytes,uint32_t flags,IOSurfaceRef s,uint32_t *handle) {
         }
         mach_vm_address_t address=0;mach_vm_size_t length=0;
         if(!e) {
-            // Preserve the descriptor's cache policy, including the kernel's
-            // cacheable fallback if its WC pool cannot satisfy an allocation.
+            // Write-combined, as the kernel keeps every buffer's pages. With the default policy XNU made the pages of a buffer outside
+            // the kernel's pool cacheable again when this mapping appeared, until the next submission of any program put them back:
+            // PTEs first, then the write-back of the page's cache lines. Words this program wrote into a line between the two went to
+            // memory at once and were then overwritten by the older line: state objects and commands with holes in them, for as long
+            // as they lived, and a GPU that hung each time it read one. SWEET_MAP_CACHED=1 = the old way.
+            static const IOOptionBits policy=getenv("SWEET_MAP_CACHED")?kIOMapDefaultCache:kIOMapWriteCombineCache;
             e=error(IOConnectMapMemory64(state.connection,live.cpu_token,
-                       mach_task_self(),&address,&length,kIOMapAnywhere|kIOMapDefaultCache));
+                       mach_task_self(),&address,&length,kIOMapAnywhere|policy));
             if(!e) {
                 live.cpu=address;live.cpu_mapped=true;
                 if(!address || length<bytes)e=EPROTO;
