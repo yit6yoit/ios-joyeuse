@@ -54,6 +54,7 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "vertex FO fixed_vert_unknown(FI in [[stage_in]], constant float4x4 &m [[buffer(2)]]) { FO o; o.at = m * in.at; return o; }\n"
 "fragment float4 flat1(constant float4 &c [[buffer(0)]]) { return c; }\nfragment F2 flat2(constant float4 &c [[buffer(0)]]) { F2 o; o.a = c; o.b = c.zyxw; return o; }\n"
 "fragment float4 flatholes(FO in [[stage_in]], constant float4 &c [[buffer(0)]]) { if ((uint(in.at.x) ^ uint(in.at.y)) & 4) discard_fragment(); return c; }\n"
+"fragment float4 flatcount(constant float4 &c [[buffer(0)]], device atomic_uint *n [[buffer(1)]]) { atomic_fetch_add_explicit(n, 1, memory_order_relaxed); return c; }\n"
 "fragment float4 flatread(float4 d [[color(0)]], constant float4 &c [[buffer(0)]]) { return d * 0.5 + c * 0.5; }\n"
 "kernel void ka(device uint *a [[buffer(0)]]) { a[0] = 3; a[1] = 1; a[2] = 0; a[3] = 0; }\n"
 "kernel void kf(device uint *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i * i; }\n";
@@ -327,32 +328,32 @@ static void t_hidden(void)
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> t[2][2]; for (unsigned i = 0; i < 4; i++) { t[i / 2][i % 2] = [[dev newTextureWithDescriptor:d] autorelease]; NEED(t[i / 2][i % 2]); }
     MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor]; vd.attributes[0].format = MTLVertexFormatFloat4; vd.attributes[0].bufferIndex = 1; vd.layouts[1].stride = 48;
-    id p[2][6]; for (unsigned k = 0; k < 12; k++) {   /* opaque; blended; writes both; one channel less; with holes; reads what is there */
-        const unsigned w = k % 6; p[k / 6][w] = mkpipe(k / 6 ? @"fixed_vert_unknown" : @"fixed_vert_lph_spc", w == 2 ? @"flat2" : w == 4 ? @"flatholes" : w == 5 ? @"flatread" : @"flat1", ^(MTLRenderPipelineDescriptor *q) {
+    id p[2][7]; for (unsigned k = 0; k < 14; k++) {   /* opaque; blended; writes both; one channel less; with holes; reads what is there; counts its pixels in a buffer */
+        const unsigned w = k % 7; p[k / 7][w] = mkpipe(k / 7 ? @"fixed_vert_unknown" : @"fixed_vert_lph_spc", w == 2 ? @"flat2" : w == 4 ? @"flatholes" : w == 5 ? @"flatread" : w == 6 ? @"flatcount" : @"flat1", ^(MTLRenderPipelineDescriptor *q) {
             q.vertexDescriptor = vd; q.colorAttachments[0].pixelFormat = q.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm; if (w == 3) q.colorAttachments[0].writeMask = MTLColorWriteMaskAll & ~MTLColorWriteMaskGreen;
-            if (w == 1) { q.colorAttachments[0].blendingEnabled = YES; q.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne; q.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha; } }); NEED(p[k / 6][w]); }
-    unsigned wrong = 0, seed = 1; static uint8_t a[W * H * 4], b[W * H * 4];
+            if (w == 1) { q.colorAttachments[0].blendingEnabled = YES; q.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne; q.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha; } }); NEED(p[k / 7][w]); }
+    unsigned wrong = 0, seed = 1; unsigned long counted = 0; static uint8_t a[W * H * 4], b[W * H * 4];
     #define R(n) ((seed = seed * 1103515245u + 12345u) >> 8 & 0xffffff) % (n)
     for (unsigned s = 0; s < scenes; s++) @autoreleasepool {
         id<MTLBuffer> v = [[dev newBufferWithLength:DRAWS * 6 * 48 options:0] autorelease], ix = [[dev newBufferWithLength:DRAWS * 12 options:0] autorelease], m = [[dev newBufferWithLength:128 options:0] autorelease]; float *f = v.contents; uint16_t *n = ix.contents;
         const float mat[16] = { 2.f / W, 0, 0, 0, 0, -2.f / H, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1 }; memcpy((char *)m.contents + 64, mat, 64);
         struct { unsigned kind, form; float c[4]; MTLScissorRect sc; } dr[DRAWS];
         for (unsigned i = 0; i < DRAWS; i++) {
-            float x0 = R(W) - 40.f, y0 = R(H) - 40.f, x1 = x0 + 1 + R(W), y1 = y0 + 1 + R(H); const unsigned kind = R(9), size = R(6), part = R(5);
+            float x0 = R(W) - 40.f, y0 = R(H) - 40.f, x1 = x0 + 1 + R(W), y1 = y0 + 1 + R(H); const unsigned kind = R(11), size = R(6), part = R(5);
             if (!size) x0 = y0 = 0, x1 = W, y1 = H; else if (size == 1) x0 = -20, y0 = -20.5f, x1 = W + 9, y1 = H + 7.25f; if (part == 0) x0 += .5f, y1 += .5f; else if (part == 1) x1 += .37f, y0 += .61f;
-            dr[i].kind = kind < 6 ? kind : 0; dr[i].form = R(4); for (unsigned k = 0; k < 4; k++) dr[i].c[k] = R(256) / 255.f; if (dr[i].kind == 1) dr[i].c[3] = .5f;
+            dr[i].kind = kind < 7 ? kind : 0; dr[i].form = R(4); for (unsigned k = 0; k < 4; k++) dr[i].c[k] = R(256) / 255.f; if (dr[i].kind == 1) dr[i].c[3] = .5f;
             const unsigned sx = R(3) ? 0 : R(W / 2), sy = R(3) ? 0 : R(H / 2); dr[i].sc = (MTLScissorRect){ sx, sy, sx ? 1 + R(W - sx - 1) : W, sy ? 1 + R(H - sy - 1) : H };
             const float at[4][2] = { { x0, y0 }, { x1, y0 }, { x1, y1 }, { x0, y1 } }; const bool odd = dr[i].form == 3;   /* only one triangle and a half of the rectangle */
             for (unsigned k = 0; k < 6; k++) { static const uint8_t o[6] = { 0, 1, 2, 2, 3, 0 }, u[6] = { 0, 1, 2, 1, 2, 0 }; const unsigned c = odd ? u[k] : o[k]; float *q = f + (i * 6 + k) * 12; q[0] = at[c][0]; q[1] = at[c][1]; q[2] = 0; q[3] = 1; n[i * 6 + k] = i * 6 + (odd ? k : k == 3 ? 2 : k == 5 ? 0 : k); }
         }
-        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLCommandBuffer> c = [queue commandBuffer]; id<MTLBuffer> n2 = [[dev newBufferWithLength:512 options:0] autorelease]; memset(n2.contents, 0, 512); const uint32_t *nn = n2.contents;
         for (unsigned w = 0; w < 2; w++) {
             MTLRenderPassDescriptor *r = pass(t[w][0], MTLClearColorMake(.2, .4, .6, 1)); r.colorAttachments[1].texture = t[w][1]; r.colorAttachments[1].loadAction = MTLLoadActionClear; r.colorAttachments[1].clearColor = MTLClearColorMake(1, 0, 0, 1); r.colorAttachments[1].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:r]; [e setVertexBuffer:v offset:0 atIndex:1]; [e setVertexBuffer:m offset:64 atIndex:2];
+            id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:r]; [e setVertexBuffer:v offset:0 atIndex:1]; [e setVertexBuffer:m offset:64 atIndex:2]; [e setFragmentBuffer:n2 offset:w * 256 atIndex:1];
             for (unsigned i = 0; i < DRAWS; i++) { [e setRenderPipelineState:p[w][dr[i].kind]]; [e setScissorRect:dr[i].sc]; [e setFragmentBytes:dr[i].c length:16 atIndex:0]; if (dr[i].form & 1) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:i * 6 vertexCount:6]; else [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ix indexBufferOffset:i * 12]; }
             [e endEncoding];
         }
-        [c commit]; [c waitUntilCompleted];
+        [c commit]; [c waitUntilCompleted]; counted += nn[0]; if (nn[0] != nn[64] && wrong++ < 6) printf("     scene %u: %u pixels counted, %u without\n", s, nn[0], nn[64]);
         for (unsigned k = 0; k < 2; k++) { [t[0][k] getBytes:a bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0]; [t[1][k] getBytes:b bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
             unsigned differ = 0, x = 0; for (unsigned i = 0; i < W * H; i++) if (memcmp(a + i * 4, b + i * 4, 4)) { if (!differ++) x = i; }
             if (differ && wrong++ < 6) printf("     scene %u, target %u: %u pixels differ, first at %u %u: %02x%02x%02x%02x, %02x%02x%02x%02x without\n", s, k, differ, x % W, x / W, a[x * 4], a[x * 4 + 1], a[x * 4 + 2], a[x * 4 + 3], b[x * 4], b[x * 4 + 1], b[x * 4 + 2], b[x * 4 + 3]); }
@@ -365,7 +366,7 @@ static void t_hidden(void)
             id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:r]; [e setRenderPipelineState:p[w][0]]; [e setVertexBytes:whole length:sizeof whole atIndex:1]; [e setVertexBytes:mat length:64 atIndex:2];
             for (unsigned i = 0; i < 24; i++) { const float col[4] = { i / 24.f, .5, 1 - i / 24.f, 1 }; [e setFragmentBytes:col length:16 atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6]; } [e endEncoding]; [c commit]; [c waitUntilCompleted]; }
         took[w] = (now() - t0) * 200; }
-    printf("     %u scenes, %u differ; 24 layers of the whole screen: %.1f ms, drawn one by one %.1f ms\n", scenes, wrong, took[0], took[1]); if (wrong) bad("%u scenes differ", wrong);
+    printf("     %u scenes, %u differ, %lu pixels counted; 24 layers of the whole screen: %.1f ms, drawn one by one %.1f ms\n", scenes, wrong, counted, took[0], took[1]); if (wrong) bad("%u scenes differ", wrong);
 }
 /* What a layer over the whole screen costs, on an image of our own (compressed) and on one that the display could show (IOSurface, plain rows).
  * Not a check: it prints numbers. */

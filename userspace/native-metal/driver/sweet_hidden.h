@@ -29,11 +29,12 @@ sweet_first_pixel(float edge, float slack)
    return (int)ceilf(CLAMP(edge, -30000.0f, 30000.0f) - 0.5f + slack);
 }
 
+/* Not from the variant: its num_ibos and has_ssbo count the buffers a program only reads, too, which nearly all of CoreAnimation's do. */
 static inline bool
-sweet_writes_memory(void *state, const struct ir3_shader_variant *v)
+sweet_writes_memory(void *state)
 {
    const struct shader_info *info = ir3_get_shader_info((struct ir3_shader_state *)state);
-   return !info || info->writes_memory || v->has_ssbo || v->num_ibos;
+   return !info || info->writes_memory;
 }
 
 static void
@@ -46,7 +47,7 @@ sweet_hide(struct fd_context *ctx, const struct pipe_draw_info *info, struct fd6
    const struct fd6_zsa_stateobj *zsa = fd6_zsa_stateobj(ctx->zsa);
    const struct pipe_rasterizer_state *rast = ctx->rasterizer;
    const struct fd6_program_state *prog = fd6_emit_get_prog(emit);
-   const struct ir3_shader_variant *fs = emit->fs, *vs = emit->vs;
+   const struct ir3_shader_variant *fs = emit->fs;
 
    if (!blend || !zsa || !rast || batch->nondraw)
       return;
@@ -89,7 +90,7 @@ sweet_hide(struct fd_context *ctx, const struct pipe_draw_info *info, struct fd6
    }
 
    const bool tests = pfb->zsbuf && (zsa->base.depth_enabled || zsa->base.stencil[0].enabled || zsa->base.stencil[1].enabled);
-   static unsigned long drawn, hidden, why[8];   /* why: rectangles, those that hide what is under them, and what stopped the others */
+   static unsigned long drawn, hidden, noted, why[8];   /* why: rectangles, those that hide what is under them, and what stopped the others */
    drawn++;
    if (quad) {
       why[0]++;
@@ -128,19 +129,20 @@ sweet_hide(struct fd_context *ctx, const struct pipe_draw_info *info, struct fd6
    }
    if (unlikely(sweet_hidden_mode() > 1) && drawn % 4096 == 0)
       fprintf(stderr,
-              "SweetNativeMetal: HIDDEN %lu of %lu draws left out; %lu rectangles, %lu hide (over %lu draws); not simple %lu, not opaque %lu, "
+              "SweetNativeMetal: HIDDEN %lu of %lu draws left out, %lu noted; %lu rectangles, %lu hide (over %lu draws); not simple %lu, not opaque %lu, "
               "tests %lu, shader %lu, culled %lu\n",
-              hidden, drawn, why[0], why[1], why[7], why[2], why[3], why[4], why[5], why[6]);
+              hidden, drawn, noted, why[0], why[1], why[7], why[2], why[3], why[4], why[5], why[6]);
 
    /* May it be left out itself? Not when it does more than paint: depth, stencil, memory, or a count somebody asked for. */
-   if (!simple || (pfb->zsbuf && zsa->writes_zs) || fs->writes_pos || fs->writes_stencilref || sweet_writes_memory(ctx->prog.fs, fs) ||
-       sweet_writes_memory(ctx->prog.vs, vs) || ctx->occlusion_queries_active || !list_is_empty(&ctx->hw_active_queries) ||
+   if (!simple || (pfb->zsbuf && zsa->writes_zs) || fs->writes_pos || fs->writes_stencilref || sweet_writes_memory(ctx->prog.fs) ||
+       sweet_writes_memory(ctx->prog.vs) || ctx->occlusion_queries_active || !list_is_empty(&ctx->hw_active_queries) ||
        !list_is_empty(&ctx->acc_active_queries))
       return;
    if (batch->sweet_drawn_count == SWEET_DRAWN_MAX) {   /* forget the oldest half */
       memmove(batch->sweet_drawn, batch->sweet_drawn + SWEET_DRAWN_MAX / 2, sizeof(batch->sweet_drawn) / 2);
       batch->sweet_drawn_count = SWEET_DRAWN_MAX / 2;
    }
+   noted++;
    struct sweet_drawn *now = &batch->sweet_drawn[batch->sweet_drawn_count++];
    now->head = head;
    now->words = words;
