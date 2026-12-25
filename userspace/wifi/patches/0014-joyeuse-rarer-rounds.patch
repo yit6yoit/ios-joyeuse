@@ -1,0 +1,19 @@
+joyeuse: one packet no longer means a second of quick rounds
+
+Broadcasts of other devices in the network come several times a second, and each one kept the rounds at 1 ms for a second: 17 % of a
+core with the phone lying idle. Now 1 ms for 100 ms after traffic, 4 ms for 3 s, then 10 ms. The first packet after a pause waits up to
+4 (10) ms, the following ones 1 ms as before.
+
+diff -ruN a/phone/wifi/link.c b/phone/wifi/link.c
+--- a/phone/wifi/link.c
++++ b/phone/wifi/link.c
+@@ -247,8 +247,8 @@
+ 			busy_at = now_ms();
+ 		traffic = t;
+ 		uint64_t quiet = now_ms() - busy_at;
+ 		if (ms)
+-			delay_ms(ms < 20 || quiet < 1000 ? 1 : quiet < 10000 ? 4 : 10);
++			delay_ms(ms < 20 || quiet < 100 ? 1 : quiet < 3000 ? 4 : 10);
+ 	} while (now_ms() < end);
+ 	return n;
+ }
