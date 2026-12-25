@@ -367,6 +367,39 @@ static void t_hidden(void)
         took[w] = (now() - t0) * 200; }
     printf("     %u scenes, %u differ; 24 layers of the whole screen: %.1f ms, drawn one by one %.1f ms\n", scenes, wrong, took[0], took[1]); if (wrong) bad("%u scenes differ", wrong);
 }
+/* What a layer over the whole screen costs, on an image of our own (compressed) and on one that the display could show (IOSurface, plain rows).
+ * Not a check: it prints numbers. */
+static void t_canvas(void)
+{
+    enum { W = 1125, H = 2436, N = 16, FRAMES = 4 }; id<MTLTexture> canvas[2], src[2];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    IOSurfaceRef s = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(1136 * 4), (id)kIOSurfacePixelFormat: @(0x42475241u) }); NEED(s);
+    canvas[0] = [[dev newTextureWithDescriptor:d] autorelease]; canvas[1] = [[dev newTextureWithDescriptor:d iosurface:s plane:0] autorelease]; NEED(canvas[0] && canvas[1]);
+    uint32_t *px = malloc(W * H * 4); for (unsigned k = 0; k < 2; k++) {   /* a picture with soft colours, and one with noise */
+        src[k] = [[dev newTextureWithDescriptor:d] autorelease]; NEED(src[k] && px); for (unsigned i = 0, r = 7; i < W * H; i++) { r = r * 1103515245u + 12345u; const unsigned x = i % W, y = i / W; px[i] = 0x80000000u | (x / 9 & 255) << 16 | (y / 19 & 127) << 8 | ((x + y) / 28 & 127); if (k) px[i] ^= r >> 9 & 0x3f3f3f; }
+        [src[k] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 4]; }
+    free(px);
+    void (^blend)(MTLRenderPipelineDescriptor *) = ^(MTLRenderPipelineDescriptor *p) { p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; p.colorAttachments[0].blendingEnabled = YES; p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne; p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha; };
+    void (^over)(MTLRenderPipelineDescriptor *) = ^(MTLRenderPipelineDescriptor *p) { p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; };
+    id p[4] = { mkpipe(@"vs", @"fc", over), mkpipe(@"vs", @"fc", blend), mkpipe(@"vs", @"ft", over), mkpipe(@"vs", @"ft", blend) }; NEED(p[0] && p[1] && p[2] && p[3]);
+    static const char *const name[7] = { "nothing", "plain colour", "plain colour, blended", "soft picture", "soft picture, blended", "noisy picture", "noisy picture, blended" };
+    id<MTLSamplerState> smooth = [[dev newSamplerStateWithDescriptor:[[[MTLSamplerDescriptor alloc] init] autorelease]] autorelease]; id<MTLBuffer> all = tri(0), one = uni(.5, .4, .3);
+    double none[2] = { 0, 0 };
+    for (unsigned k = 0; k < 7; k++) { double took[2];
+        for (unsigned c = 0; c < 2; c++) { double best = 1e9;
+            for (unsigned f = 0; f < FRAMES; f++) @autoreleasepool { const double t0 = now(); id<MTLCommandBuffer> b = [queue commandBuffer]; MTLRenderPassDescriptor *r = pass(canvas[c], MTLClearColorMake(0, 0, 0, 0)); r.colorAttachments[0].loadAction = MTLLoadActionLoad; id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:r];
+                [e setRenderPipelineState:p[k ? (k - 1) % 2 + (k > 2) * 2 : 0]]; [e setVertexBuffer:all offset:0 atIndex:0]; [e setVertexBuffer:one offset:0 atIndex:1]; [e setFragmentTexture:src[k > 4] atIndex:0]; [e setFragmentSamplerState:smooth atIndex:0]; if (!k) [e setScissorRect:(MTLScissorRect){ 0, 0, 4, 4 }];
+                for (unsigned i = 0; i < N; i++) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; [b commit]; [b waitUntilCompleted]; best = MIN(best, now() - t0); }
+            if (!k) none[c] = best; took[c] = (best - (k ? none[c] : 0)) * 1000 / (k ? N : 1); }
+        printf("     %-24s compressed %.2f ms, plain rows %.2f ms%s\n", name[k], took[0], took[1], k ? " a layer" : ""); }
+    for (unsigned c = 0; c < 2; c++) { double best = 1e9;   /* one copy of the whole picture into plain rows, by drawing and by the copy command */
+        for (unsigned f = 0; f < 6; f++) @autoreleasepool { const double t0 = now(); id<MTLCommandBuffer> b = [queue commandBuffer];
+            if (c) { id<MTLBlitCommandEncoder> e = [b blitCommandEncoder]; for (unsigned i = 0; i < 4; i++) [e copyFromTexture:canvas[0] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toTexture:canvas[1] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; [e endEncoding]; }
+            else for (unsigned i = 0; i < 4; i++) { MTLRenderPassDescriptor *r = pass(canvas[1], MTLClearColorMake(0, 0, 0, 0)); r.colorAttachments[0].loadAction = MTLLoadActionDontCare; id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:r]; [e setRenderPipelineState:p[2]]; [e setVertexBuffer:all offset:0 atIndex:0]; [e setVertexBuffer:one offset:0 atIndex:1]; [e setFragmentTexture:canvas[0] atIndex:0]; [e setFragmentSamplerState:smooth atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding]; }
+            [b commit]; [b waitUntilCompleted]; best = MIN(best, now() - t0); }
+        printf("     the whole picture copied into plain rows by %s: %.2f ms\n", c ? "the copy command" : "drawing", best * 250); }
+    CFRelease(s);
+}
 /* A home screen drawn by Core Animation itself, in this process: wallpaper, widgets with round corners, icons with names and shadows, a blurred dock.
  * The same STATES pictures over and over; every one has to look like the one of the second round.
  * LAYERS=seconds, LAYERS_DUMP=directory: the first wrong pictures and their references as raw BGRA, 1125x2436. */
@@ -632,7 +665,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
