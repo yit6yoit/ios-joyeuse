@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 /* The 3D features of the backend, one small picture each with the pixels checked: air_3d_test shaders3d.metallib [NAME]
  * RWA_SOFTWARE=1 = Mesa's software renderer on a PC (skips what that one cannot do); otherwise the phone's GPU. */
+#include <unistd.h>
+#include <time.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -303,6 +305,17 @@ static void t_samples(void)
    struct rwa_render *p = pipe_with("v_buffer", "f_color", (struct rwa_render_shape){ .color_format = { RGBA8 }, .color_count = 1, .sample_count = 4 }); NEED(p); NEED(clear(ms, 0, 0, 0, NULL, 0, 0)); const float tri[12] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1 };
    struct D x = { .vb = { buf(tri, sizeof tri), uni(1, 1, 1, 1) } }; DRAW(p, x, ms, 3, 3); NEED(rwa_resolve(dev, ms, 0, t, 0, 0, why, sizeof why) == 0); is4(t, 2, 13, 255, 255, 255, "inside"); is4(t, 13, 2, 0, 0, 0, "outside"); unsigned grey = 0; for (unsigned i = 0; i < W; i++) { uint8_t c[4]; if (px(t, 0, 0, i, i, c) && c[0] > 40 && c[0] < 215) grey++; } if (grey < 8) bad("only %u of 16 edge pixels are smoothed", grey);
 }
+/* rwa_command_poll asks once and does not wait; its give_up says that the caller's own time is over. So ask until twenty seconds are. */
+static bool finished(uint64_t fence)
+{
+   struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+   for (;;) {
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      int rc = rwa_command_poll(dev, fence, b.tv_sec - a.tv_sec >= 20, why, sizeof why);
+      if (rc != 1) return rc == 0;
+      usleep(250);
+   }
+}
 static void t_samples_command(void)
 {  /* the same inside a command buffer, as every Metal app does it: clear, draw, resolve, then wait for the end */
    if (soft || !rwa_pixel_format_usable(dev, RGBA8, 4, true, false)) { printf("SKIP %s: no multisampling here\n", test); skipped++; return; }
@@ -310,8 +323,8 @@ static void t_samples_command(void)
       struct rwa_texture *ms = rwa_texture_create(dev, &(struct rwa_texture_shape){ .pixel_format = RGBA8, .type = T2DMS, .width = W, .height = W, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 4, .usage = 5 }, why, sizeof why), *t = tex(RGBA8, T2D, W, 0, 0, 0); NEED(ms && t);
       struct rwa_render *p = pipe_with("v_buffer", "f_color", (struct rwa_render_shape){ .color_format = { RGBA8 }, .color_count = 1, .sample_count = 4 }); NEED(p); const float tri[12] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1 }; uint64_t fence = 0;
       struct D x = { .vb = { buf(tri, sizeof tri), uni(1, 0, 0, 1) } }; NEED(rwa_command_begin(dev, why, sizeof why) == 0); if (way != 1) NEED(clear(ms, 0, 0, 1, NULL, 0, 0)); if (way != 2) DRAW(p, x, ms, 3, 3);
-      if (way == 3) { NEED(rwa_command_submit(dev, &fence, why, sizeof why) == 0); NEED(rwa_command_poll(dev, fence, true, why, sizeof why) == 0); NEED(rwa_command_begin(dev, why, sizeof why) == 0); }
-      NEED(rwa_resolve(dev, ms, 0, t, 0, 0, why, sizeof why) == 0); NEED(rwa_command_submit(dev, &fence, why, sizeof why) == 0); NEED(rwa_command_poll(dev, fence, true, why, sizeof why) == 0);
+      if (way == 3) { NEED(rwa_command_submit(dev, &fence, why, sizeof why) == 0); NEED(finished(fence)); NEED(rwa_command_begin(dev, why, sizeof why) == 0); }
+      NEED(rwa_resolve(dev, ms, 0, t, 0, 0, why, sizeof why) == 0); NEED(rwa_command_submit(dev, &fence, why, sizeof why) == 0); NEED(finished(fence));
       if (way != 2) is4(t, 2, 13, 255, 0, 0, n); if (way != 1) is4(t, 13, 2, 0, 0, 255, n); }
 }
 static void t_visibility(void)

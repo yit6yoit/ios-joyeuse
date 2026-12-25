@@ -296,8 +296,13 @@ int rwa_command_submit(struct rwa_device *d,uint64_t *fence,char *why,size_t n)
 }
 int rwa_command_poll(struct rwa_device *d,uint64_t fence,bool give_up,char *why,size_t n)
 {
+   return rwa_command_wait(d,fence,0,give_up,why,n);
+}
+/* 0 done, 1 not yet (after ns), -1 lost. give_up: the caller's own time is over, so "not yet" means a hung GPU. */
+int rwa_command_wait(struct rwa_device *d,uint64_t fence,uint64_t ns,bool give_up,char *why,size_t n)
+{
    if(!d){say(why,n,"no device for command completion");return -1;}
-   int e=sweet_transport_poll_fence(fence);
+   int e=sweet_transport_wait_fence(fence,ns);
    if(!e)return 0;
    if(e==ETIMEDOUT && !give_up)return 1;
    d->lost=true;

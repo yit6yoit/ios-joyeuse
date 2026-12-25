@@ -26,6 +26,7 @@ int sweet_transport_command_begin(void);
 void sweet_transport_command_end(void);
 uint64_t sweet_transport_submitted_fence(void);
 int sweet_transport_poll_fence(uint64_t);
+int sweet_transport_wait_fence(uint64_t, uint64_t ns);
 int rwa_command_begin(struct rwa_device *, char *, size_t);
 int rwa_command_end(struct rwa_device *, char *, size_t);
 /* Asynchronous end: hands the transaction to the GPU without waiting and
@@ -34,6 +35,7 @@ int rwa_command_end(struct rwa_device *, char *, size_t);
  * pending, -1 on failure or when give_up is set and it is still pending. */
 int rwa_command_submit(struct rwa_device *, uint64_t *, char *, size_t);
 int rwa_command_poll(struct rwa_device *, uint64_t, bool, char *, size_t);
+int rwa_command_wait(struct rwa_device *, uint64_t, uint64_t ns, bool, char *, size_t);
 /* 26c: levels/layers (may be NULL = level 0, layer 0) are the colour attachments' MTLRenderPass level/slice */
 int rwa_clear(struct rwa_device *, struct rwa_texture *const *, unsigned, unsigned,
               const float [8][4], struct rwa_texture *, const float *, const unsigned *,

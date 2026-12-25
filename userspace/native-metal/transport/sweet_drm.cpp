@@ -915,7 +915,8 @@ extern "C" uint64_t sweet_transport_submitted_fence(void) {
 // Non-blocking completion check for the asynchronous completion thread. The
 // kernel call runs without the transport lock, so a check never stalls the
 // render thread's submissions; only the bookkeeping after it is serialized.
-extern "C" int sweet_transport_poll_fence(uint64_t fence) {
+// ns: how long to wait for it; 0 only asks. The kernel sleeps 0.1 ms at a time without holding its lock.
+extern "C" int sweet_transport_wait_fence(uint64_t fence,uint64_t ns) {
     io_connect_t connection;
     {
         Lock lock;
@@ -923,7 +924,7 @@ extern "C" int sweet_transport_poll_fence(uint64_t fence) {
         if(!fence || fence<=state.completed){retire_dirty(state.completed);return 0;}
         connection=state.connection;
     }
-    NativeAdrenoAbiWaitFence req{fence,0};
+    NativeAdrenoAbiWaitFence req{fence,ns};
     int e=error(IOConnectCallStructMethod(connection,NativeAdrenoMethodWaitFence,&req,sizeof req,nullptr,nullptr));
     if(e)return e;
     Lock lock;
@@ -931,6 +932,7 @@ extern "C" int sweet_transport_poll_fence(uint64_t fence) {
     retire_dirty(state.completed);
     return 0;
 }
+extern "C" int sweet_transport_poll_fence(uint64_t fence) {return sweet_transport_wait_fence(fence,0);}
 
 // Diagnostics without a rebuild: /var/local/sweet-native-env holds KEY=VALUE
 // lines for Mesa (FD_*, IR3_*, MESA_*, GALLIUM_*, SWEET_*), applied before freedreno
