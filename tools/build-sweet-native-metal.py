@@ -345,14 +345,13 @@ def adapt_depth_tiles(mesa):
         "key->zsbuf_cpp[1] = rsc->stencil->layout.cpp / fd_resource_nr_samples(&rsc->stencil->b.b) * pfb->samples;"))
 
 def adapt_job_start(mesa):
-    # The same at the start of a job: the caches are emptied while the last job, mostly another program's, may still be reading.
-    # SWEET_OLD_DIRECT with 512 in the sum = without this wait.
-    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
+    # An experiment for the black corners: a wait before the caches are emptied at the start of a job (SWEET_DESC with 16 in the sum).
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s='extern "C" int sweet_desc_mode(void);\n'+p.read_text()
     s=exact(s,"""   if (CHIP == A6XX) {
       fd6_cache_inv<CHIP>(ctx, ring);
    } else {
 ""","""   if (CHIP == A6XX) {
-      if (sweet_direct(512))
+      if (sweet_desc_mode() & 16)
          OUT_WFI5(ring);
       fd6_cache_inv<CHIP>(ctx, ring);
    } else {
@@ -366,20 +365,17 @@ def adapt_fb_read_wait(mesa):
     # nothing (zeros). Core Animation draws the shadows of the icons' names and the corners of widgets that way: black
     # boxes and old text, which stay in one of the screen's two pictures and so blink. Mesa's own framebuffer barrier
     # (fd6_texture_barrier) and its Vulkan driver wait as well.
-    # One wait after flush and invalidation is not enough: the invalidation takes effect at once, while an earlier draw that reads the
-    # target too (Core Animation saves the corners under a widget that way) may still be running and fills the texture cache
-    # with the old contents again. Black corners, or pieces of the picture before, one triangle each. So: flush, wait, then
-    # invalidate, wait. SWEET_FB_READ_WAIT in sweet-native-env: 3 (normal) = this, before the first draw that reads the target; 4 = before
-    # every one; 1, 2 = the same with only the last wait; 0 = with none.
+    # SWEET_FB_READ_WAIT in sweet-native-env: 1 (normal) = before the first draw that reads the target, 2 = before every one, 3 and 4 = the
+    # same with another wait between flush and invalidation, 0 = without. None of them cures the black corners of widgets (adapt_canvas_description).
     # "wait=N" in sweet-native-live does the same to a program that is running (native_live in sweet_native_ext.c).
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_draw.cc'
-    p.write_text('#include <stdlib.h>\nextern "C" int sweet_live_fb_wait;\n'+exact(p.read_text(),"""   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
+    p.write_text('#include <stdlib.h>\nextern "C" int sweet_live_fb_wait, sweet_desc_mode(void);\n'+exact(p.read_text(),"""   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
       ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
 ""","""   if (unlikely(emit.fs->fb_read)) {
       static int sweet_wait = -1;
       if (sweet_wait < 0) {
          const char *e = getenv("SWEET_FB_READ_WAIT");
-         sweet_wait = e && *e ? atoi(e) : 3;
+         sweet_wait = e && *e ? atoi(e) : 1;
       }
       const int wait = sweet_live_fb_wait >= 0 ? sweet_live_fb_wait : sweet_wait;
       if (!ctx->batch->prev_draw_read_fb || wait == 2 || wait == 4) {
@@ -388,8 +384,61 @@ def adapt_fb_read_wait(mesa):
          ctx->batch->barrier |= (wait >= 3 ? 0 : FD6_FLUSH_CCU_COLOR) | FD6_INVALIDATE_CACHE |
                                 (wait ? FD6_WAIT_FOR_IDLE : 0);
       }
+   } else if (ctx->batch->prev_draw_read_fb && (sweet_desc_mode() & 4)) {
+      ctx->batch->barrier |= FD6_WAIT_FOR_IDLE;
    }
 """))
+
+def adapt_canvas_description(mesa):
+    # The description of the canvas a shader reads lies in memory of its own ("bindless") and is fetched when the shader runs. To find out whether an old
+    # one is ever used, SWEET_DESC (or "desc=N" in sweet-native-live) adds up: 1 = the cache of descriptions is emptied after the new address is
+    # set, as Mesa's Vulkan driver does, not only before; 2 = the descriptions are loaded ahead of the draw; 4 = a wait after a draw that read the canvas; 8 = their memory is
+    # not used again for the next 4096 of them.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_image.cc';s=p.read_text()
+    s='extern "C" int sweet_desc_mode(void);\n'+s
+    s=exact(s,"""   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
+      ctx->batch->submit, 16 * 4, FD_RINGBUFFER_STREAMING);
+""","""   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
+      ctx->batch->submit, 32 * 4, FD_RINGBUFFER_STREAMING);
+""")
+    s=exact(s,"""      if (unlikely(append_fb_read)) {
+         /* Reserve A6XX_MAX_RENDER_TARGETS image slots for fb-read */
+""","""      if (unlikely(append_fb_read)) {
+         if (sweet_desc_mode() & 8) {
+            static struct fd_bo *kept[4096];
+            static unsigned next;
+            struct fd_bo *old = p_atomic_xchg(&kept[p_atomic_inc_return(&next) % ARRAY_SIZE(kept)], fd_bo_ref(set->bo));
+            if (old)
+               fd_bo_del(old);
+         }
+         /* Reserve A6XX_MAX_RENDER_TARGETS image slots for fb-read */
+""")
+    s=exact(s,"""         OUT_REG(ring, A6XX_HLSQ_BINDLESS_BASE_DESCRIPTOR(
+               idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
+         ));
+      }
+""","""         OUT_REG(ring, A6XX_HLSQ_BINDLESS_BASE_DESCRIPTOR(
+               idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
+         ));
+      }
+      if (append_fb_read && (sweet_desc_mode() & 1))
+         OUT_REG(ring, HLSQ_INVALIDATE_CMD(CHIP, .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff));
+      if (append_fb_read && (sweet_desc_mode() & 2))
+         OUT_PKT(ring, CP_LOAD_STATE6_FRAG,
+            CP_LOAD_STATE6_0(
+                  .dst_off     = 0,
+                  .state_type  = ST6_CONSTANTS,
+                  .state_src   = SS6_BINDLESS,
+                  .state_block = SB6_FS_TEX,
+                  .num_unit    = ctx->batch->framebuffer.nr_cbufs,
+            ),
+            CP_LOAD_STATE6_EXT_SRC_ADDR(
+                  .qword = ((uint64_t)idx << 28) |
+                     (IR3_BINDLESS_DESC_COUNT - 1 - A6XX_MAX_RENDER_TARGETS) * FDL6_TEX_CONST_DWORDS,
+            ),
+         );
+""")
+    p.write_text(s)
 
 def adapt_canvas_layer(mesa):
     # A shader that reads the colour target under it reads (x, y, layer, sample). Mesa takes the layer from a varying; when the
@@ -1716,6 +1765,8 @@ def prepare_mesa(donor,archive):
     adapt_buffer_images(mesa)
     adapt_depth_tiles(mesa)
     adapt_fb_read_wait(mesa)
+    adapt_job_start(mesa)
+    adapt_canvas_description(mesa)
     adapt_canvas_layer(mesa)
     adapt_block_sizes(mesa)
     adapt_leftovers(mesa)

@@ -895,6 +895,12 @@ int dispatch(unsigned n,void *data,size_t bytes) {
 
 // Called only by the native backend's serialized command transaction.
 // Set by native_live() (sweet_native_ext.c) from /var/local/sweet-native-live while a program runs; -1 = as started.
+extern "C" int sweet_live_desc;
+int sweet_live_desc=-1;
+extern "C" int sweet_desc_mode(void) {
+   static const int start=getenv("SWEET_DESC")?atoi(getenv("SWEET_DESC")):0;
+   return sweet_live_desc>=0?sweet_live_desc:start;
+}
 extern "C" {int sweet_live_hidden=-1,sweet_live_poll=-1,sweet_live_fb_wait=-1,sweet_live_clean=-1,sweet_live_pool=-1,sweet_live_sync=-1;}
 extern "C" int sweet_transport_command_begin(void) {
     Lock lock;if(state.command_active)return EBUSY;

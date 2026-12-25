@@ -239,7 +239,7 @@ static void t_behind(void)
     if (wrong) bad("%u of %u boxes read an old background (first: picture %d, box %d: %d %d %d, wanted %d %d ..)", wrong, boxes, first[0], first[1], first[2], first[3], first[4], first[5], first[6]);
 }
 /* A slow draw that reads the target is still running when the target is painted over and read again: the second read has to see the new paint, not what the
- * slow one has just fetched. Meant for FD_MESA_DEBUG=sysmem. SWEET_FB_READ_WAIT=1 = the old order, which fails. LATE=rounds. */
+ * slow one has just fetched. LATE=rounds. */
 static void t_late(void)
 {
     enum { W = 1125, H = 2436 }; const unsigned rounds = getenv("LATE") ? (unsigned)atoi(getenv("LATE")) : 24; NSError *e = nil;
