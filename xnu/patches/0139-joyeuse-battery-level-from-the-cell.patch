@@ -1,0 +1,222 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: battery level from the measured cell, right from the start
+
+The level began at the gauge's power-on OCV, which after a warm start is the one of the last real power-on: 30 % shown with 4 to 14 %
+left. It then only counted current, corrected near rest alone, and with a resistance of 80 mOhm that nobody had measured. Current that
+reaches the cell past the gauge was never seen.
+
+The cell was measured from 1900 samples in 27 logs: 100 mOhm at once, 40 mOhm more within 2 minutes. The level starts at what the voltage
+says with that taken out, and follows it all the time. Against a run that ended empty (current counted back from 3.4 V) it was 16 points
+off before and is within 3.3 points now, 4.8 in the first five minutes.
+
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index af9b070..af8bf40 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -39,6 +39,7 @@ private:
+ 	bool fTimerAdded, fRunning, fReal;
+ 	int fLastMode;
+ 	struct sweetbat_soc fTrack;     /* SOC tracker (coulomb counting + OCV correction), 0.01 % */
++	struct sweetbat_cell fCell;     /* the cell's resistance and curve (0139) */
+ 	bool fHaveGood;         /* at least one fully valid measurement was published */
+ 	unsigned fFailCount;    /* consecutive invalid measurements while holding the last good values */
+ 	unsigned fTicksSincePoll;
+@@ -86,6 +87,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
+ 	sweetbat_soc_reset(&fTrack);
++	bzero(&fCell, sizeof(fCell));
+ 	fHaveGood = false;
+ 	fFailCount = 0;
+ 	fTicksSincePoll = 0;
+@@ -181,9 +183,9 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	/* Real hardware JEITA comparator state (SMB5 CHGR status 7), not a numeric temperature. */
+ 	putNumber("SweetBatteryTemperatureBand", fTempBand);
+ 	putBool("SweetBatterySocFromProfile", fSocFromProfile);
+-	putBool("SweetBatteryRbatAssumed", fRbatMohm == 0);
++	putBool("SweetBatteryRbatAssumed", false);     /* measured on this phone, SWEETBAT_CELL_R0_MOHM */
+ 	putNumber("SweetBatterySeedSource", (UInt32)fSeedSource);     /* 0 none, 1 saved SDAM, 2 power-on OCV */
+-	putNumber("SweetBatterySocMethod", fAnchored ? 3 : 2);     /* 3 = anchored + coulomb counting, 2 = loaded-voltage estimate + coulomb counting */
++	putNumber("SweetBatterySocMethod", fAnchored ? 3 : 2);     /* 3 = counted and corrected from the voltage */
+ 	putBool("SweetBatterySdamValid", fSdamValid);
+ 	putNumber("SweetBatteryRbatMohm", fRbatMohm);
+ 	putNumber("SweetBatteryAndroidSavedSOC", fSdamSoc);
+@@ -375,41 +377,30 @@ SweetBattery::poll(void)
+ 	}
+ 	fTempBand = (temperature & 0x08u) ? 4 : (temperature & 0x04u) ? 3 :
+ 	    (temperature & 0x20u) ? 2 : (temperature & 0x10u) ? 1 : 0;
+-	const int dischargeMa = currentValid ? -ma : 0;     /* positive = discharging */
+-	const bool rbatKnown = fRbatMohm != 0;
+-	const unsigned rbatEff = rbatKnown ? fRbatMohm : SWEETBAT_DEFAULT_RBAT_MOHM;
+-	const unsigned ocv = sweetbat_ocv_dmv(mv, dischargeMa, currentValid ? rbatEff : 0);
+-	const int raw = (int)sweetbat_soc_from_ocv(ocv, charging);
+ 	const unsigned dtMs = fTicksSincePoll * SWEETBAT_TICK_MS;
++	unsigned ocv = 0;
++	const int raw = sweetbat_cell_estimate(&fCell, !fTrack.init, mv, ma, currentValid, dtMs, &ocv);
+ 	fTicksSincePoll = 0;
++	int soc;
+ 	if (!fTrack.init) {
+ 		int src = SWEETBAT_SEED_NONE;
+-		const int seed = sweetbat_choose_seed(fSdamSeed, fPonSeed, &src);
+ 
+-		if (fSdamSeed >= 0 && fPonSeed >= 0 && src == SWEETBAT_SEED_PON) {
+-			IOLog("SWEET BATTERY: saved SDAM SOC %d.%02d%% disagrees with the power-on OCV %d.%02d%% by more than %d points; treating the saved state as stale\n",
+-			    fSdamSeed / 100, fSdamSeed % 100, fPonSeed / 100, fPonSeed % 100, SWEETBAT_SEED_DISAGREE / 100);
+-		}
+-		if (seed >= 0) {
+-			fTrack.soc = seed;
+-			fTrack.init = 1;
+-			fAnchored = true;
+-			fSeedSource = src;
+-			IOLog("SWEET BATTERY: SOC anchored to the %s value %d.%02d%% (loaded-voltage estimate was %d.%02d%%)\n",
+-			    src == SWEETBAT_SEED_SDAM ? "saved SDAM" : "power-on OCV", seed / 100, seed % 100, raw / 100, raw % 100);
+-		}
+-	}
+-	int soc;
+-	if (fAnchored) {
+-		soc = sweetbat_soc_step_anchored(&fTrack, ma, currentValid, dtMs);
+-		(void)sweetbat_soc_rest_pull(&fTrack, raw, ma, currentValid);
++		fTrack.soc = soc = sweetbat_cell_seed(raw, fPonSeed, &src);
++		fTrack.init = 1;
++		fAnchored = true;
++		fSeedSource = src;
++		IOLog("SWEET BATTERY: level starts at %d.%02d%% (%s; from the voltage %d.%02d%%, gauge at its last power-on %d.%02d%%)\n",
++		    soc / 100, soc % 100, src == SWEETBAT_SEED_PON ? "the gauge's reading is of this start" : "voltage",
++		    raw / 100, raw % 100, fPonSeed / 100, fPonSeed < 0 ? 0 : fPonSeed % 100);
++	} else {
++		(void)sweetbat_soc_step_anchored(&fTrack, ma, currentValid, dtMs);
++		(void)sweetbat_cell_correct(&fCell, &fTrack, raw, ma, currentValid, dtMs);
+ 		soc = fTrack.soc;
+-		const int cap = sweetbat_lowv_cap(mv, charging);
++		/* a cable that brings less than the phone uses does not charge */
++		const int cap = sweetbat_lowv_cap(mv, charging && (!currentValid || ma > 0));
+ 		if (soc > cap) {
+ 			fTrack.soc = soc = cap;
+ 		}
+-	} else {
+-		soc = sweetbat_soc_step(&fTrack, raw, ma, currentValid, dtMs, rbatKnown);
+ 	}
+ 	const bool full = sweetbat_full_ok(terminate, soc);
+ 	if (terminate && !full) {
+@@ -425,9 +416,9 @@ SweetBattery::poll(void)
+ 	const int shown = (!fFullLatched && soc > 9949) ? 9949 : soc;
+ 	fSocFromProfile = true;
+ 	/* Diagnostics for tuning: one line per full measurement (30 s, or at once on a charger/USB change). */
+-	IOLog("SWEET BATTERY: poll %umV %dmA(valid=%d) ocv=%u.%umV raw=%d.%02d%% track=%d.%02d%% shown=%d.%02d%% ext=%d cap=%d chg=%d term=%d full=%d state=%u band=%u rbat=%u(%s) dt=%ums\n",
++	IOLog("SWEET BATTERY: poll %umV %dmA(valid=%d) ocv=%u.%umV raw=%d.%02d%% track=%d.%02d%% shown=%d.%02d%% ext=%d cap=%d chg=%d term=%d full=%d state=%u band=%u slow=%dmV curve=%d dt=%ums\n",
+ 	    mv, ma, currentValid, ocv / 10, ocv % 10, raw / 100, raw % 100, soc / 100, soc % 100, shown / 100, shown % 100,
+-	    external, capable, charging, terminate, full, state, fTempBand, rbatEff, rbatKnown ? "gauge" : "assumed", dtMs);
++	    external, capable, charging, terminate, full, state, fTempBand, (int)(fCell.uUv / 1000), fCell.hyst, dtMs);
+ 	lowBattery(mv, ma, currentValid, charging, dtMs);
+ 	publish((unsigned)((shown + 50) / 100), mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+diff --git a/iokit/Kernel/arm/SweetBatterySoc.h b/iokit/Kernel/arm/SweetBatterySoc.h
+index abba190..31eed2a 100644
+--- a/iokit/Kernel/arm/SweetBatterySoc.h
++++ b/iokit/Kernel/arm/SweetBatterySoc.h
+@@ -232,6 +232,105 @@ sweetbat_soc_rest_pull(struct sweetbat_soc *s, int raw, int ma, int currentValid
+ 	return pull;
+ }
+ 
++/*
++ * joyeuse 0139: a level that is right from the start and stays right.
++ *
++ * Measured on this phone (1900 samples in 27 logs of 23 to 25 December, fitted per 40 minutes): the cell with its connections has
++ * 100 mOhm at once and 40 mOhm more with a time constant of 2 minutes; the 80 mOhm assumed before read up to 10 points too low under
++ * load. Two more errors: the count began at the power-on OCV, which after a warm start is the one of the last real power-on (30 % shown
++ * with 4 to 14 % left), and current that reaches the cell past the gauge (a supply at its terminals: 100 to 600 mA) is never counted.
++ * So the voltage corrects the count all the time, with the resistance taken out, and the start value is that estimate; the power-on OCV
++ * is used only where it agrees, as then it is fresh and the better one.
++ */
++#define SWEETBAT_CELL_R0_MOHM   100
++#define SWEETBAT_CELL_R1_MOHM   40
++#define SWEETBAT_CELL_TAU_MS    120000
++#define SWEETBAT_CELL_HYST_MAH  100     /* charge after which the other OCV curve (charging / discharging) holds */
++#define SWEETBAT_CELL_AGREE     600     /* 6 points: the power-on OCV is of this start */
++#define SWEETBAT_CELL_REST_MS   300000  /* time constants of the correction: at rest, under load, nearly empty, just started */
++#define SWEETBAT_CELL_LOAD_MS   600000
++#define SWEETBAT_CELL_EMPTY_MS  120000
++#define SWEETBAT_CELL_START_MS  60000
++#define SWEETBAT_CELL_STARTED   300000  /* "just started" lasts this long */
++struct sweetbat_cell {
++	long long uUv;          /* slow part of the voltage drop, uV, sign of the current */
++	int lastMa;
++	int hyst;               /* 0 discharging curve ... 1000 charging curve */
++	long long hystRem;
++	unsigned ageMs;
++	long long pullRem;
++};
++
++/* SOC estimate (0.01 %) from the loaded voltage; also moves the cell's own state on by dtMs. ma: positive = charging. */
++static inline int
++sweetbat_cell_estimate(struct sweetbat_cell *c, int first, unsigned mv, int ma, int currentValid, unsigned dtMs, unsigned *ocvDmv)
++{
++	if (!currentValid) {
++		ma = first ? 0 : c->lastMa;
++	}
++	if (first) {
++		/* the phone has been running for longer than the time constant (boot loader, the system before) */
++		c->uUv = (long long)ma * SWEETBAT_CELL_R1_MOHM;
++		c->hyst = ma > 50 ? 700 : 300;
++		c->hystRem = c->pullRem = 0;
++		c->ageMs = 0;
++	} else {
++		const long long mean = ((long long)ma + c->lastMa) / 2, goal = mean * SWEETBAT_CELL_R1_MOHM;
++		const unsigned dt = dtMs > SWEETBAT_MAX_DT_MS ? SWEETBAT_MAX_DT_MS : dtMs;
++
++		/* 1 - exp(-x) as x / (1 + x/2) / ... : x/(1+x/2+x*x/8) is within 2 % for x <= 1 */
++		const long long x = (long long)dt * 1000 / SWEETBAT_CELL_TAU_MS;
++		const long long a = x * 1000 / (1000 + x / 2 + x * x / 8000);
++		c->uUv += (goal - c->uUv) * a / 1000;
++		c->hystRem += mean * (long long)dt * 1000;
++		const long long full = 3600000LL * SWEETBAT_CELL_HYST_MAH;
++		const int d = (int)(c->hystRem / full);
++		c->hystRem -= (long long)d * full;
++		c->hyst = sweetbat_clamp(c->hyst + d, 0, 1000);
++		c->ageMs = c->ageMs > 0x7fffffffu - dt ? c->ageMs : c->ageMs + dt;
++	}
++	c->lastMa = ma;
++	const long long uv = (long long)mv * 1000 - (long long)ma * SWEETBAT_CELL_R0_MOHM - c->uUv;
++	const unsigned dmv = uv <= 0 ? 0 : (unsigned)(uv / 100);
++	const int lo = (int)sweetbat_soc_from_ocv(dmv, 0), hi = (int)sweetbat_soc_from_ocv(dmv, 1);
++
++	*ocvDmv = dmv;
++	return (lo * (1000 - c->hyst) + hi * c->hyst) / 1000;
++}
++
++/* Start value: the estimate, or the power-on OCV when it is close (then it was taken at this very start, at rest). -1 = none. */
++static inline int
++sweetbat_cell_seed(int estimate, int ponSeed, int *source)
++{
++	if (ponSeed >= 0 && sweetbat_abs(ponSeed - estimate) <= SWEETBAT_CELL_AGREE) {
++		*source = SWEETBAT_SEED_PON;
++		return ponSeed;
++	}
++	*source = SWEETBAT_SEED_NONE;
++	return estimate;
++}
++
++/* After the counted step: move towards the estimate with a time constant that depends on how good it is just now. */
++static inline int
++sweetbat_cell_correct(struct sweetbat_cell *c, struct sweetbat_soc *s, int estimate, int ma, int currentValid, unsigned dtMs)
++{
++	const unsigned dt = dtMs > SWEETBAT_MAX_DT_MS ? SWEETBAT_MAX_DT_MS : dtMs;
++	long long tau = currentValid && sweetbat_abs(ma) <= SWEETBAT_REST_MA ? SWEETBAT_CELL_REST_MS : SWEETBAT_CELL_LOAD_MS;
++
++	if (estimate < 1000) {
++		tau = SWEETBAT_CELL_EMPTY_MS;           /* the curve is steep there: the voltage knows best */
++	}
++	if (c->ageMs < SWEETBAT_CELL_STARTED) {
++		tau = SWEETBAT_CELL_START_MS;
++	}
++	const long long acc = c->pullRem + (long long)(estimate - s->soc) * dt;
++	const int d = (int)(acc / (tau + dt));
++
++	c->pullRem = d ? 0 : acc;
++	s->soc = sweetbat_clamp(s->soc + d, 0, 10000);
++	return d;
++}
++
+ /* Ceiling (0.01 %) from the battery voltage near cutoff (DT: vbatt-cutoff 3.4 V, vbatt-low 3.5 V). */
+ static inline int
+ sweetbat_lowv_cap(unsigned mv, int charging)

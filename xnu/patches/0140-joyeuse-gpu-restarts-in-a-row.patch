@@ -1,0 +1,47 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: only GPU restarts in a row end the session
+
+After 100 restarts of a hung GPU the kernel gave up and the phone restarted itself. They were counted since the start, so a phone that
+stays on for long gets there too. One is now forgiven every 20 s. The lines about dropped GPU accesses are limited per 10 s instead of to
+the first 100 of a boot.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+index 0f6a40c..7029f02 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -156,14 +156,20 @@ void last_words()
+  * program whose job ran gets the blame. False: it cannot go on. Lock held. */
+ bool restart(const char *why)
+ {
+- if(sweet_gpu_stuck_ms<=0 || backend.lost || backend.vm->poisoned() || sweet_gpu_restarts>=100)return false;
++ /* A GPU that hangs again and again ends in a restart of the phone. That is about restarts in a row: one is forgiven every 20 s, or
++  * a phone that is on for weeks gets there too (and one did, after a night of tests: 100 since the start). */
++ static uint32_t held;
++ static uint64_t forgiven;
++ const uint64_t now=backend.clock.now_us(backend.clock.cookie),past=(now-forgiven)/20000000;
++ if(past) {held=past<held?held-(uint32_t)past:0;forgiven+=past*20000000;}
++ if(sweet_gpu_stuck_ms<=0 || backend.lost || backend.vm->poisoned() || held>=100)return false;
+  uint32_t queue=0;
+  const uint32_t fence=backend.submit->oldest(&queue);
+  const uint64_t began=backend.clock.now_us(backend.clock.cookie);
+  sweet_native_adreno_fault_report(why);
+  last_words();
+  if(sweet_native_adreno_restart() || backend.submit->restarted()!=kIOReturnSuccess)return false;
+- ++sweet_gpu_restarts;
++ ++sweet_gpu_restarts;++held;
+  IOLog("SWEET RENDER: GPU restarted (%d) after job %u of queue %u, last submit %s, in %llu us\n",sweet_gpu_restarts,fence,queue,last_submitter,
+    backend.clock.now_us(backend.clock.cookie)-began);
+  if(fence)blame(queue);
+@@ -236,7 +242,11 @@ extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,
+  const int n=++sweet_gpu_bad_accesses;
+  /* the low byte of the source names the block: 0 CP, 1 to 3 shaders, textures and vertices, 4 colour cache, 5 flags of compressed
+   * images, 6 CDP */
+- if(n<=100 || n%100==0)
++ /* joyeuse: at most 40 lines in 10 s, so that a later fault is seen too (it was the first 100 of a boot) */
++ static uint64_t lines_from;static unsigned lines;
++ const uint64_t now=backend.clock.now_us(backend.clock.cookie);
++ if(now-lines_from>=10000000) {lines_from=now;lines=0;}
++ if(lines++<40)
+   {
+    char what[96]="";
+    if(backend.vm)backend.vm->explain(address,what,sizeof what);
