@@ -344,20 +344,6 @@ def adapt_depth_tiles(mesa):
     p.write_text(exact(text,"key->zsbuf_cpp[1] = rsc->stencil->layout.cpp * pfb->samples;",
         "key->zsbuf_cpp[1] = rsc->stencil->layout.cpp / fd_resource_nr_samples(&rsc->stencil->b.b) * pfb->samples;"))
 
-def adapt_job_start(mesa):
-    # An experiment for the black corners: a wait before the caches are emptied at the start of a job (SWEET_DESC with 16 in the sum).
-    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s='extern "C" int sweet_desc_mode(void);\n'+p.read_text()
-    s=exact(s,"""   if (CHIP == A6XX) {
-      fd6_cache_inv<CHIP>(ctx, ring);
-   } else {
-""","""   if (CHIP == A6XX) {
-      if (sweet_desc_mode() & 16)
-         OUT_WFI5(ring);
-      fd6_cache_inv<CHIP>(ctx, ring);
-   } else {
-""")
-    p.write_text(s)
-
 def adapt_fb_read_wait(mesa):
     # A shader that reads the colour target under it (Metal's [[color(n)]]) reads it through the texture cache. The donor
     # asks for a flush of the colour cache before the first such draw, but the flush is only a request: without a wait the
@@ -365,11 +351,10 @@ def adapt_fb_read_wait(mesa):
     # nothing (zeros). Core Animation draws the shadows of the icons' names and the corners of widgets that way: black
     # boxes and old text, which stay in one of the screen's two pictures and so blink. Mesa's own framebuffer barrier
     # (fd6_texture_barrier) and its Vulkan driver wait as well.
-    # SWEET_FB_READ_WAIT in sweet-native-env: 1 (normal) = before the first draw that reads the target, 2 = before every one, 3 and 4 = the
-    # same with another wait between flush and invalidation, 0 = without. None of them cures the black corners of widgets (adapt_canvas_description).
+    # SWEET_FB_READ_WAIT=0 in sweet-native-env = without the wait, 2 = before every draw that reads the target;
     # "wait=N" in sweet-native-live does the same to a program that is running (native_live in sweet_native_ext.c).
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_draw.cc'
-    p.write_text('#include <stdlib.h>\nextern "C" int sweet_live_fb_wait, sweet_desc_mode(void);\n'+exact(p.read_text(),"""   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
+    p.write_text('#include <stdlib.h>\nextern "C" int sweet_live_fb_wait;\n'+exact(p.read_text(),"""   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
       ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
 ""","""   if (unlikely(emit.fs->fb_read)) {
       static int sweet_wait = -1;
@@ -378,14 +363,9 @@ def adapt_fb_read_wait(mesa):
          sweet_wait = e && *e ? atoi(e) : 1;
       }
       const int wait = sweet_live_fb_wait >= 0 ? sweet_live_fb_wait : sweet_wait;
-      if (!ctx->batch->prev_draw_read_fb || wait == 2 || wait == 4) {
-         if (wait >= 3)
-            fd6_emit_flushes<CHIP>(ctx, ctx->batch->draw, FD6_FLUSH_CCU_COLOR | FD6_WAIT_FOR_IDLE);
-         ctx->batch->barrier |= (wait >= 3 ? 0 : FD6_FLUSH_CCU_COLOR) | FD6_INVALIDATE_CACHE |
+      if (!ctx->batch->prev_draw_read_fb || wait > 1)
+         ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE |
                                 (wait ? FD6_WAIT_FOR_IDLE : 0);
-      }
-   } else if (ctx->batch->prev_draw_read_fb && (sweet_desc_mode() & 4)) {
-      ctx->batch->barrier |= FD6_WAIT_FOR_IDLE;
    }
 """))
 
@@ -549,69 +529,6 @@ fd6_emit_sysmem_prep(""")
 
    fd6_emit_flushes<CHIP>(batch->ctx, ring,
                           FD6_FLUSH_CCU_COLOR |
-""")
-    p.write_text(s)
-
-def adapt_canvas_description(mesa):
-    # The description of the canvas a shader reads lies in memory of its own ("bindless") and is fetched when the shader runs. To find out whether an old
-    # one is ever used, SWEET_DESC (or "desc=N" in sweet-native-live) adds up: 1 = the cache of descriptions is emptied after the new address is
-    # set, as Mesa's Vulkan driver does, not only before; 2 = the descriptions are loaded ahead of the draw; 4 = a wait after a draw that read the canvas; 8 = their memory is
-    # not used again for the next 4096 of them; 32 = no change, but every buffer that comes back from the store is looked up in the kernel's own
-    # count of jobs: is one that uses it still running?
-    p=mesa/'src/freedreno/drm/freedreno_bo_cache.c'
-    p.write_text(exact(p.read_text(),"""         p_atomic_set(&bo->refcnt, 1);
-         bo->reloc_flags = FD_RELOC_FLAGS_INIT;
-         bucket->hits++;
-""","""         extern int sweet_desc_mode(void), sweet_bo_busy(uint32_t handle);
-         if ((sweet_desc_mode() & 32) && sweet_bo_busy(bo->handle))
-            fprintf(stderr, "SweetNativeMetal: CHECK MEMORY: a buffer of %u bytes comes back while a job still uses it\\n", bo->size);
-         p_atomic_set(&bo->refcnt, 1);
-         bo->reloc_flags = FD_RELOC_FLAGS_INIT;
-         bucket->hits++;
-"""))
-    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_image.cc';s=p.read_text()
-    s='extern "C" int sweet_desc_mode(void);\n'+s
-    s=exact(s,"""   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
-      ctx->batch->submit, 16 * 4, FD_RINGBUFFER_STREAMING);
-""","""   struct fd_ringbuffer *ring = fd_submit_new_ringbuffer(
-      ctx->batch->submit, 32 * 4, FD_RINGBUFFER_STREAMING);
-""")
-    s=exact(s,"""      if (unlikely(append_fb_read)) {
-         /* Reserve A6XX_MAX_RENDER_TARGETS image slots for fb-read */
-""","""      if (unlikely(append_fb_read)) {
-         if (sweet_desc_mode() & 8) {
-            static struct fd_bo *kept[4096];
-            static unsigned next;
-            struct fd_bo *old = p_atomic_xchg(&kept[p_atomic_inc_return(&next) % ARRAY_SIZE(kept)], fd_bo_ref(set->bo));
-            if (old)
-               fd_bo_del(old);
-         }
-         /* Reserve A6XX_MAX_RENDER_TARGETS image slots for fb-read */
-""")
-    s=exact(s,"""         OUT_REG(ring, A6XX_HLSQ_BINDLESS_BASE_DESCRIPTOR(
-               idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
-         ));
-      }
-""","""         OUT_REG(ring, A6XX_HLSQ_BINDLESS_BASE_DESCRIPTOR(
-               idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
-         ));
-      }
-      if (append_fb_read && (sweet_desc_mode() & 1))
-         OUT_REG(ring, HLSQ_INVALIDATE_CMD(CHIP, .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff));
-      if (append_fb_read && (sweet_desc_mode() & 2))
-         OUT_PKT(ring, CP_LOAD_STATE6_FRAG,
-            CP_LOAD_STATE6_0(
-                  .dst_off     = 0,
-                  .state_type  = ST6_CONSTANTS,
-                  .state_src   = SS6_BINDLESS,
-                  .state_block = SB6_FS_TEX,
-                  .num_unit    = ctx->batch->framebuffer.nr_cbufs,
-            ),
-            CP_LOAD_STATE6_EXT_SRC_ADDR(
-                  .qword = ((uint64_t)idx << 28) |
-                     (IR3_BINDLESS_DESC_COUNT - 1 - A6XX_MAX_RENDER_TARGETS) * FDL6_TEX_CONST_DWORDS,
-            ),
-         );
 """)
     p.write_text(s)
 
@@ -1940,8 +1857,6 @@ def prepare_mesa(donor,archive):
     adapt_buffer_images(mesa)
     adapt_depth_tiles(mesa)
     adapt_fb_read_wait(mesa)
-    adapt_job_start(mesa)
-    adapt_canvas_description(mesa)
     adapt_canvas_layer(mesa)
     adapt_block_sizes(mesa)
     adapt_leftovers(mesa)
