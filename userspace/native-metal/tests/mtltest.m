@@ -628,7 +628,15 @@ static void t_half_read(void)
 /* An app that frees its memory in the moment it lets go of the buffer over it: nothing may appear at the freed address, and what the app keeps must keep its bytes. */
 static volatile int freed_go; static vm_address_t freed_at; static vm_size_t freed_n;
 static void *freed_free(void *delay) { while (!freed_go) ; const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t < (uintptr_t)delay) ; vm_deallocate(mach_task_self(), freed_at, freed_n); return NULL; }
-static bool mapped(vm_address_t at) { vm_address_t s = at; vm_size_t n = 0; natural_t depth = 64; struct vm_region_submap_info_64 i; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64; return vm_region_recurse_64(mach_task_self(), &s, &n, &depth, (vm_region_recurse_info_t)&i, &c) == KERN_SUCCESS && s <= at; }
+/* Is something there? 1 = these bytes, so the driver put them back; 2 = something else's (a new thread's stack for example gets a free address too). */
+static int came_back(vm_address_t at, vm_size_t n, uint8_t byte)
+{
+    vm_address_t s = at; vm_size_t size = 0; natural_t depth = 64; struct vm_region_submap_info_64 i; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64; uint8_t first[64]; vm_size_t got = 0; unsigned same = 0;
+    if (vm_region_recurse_64(mach_task_self(), &s, &size, &depth, (vm_region_recurse_info_t)&i, &c) != KERN_SUCCESS || s >= at + n) return 0;
+    const vm_address_t from = s > at ? s : at; if (vm_read_overwrite(mach_task_self(), from, sizeof first, (vm_address_t)first, &got) == KERN_SUCCESS) for (unsigned k = 0; k < sizeof first; k++) same += first[k] == byte;
+    printf("     at the freed %#lx: a region at %#lx, %lu KB, tag %u, mode %u, protection %u, %u of 64 bytes are the old ones\n", (unsigned long)at, (unsigned long)s, (unsigned long)size / 1024, i.user_tag, i.share_mode, i.protection, same);
+    return same == sizeof first ? 1 : 2;
+}
 static void t_freed(void)
 {
     const vm_size_t n = 2u << 20, page = (vm_size_t)getpagesize(); enum { rounds = 120 }; vm_address_t base = 0; unsigned back = 0, lost = 0;
@@ -641,7 +649,7 @@ static void t_freed(void)
         if (pthread_create(&t, NULL, freed_free, (void *)(uintptr_t)(r * 37 % 97 * 20000))) { bad("no thread"); return; }   /* 0 to 2 ms after */
         freed_go = 1; [b release]; pthread_join(t, NULL);
         if (r % 8 == 7) usleep(150000); if (part) { const uint8_t *m = (const uint8_t *)at; for (vm_size_t i = 0; i < n / 2; i += 997) if (m[i] != (uint8_t)(r + 1)) { lost++; break; } }
-        if (r % 8 == 7 && mapped(freed_at)) back++;
+        if (r % 8 == 7 && came_back(freed_at, freed_n, (uint8_t)(r + 1)) == 1) back++;
         if (part) vm_deallocate(mach_task_self(), at, n / 2);
     }
     if (back || lost) bad("freed memory came back %u times, kept memory lost its bytes %u times", back, lost);
