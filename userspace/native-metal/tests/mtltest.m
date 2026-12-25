@@ -10,6 +10,8 @@
 #import <SceneKit/SceneKit.h>
 #import <SpriteKit/SpriteKit.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreText/CoreText.h>
 #include <mach/mach.h>
 #include <unistd.h>
 #import <objc/message.h>
@@ -309,6 +311,69 @@ static void t_corners(void)
     printf("     %u pictures in %.0f s, %u wrong; %u places: outside %u %u, inside %u, inner triangle %u; %u black, %u the other colour\n", frames, now() - t0, pictures, sum, wrong[0], wrong[1], wrong[2], wrong[3], zero, swapped);
     if (sum) bad("%u of %u pictures have a wrong corner", pictures, frames);
 }
+/* A home screen drawn by Core Animation itself, in this process: wallpaper, widgets with round corners, icons with names and shadows, a blurred dock.
+ * The same STATES pictures over and over; every one has to look like the one of the second round.
+ * LAYERS=seconds, LAYERS_DUMP=directory: the first wrong pictures and their references as raw BGRA, 1125x2436. */
+static CGImageRef picture(unsigned w, unsigned h, unsigned seed, bool round)
+{
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    if (round) { CGPathRef p = CGPathCreateWithRoundedRect(CGRectMake(0, 0, w, h), w * .22, h * .22, NULL); CGContextAddPath(c, p); CGContextClip(c); CGPathRelease(p); }
+    const CGFloat k[8] = { .2 + seed * 37 % 7 / 10., .2 + seed * 53 % 7 / 10., .2 + seed * 71 % 7 / 10., 1, .2 + seed * 29 % 7 / 10., .2 + seed * 17 % 7 / 10., .9, 1 }; CGGradientRef g = CGGradientCreateWithColorComponents(cs, k, NULL, 2);
+    CGContextDrawLinearGradient(c, g, CGPointZero, CGPointMake(w, h), 0); CGGradientRelease(g); CGContextSetRGBFillColor(c, 1, 1, 1, .8);
+    for (unsigned i = 0; i < 5; i++) CGContextFillEllipseInRect(c, CGRectMake((seed * 13 + i * 31) % 70 * w / 100., (seed * 7 + i * 43) % 70 * h / 100., w / 6., h / 6.));
+    CGImageRef i = CGBitmapContextCreateImage(c); CGContextRelease(c); CGColorSpaceRelease(cs); return (CGImageRef)CFAutorelease(i);
+}
+static void put(IOSurfaceRef s, const char *dir, const char *name, unsigned n) { char f[1024]; snprintf(f, sizeof f, "%s/%d-%s-%u.raw", dir, getpid(), name, n); FILE *o = fopen(f, "w"); if (!o) return; for (unsigned y = 0; y < 2436; y++) fwrite((char *)IOSurfaceGetBaseAddress(s) + y * 1136 * 4, 4, 1125, o); fclose(o); }
+static void t_layers(void)
+{
+    enum { W = 1125, H = 2436, STATES = 6 }; const double secs = getenv("LAYERS") ? atof(getenv("LAYERS")) : 3; const char *dir = getenv("LAYERS_DUMP");
+    IOSurfaceRef s[STATES + 3]; id<MTLTexture> t[STATES + 3];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    for (unsigned i = 0; i < STATES + 3; i++) { s[i] = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(1136 * 4), (id)kIOSurfacePixelFormat: @(0x42475241u) }); NEED(s[i]); t[i] = [[dev newTextureWithDescriptor:d iosurface:s[i] plane:0] autorelease]; NEED(t[i]); }
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    CALayer *root = [CALayer layer], *widgets[4], *page = [CALayer layer]; root.frame = CGRectMake(0, 0, W, H); root.contents = (id)picture(W / 3, H / 3, 5, false); page.frame = root.frame; [root addSublayer:page];
+    for (unsigned i = 0; i < 4; i++) {   /* two halves, one whole, one half */
+        CALayer *w = widgets[i] = [CALayer layer]; w.frame = i == 2 ? CGRectMake(69, 700, 987, 465) : CGRectMake(i & 1 ? 591 : 69, i == 3 ? 1220 : 180, 465, 465); w.cornerRadius = 66; w.masksToBounds = YES; if (i & 1) w.cornerCurve = kCACornerCurveContinuous;
+        w.backgroundColor = (CGColorRef)CFAutorelease(CGColorCreateSRGB(i == 1, .3 + i * .2, 1 - i * .25, 1));
+        for (unsigned k = 0; k < 9; k++) { CALayer *b = [CALayer layer]; b.frame = CGRectMake(40 + k % 3 * 140, 40 + k / 3 * 130, 120, 100); b.contents = k & 1 ? (id)picture(60, 50, i * 9 + k, false) : nil; b.backgroundColor = (CGColorRef)CFAutorelease(CGColorCreateSRGB(k / 9., 1, i / 4., .6)); b.cornerRadius = k % 4 ? 0 : 20; [w addSublayer:b]; }
+        CALayer *over = [CALayer layer]; over.frame = CGRectMake(0, 300, 987, 165); over.backgroundColor = (CGColorRef)CFAutorelease(CGColorCreateSRGB(0, 0, 0, .35)); [w addSublayer:over]; [page addSublayer:w];
+    }
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 34, NULL);
+    for (unsigned i = 0; i < 14; i++) {
+        const bool dock = i >= 10; CALayer *k = [CALayer layer]; k.frame = CGRectMake(81 + i % 4 * 261, dock ? 2169 : i < 2 ? 1220 : 1480 + (i - 2) / 4 * 250, 180, 180); if (i < 2) k.position = CGPointMake(700 + i * 261, 1310);
+        k.contents = (id)picture(180, 180, i + 20, true); if (i == 4 || i == 7) { k.contents = (id)picture(180, 180, i + 20, false); k.cornerRadius = 40; k.masksToBounds = YES; } if (dock) k.frame = CGRectMake(81 + (i - 10) * 261, 2169, 180, 180); if (!dock) {
+            CATextLayer *n = [CATextLayer layer]; n.string = [NSString stringWithFormat:@"App %u", i]; n.font = font; n.fontSize = 34; n.alignmentMode = kCAAlignmentCenter; n.frame = CGRectMake(k.position.x - 120, k.position.y + 100, 240, 46); n.shadowOpacity = .5; n.shadowRadius = 6; n.shadowOffset = CGSizeMake(0, 2); [page addSublayer:n]; }
+        k.zPosition = dock ? 2 : 0; [dock ? root : page addSublayer:k];
+    }
+    CFRelease(font); Class bd = NSClassFromString(@"CABackdropLayer"), fl = NSClassFromString(@"CAFilter");
+    for (unsigned i = 0; i < 2 && bd && fl; i++) {   /* the dock, and the search pill over it */
+        CALayer *b = [bd layer]; id f = ((id (*)(id, SEL, id))objc_msgSend)(fl, sel_registerName("filterWithType:"), @"gaussianBlur"), g = ((id (*)(id, SEL, id))objc_msgSend)(fl, sel_registerName("filterWithType:"), @"colorSaturate"); [f setValue:@(i ? 20 : 60) forKey:@"inputRadius"]; [g setValue:@1.8 forKey:@"inputAmount"];
+        b.frame = i ? CGRectMake(460, 2030, 205, 70) : CGRectMake(36, 2130, 1053, 258); b.filters = @[ f, g ]; [b setValue:@.25 forKey:@"scale"]; b.cornerRadius = i ? 35 : 90; b.masksToBounds = YES; b.zPosition = 1; [root addSublayer:b];
+    }
+    CALayer *dim = [CALayer layer]; dim.frame = root.frame; dim.backgroundColor = (CGColorRef)CFAutorelease(CGColorCreateSRGB(0, 0, 0, 1)); dim.opacity = 0; dim.zPosition = 3; [root addSublayer:dim];
+    id<MTLCommandQueue> q = [[dev newCommandQueue] autorelease]; CARenderer *r = [CARenderer rendererWithMTLTexture:t[0] options:@{ kCARendererMetalCommandQueue: q }]; NEED(r); r.layer = root; r.bounds = root.frame; [CATransaction commit];
+    unsigned frames = 0, wrong = 0, told = 0; bool known[STATES] = { false }; const double t0 = now(); id<MTLCommandBuffer> last[3] = { nil }; int state[3];
+    for (unsigned f = 0; now() - t0 < secs || f < STATES * 3; f++) @autoreleasepool {
+        const unsigned slot = f % 3, at = STATES + slot, st = f % STATES;
+        if (last[slot]) {
+            [last[slot] waitUntilCompleted]; if (last[slot].status != MTLCommandBufferStatusCompleted) bad("picture %u ended with %s", f - 3, last[slot].error.localizedDescription.UTF8String); [last[slot] release]; last[slot] = nil; const int o = state[slot];
+            IOSurfaceLock(s[at], 0, NULL); IOSurfaceLock(s[o], 0, NULL); uint8_t *a = IOSurfaceGetBaseAddress(s[at]), *b = IOSurfaceGetBaseAddress(s[o]);
+            if (f - 3 >= STATES && !known[o]) { memcpy(b, a, 1136 * 4 * H); known[o] = true; }
+            else if (known[o]) {
+                frames++; unsigned n = 0, black = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
+                for (unsigned y = 0; y < H; y++) { const uint8_t *p = a + y * 1136 * 4, *w = b + y * 1136 * 4; if (!memcmp(p, w, W * 4)) continue; for (unsigned x = 0; x < W; x++) { int m = 0; for (unsigned i = 0; i < 4; i++) m = MAX(m, abs(p[x * 4 + i] - w[x * 4 + i])); if (m <= 2) continue; n++; black += !p[x * 4] && !p[x * 4 + 1] && !p[x * 4 + 2]; x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); } }
+                if (n) { wrong++; if (told++ < 10) { printf("     picture %u (state %d), %.1f s: %u pixels differ, %u of them black, within %u,%u - %u,%u\n", f - 3, o, now() - t0, n, black, x0, y0, x1, y1); if (dir) { put(s[at], dir, "wrong", f - 3); put(s[o], dir, "right", f - 3); } } }
+            }
+            memset(a, 0x55, 1136 * 4 * H); IOSurfaceUnlock(s[o], 0, NULL); IOSurfaceUnlock(s[at], 0, NULL);
+        }
+        [CATransaction begin]; [CATransaction setDisableActions:YES]; page.position = CGPointMake(W / 2. - (st % 3) * 41, H / 2.); dim.opacity = st < 3 ? 0 : .1 * st; for (unsigned i = 0; i < 4; i++) widgets[i].transform = st == 4 ? CATransform3DMakeScale(.9, .9, 1) : CATransform3DIdentity; [CATransaction commit];
+        [r setDestination:t[at]]; [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL]; [r addUpdateRect:r.bounds]; [r render]; [r endFrame];
+        state[slot] = (int)st; last[slot] = [[q commandBuffer] retain]; [last[slot] commit];
+    }
+    for (unsigned i = 0; i < 3; i++) if (last[i]) { [last[i] waitUntilCompleted]; [last[i] release]; }
+    if (dir && !wrong) for (unsigned i = 0; i < STATES; i++) put(s[i], dir, "state", i);
+    for (unsigned i = 0; i < STATES + 3; i++) CFRelease(s[i]); printf("     %u pictures in %.0f s, %u wrong\n", frames, now() - t0, wrong); if (wrong) bad("%u of %u pictures differ from the same picture drawn before", wrong, frames);
+}
 static void t_depth(void)
 {   /* depth-only pass without a fragment function, then a pass that tests against it with a bias */
     id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, 16, 1, 1), z = tex(MTLPixelFormatDepth32Float, 16, 1, 1); id p0 = mkpipe(@"vs", nil, ^(MTLRenderPipelineDescriptor *d) { d.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; }), p1 = mkpipe(@"vs", @"fc", ^(MTLRenderPipelineDescriptor *d) { d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float; }); NEED(t && z && p0 && p1);
@@ -510,7 +575,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

@@ -1527,7 +1527,7 @@ cpp_std = 'c++17'
     tests=ROOT/'userspace/out/native-metal-tests';tests.mkdir(parents=True)
     for name in ('mtltest',):   # the Metal side's test tool: loads a bundle from a path, see its head
         try_tool(clang,*common,'-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface',
-            *[x for f in ('CoreGraphics','CoreImage','MetalPerformanceShaders','SceneKit','SpriteKit') for x in ('-framework',f)],
+            *[x for f in ('QuartzCore','CoreText','CoreGraphics','CoreImage','MetalPerformanceShaders','SceneKit','SpriteKit') for x in ('-framework',f)],
             NATIVE/'tests'/(name+'.m'),'-o',tests/name)
     logged(WORK/'ninja.log',venv/'bin/ninja','-j','4','-C',build,'src/gallium/libSweetNativeBackend.dylib',env=env)
     out=ROOT/'userspace/out';out.mkdir(parents=True,exist_ok=True)
