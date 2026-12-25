@@ -651,6 +651,29 @@ static void t_freed(void)
     usleep(200000); const uint8_t *m = (const uint8_t *)at; if (m[0] != 0x40 || m[page] != 0x41 || m[2 * page] != 0x42 || m[3 * page] != 0x31 || m[n - 1] != 0x31) bad("the kept memory: %02x %02x %02x %02x", m[0], m[page], m[2 * page], m[n - 1]);
     vm_deallocate(mach_task_self(), at, n);
 }
+/* The address an app frees goes to the next buffer that is made. When the driver then gives the app's memory back, that buffer must stay where it is:
+ * what is written to it has to reach the GPU. And memory the app keeps has to become its own again, not stay a piece of graphics memory. */
+static int share_mode(vm_address_t at) { vm_address_t s = at; vm_size_t n = 0; natural_t depth = 64; struct vm_region_submap_info_64 i; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64; return vm_region_recurse_64(mach_task_self(), &s, &n, &depth, (vm_region_recurse_info_t)&i, &c) == KERN_SUCCESS && s <= at ? i.share_mode : -1; }
+static bool private_mode(int m) { return m == SM_PRIVATE || m == SM_COW || m == SM_PRIVATE_ALIASED; }
+static void t_reuse(void)
+{
+    const vm_size_t n = 5u << 20; enum { rounds = 10 }; id<MTLBuffer> kept[rounds]; unsigned there = 0, wrong = 0; id<MTLBuffer> o = [[dev newBufferWithLength:n options:0] autorelease]; NEED(o);
+    for (unsigned r = 0; r < rounds; r++) @autoreleasepool {
+        vm_address_t at = 0; if (vm_allocate(mach_task_self(), &at, n, VM_FLAGS_ANYWHERE)) { bad("no memory"); return; } memset((void *)at, 0x11, n);
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)at length:n options:0 deallocator:nil]; NEED(b); [b release]; vm_deallocate(mach_task_self(), at, n);
+        kept[r] = [dev newBufferWithLength:n options:0]; NEED(kept[r]); const vm_address_t c = (vm_address_t)[kept[r] contents]; there += c < at + n && c + n > at;
+    }
+    usleep(400000);
+    for (unsigned r = 0; r < rounds; r++) @autoreleasepool {
+        uint32_t *m = [kept[r] contents]; for (vm_size_t i = 0; i < n / 4; i++) m[i] = (uint32_t)(i * 31 + r); copy(kept[r], 0, o, 0, n); wrong += memcmp(o.contents, m, n) != 0; [kept[r] release];
+    }
+    printf("     %u of %u new buffers lay where memory had been freed\n", there, rounds);
+    if (!there) bad("no new buffer came to lie where memory had been freed: nothing tested"); if (wrong) bad("the GPU does not see what is written to %u of %u buffers", wrong, rounds);
+    vm_address_t at = 0; if (vm_allocate(mach_task_self(), &at, n, VM_FLAGS_ANYWHERE)) { bad("no memory"); return; } memset((void *)at, 0x22, n); const int before = share_mode(at);
+    id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)at length:n options:0 deallocator:nil]; NEED(b); const int during = share_mode(at); [b release]; usleep(300000); const int after = share_mode(at);
+    if (!private_mode(before) || private_mode(during) || !private_mode(after)) bad("kept memory: mode %d before, %d with the buffer, %d after it", before, during, after);
+    const uint8_t *m = (const uint8_t *)at; if (m[0] != 0x22 || m[n / 2] != 0x22 || m[n - 1] != 0x22) bad("kept memory lost its bytes"); vm_deallocate(mach_task_self(), at, n);
+}
 static void t_memory(void)
 {   /* a buffer over memory of our own, and a texture made of a buffer's bytes: each side has to see what the other writes */
     const size_t n = 4 * (size_t)getpagesize(); id<MTLBuffer> o = [[dev newBufferWithLength:n options:0] autorelease]; NEED(o);
@@ -754,7 +777,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "late", t_late }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "freed", t_freed }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "late", t_late }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "freed", t_freed }, { "reuse", t_reuse }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

@@ -1,22 +1,37 @@
 --- a/userland/src/redwoodmetal.m
 +++ b/userland/src/redwoodmetal.m
-@@ -2645,6 +2645,88 @@
+@@ -2645,6 +2645,105 @@
  	return vm_remap(mach_task_self(), &where, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from,
  			FALSE, &now, &most, VM_INHERIT_COPY);
  }
++/* Which bytes of which memory object lie at an address, and how many of them follow. */
++static bool native_bytes(vm_address_t at, uint64_t *object, uint64_t *offset, vm_size_t *left)
++{
++	struct vm_region_submap_info_64 info; vm_address_t start = at; vm_size_t size = 0; natural_t depth = 64;
++	mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++	if (vm_region_recurse_64(mach_task_self(), &start, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS || start > at)
++		return false;
++	*object = info.object_id_full;
++	*offset = info.offset + (at - start);
++	*left = size - (at - start);
++	return true;
++}
 +/*
 + * Only where our pages still lie: an app may have freed all of it, or a part, and may be doing so in another thread right now.
 + * Freed memory must not be written over (the system ends a program for that: Safari's GPU process, again and again). So the
 + * copy, which takes milliseconds, comes first, and the last look right before the exchange.
++ * Our pages means these very bytes: nearly all graphics memory is one object of the kernel's. A new buffer often gets the
++ * address the app has just freed. Looking at the object alone took it for the old one and put ordinary memory in its place:
++ * what the driver wrote there from then on (descriptions, commands, programs) never reached the GPU, for as long as it lived.
 + */
 +static void native_give_back(struct rwa_buffer *buffer, void *borrowed, size_t length)
 +{
-+	struct vm_region_submap_info_64 own, there;
++	struct vm_region_submap_info_64 there;
 +	const vm_address_t first = (vm_address_t)borrowed, end = first + length;
 +	const char *from = mesa.buffer_map(buffer);
++	uint64_t own, own_offset, object, offset; vm_size_t left;
 +
-+	memset(&own, 0, sizeof(own));
-+	if (from == NULL || !native_region((uintptr_t)from, 1, &own))
++	if (from == NULL || !native_bytes((vm_address_t)from, &own, &own_offset, &left))
 +		return;
 +	for (vm_address_t at = first; at < end;) {
 +		vm_address_t start = at, fresh = 0; vm_size_t size = 0; natural_t depth = 64;
@@ -29,13 +44,15 @@
 +		}
 +		if (size > end - start)
 +			size = end - start;
-+		if (there.object_id_full == own.object_id_full && vm_allocate(mach_task_self(), &fresh, size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
++		own_offset += start - at;   /* what should lie at start */
++		if (native_bytes(start, &object, &offset, &left) && object == own && offset == own_offset && vm_allocate(mach_task_self(), &fresh, size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
 +			memcpy((void *)fresh, from + (start - first), size);
-+			if (native_region(start, size, &there) && there.object_id_full == own.object_id_full &&
++			if (native_bytes(start, &object, &offset, &left) && object == own && offset == own_offset && left >= size &&
 +			    native_put((void *)fresh, (void *)start, size) != KERN_SUCCESS)
 +				rw_print("memory at %p could not be given back\n", (void *)start);
 +			vm_deallocate(mach_task_self(), fresh, size);
 +		}
++		own_offset += size;
 +		at = start + size;
 +	}
 +}
@@ -89,7 +106,7 @@
  - (instancetype)initWithDevice:(SweetNativeMetalDevice *)device memory:(void *)memory length:(NSUInteger)length
  		   deallocator:(void (^)(void *, NSUInteger))deallocator
  { NATIVE_OBJECT_LOCK; 
-@@ -2661,6 +2743,7 @@
+@@ -2661,6 +2760,7 @@
  		[self release];
  		return nil;
  	}
@@ -97,7 +114,7 @@
  	memset(&info, 0, sizeof(info));
  	const bool whole = native_region((uintptr_t)memory, length, &info);
  	const bool readonly = whole && !(info.protection & VM_PROT_WRITE);
-@@ -2690,24 +2773,6 @@
+@@ -2690,24 +2790,6 @@
  	_deallocator = [deallocator copy];
  	return self;
  }
@@ -122,7 +139,7 @@
  - (struct rwa_buffer *)mesaBuffer
  { NATIVE_OBJECT_LOCK; 
  	return _mesa;
-@@ -2715,8 +2780,10 @@
+@@ -2715,8 +2797,10 @@
  
  - (void)dealloc
  { NATIVE_OBJECT_LOCK; 
