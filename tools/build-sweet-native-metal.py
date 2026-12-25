@@ -318,6 +318,18 @@ fd_resource_over_buffer(struct pipe_screen *pscreen, const struct pipe_resource 
    return prsc;
 }
 
+/* how an image lies in memory: L plain rows, T tiles, C compressed tiles; s: memory shared with others. For the record of draws. */
+void fd_resource_say_layout(struct pipe_resource *prsc, char out[4]);
+void
+fd_resource_say_layout(struct pipe_resource *prsc, char out[4])
+{
+   const struct fd_resource *rsc = fd_resource(prsc);
+
+   out[0] = rsc->layout.ubwc ? 'C' : rsc->layout.tile_mode ? 'T' : 'L';
+   out[1] = rsc->b.is_shared ? 's' : 0;
+   out[2] = 0;
+}
+
 static struct pipe_resource *
 fd_resource_from_handle(struct pipe_screen *pscreen,
 """))

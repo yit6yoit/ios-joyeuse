@@ -301,6 +301,16 @@ int rwa_command_poll(struct rwa_device *d,uint64_t fence,bool give_up,char *why,
 {
    return rwa_command_wait(d,fence,0,give_up,why,n);
 }
+#ifdef GALLIUM_FREEDRENO
+void fd_resource_say_layout(struct pipe_resource *,char out[4]);
+#endif
+void rwa_texture_layout(const struct rwa_texture *t,char out[4])
+{
+   out[0]=0;
+#ifdef GALLIUM_FREEDRENO
+   if(t && t->res && !t->device->software)fd_resource_say_layout(t->res,out);
+#endif
+}
 bool rwa_command_ask_only(void)
 {
    static int asked=-1;

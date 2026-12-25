@@ -127,6 +127,10 @@ native_drawlog_next(void)
 	return (unsigned)++seq;
 }
 
+@protocol SweetMesaTexture   /* the texture class comes later in this file */
+- (struct rwa_texture *)mesaTexture;
+@end
+
 static void
 native_drawlog_draw(unsigned seq, const void *render, unsigned prim, unsigned start, unsigned count,
                     bool indexed, unsigned index_type, size_t index_offset, unsigned instances,
@@ -143,9 +147,12 @@ native_drawlog_draw(unsigned seq, const void *render, unsigned prim, unsigned st
 	for (unsigned i = 0; i < ncolors && i < 4; i++) {
 		id t = colors[i];
 		size_t at = strlen(rt);
-		snprintf(rt + at, sizeof(rt) - at, "%s%u:%ux%u", i ? "," : "",
+		char how[4] = "";
+		if (t != nil && [t respondsToSelector:@selector(mesaTexture)])
+			rwa_texture_layout([(id<SweetMesaTexture>)t mesaTexture], how);
+		snprintf(rt + at, sizeof(rt) - at, "%s%u:%ux%u:%s", i ? "," : "",
 		         t ? (unsigned)[t pixelFormat] : 0, t ? (unsigned)[t width] : 0,
-		         t ? (unsigned)[t height] : 0);
+		         t ? (unsigned)[t height] : 0, how);
 	}
 	if (depth != nil)
 		snprintf(ds, sizeof(ds), "%u:%ux%u%s ref%u", (unsigned)[depth pixelFormat],
@@ -155,8 +162,11 @@ native_drawlog_draw(unsigned seq, const void *render, unsigned prim, unsigned st
 		if (t == nil)
 			continue;
 		size_t at = strlen(tx);
-		snprintf(tx + at, sizeof(tx) - at, "%s%u:%u:%ux%u", at ? "," : "", i,
-		         (unsigned)[t pixelFormat], (unsigned)[t width], (unsigned)[t height]);
+		char how[4] = "";
+		if ([t respondsToSelector:@selector(mesaTexture)])
+			rwa_texture_layout([(id<SweetMesaTexture>)t mesaTexture], how);
+		snprintf(tx + at, sizeof(tx) - at, "%s%u:%u:%ux%u:%s", at ? "," : "", i,
+		         (unsigned)[t pixelFormat], (unsigned)[t width], (unsigned)[t height], how);
 	}
 	fprintf(stderr, "SweetNativeMetal: DRAW %u %s %s|%s prim %u start %u n %u idx %s@%zu inst %u rt %s ds %s tex %s\n",
 	        seq, nm.label, nm.vfn, nm.ffn, prim, start, count,
