@@ -19,6 +19,12 @@
 	_text.text = [NSString stringWithFormat:@"%@ %@\n%@\nTaps: %ld", d.systemName, d.systemVersion, kept, (long)_taps];
 }
 - (void)tap { _taps++; [self show:[self kept]]; NSLog(@"HELLO tap %ld", (long)_taps); }
+- (void)copyText
+{
+	UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"Copied in Hello, tap %ld", (long)++_taps];
+	[self show:[self kept]];
+	NSLog(@"HELLO copy %ld", (long)_taps);
+}
 - (NSString *)kept
 {
 	NSString *s = [NSString stringWithContentsOfFile:self.file encoding:NSUTF8StringEncoding error:nil];
@@ -44,7 +50,10 @@
 	UIButton *b = [UIButton buttonWithConfiguration:UIButtonConfiguration.filledButtonConfiguration primaryAction:nil];
 	[b setTitle:@"Tap me" forState:UIControlStateNormal];
 	[b addTarget:self action:@selector(tap) forControlEvents:UIControlEventTouchUpInside];
-	UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:@[title, _text, b]];
+	UIButton *c = [UIButton buttonWithConfiguration:UIButtonConfiguration.grayButtonConfiguration primaryAction:nil];
+	[c setTitle:@"Copy text" forState:UIControlStateNormal];
+	[c addTarget:self action:@selector(copyText) forControlEvents:UIControlEventTouchUpInside];
+	UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:@[title, _text, b, c]];
 	s.axis = UILayoutConstraintAxisVertical;
 	s.alignment = UIStackViewAlignmentCenter;
 	s.spacing = 28;
