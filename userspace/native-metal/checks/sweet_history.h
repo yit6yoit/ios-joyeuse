@@ -2,7 +2,7 @@
  * SWEET_HISTORY=1: what the driver was asked to do lately, in a ring in memory: draws, clears, copies, passes, images made and
  * given back. Touching /var/local/sweet-native-history writes it to /private/var/tmp/sweet-history.bin (looked at once a second,
  * when a pass ends). For a picture that is wrong and stays: which of all this put it there? scripts/history.py reads it.
- * After every restart of a hung GPU it is written as well, to sweet-hang-N.bin (the first 6), and with SWEET_HISTORY=2 the programs of
+ * After every restart of a hung GPU it is written as well, to sweet-hang-PROCESS-N.bin (the first 6), and with SWEET_HISTORY=2 the programs of
  * the last draws follow. "where" is the place in the command buffer, for the kernel's report "GPU at: ... IB2=.../left". */
 #ifndef SWEET_HISTORY_H
 #define SWEET_HISTORY_H
@@ -129,7 +129,7 @@ sweet_history_poll(void)
 #endif
    if (!first && count != restarts && hangs < 6) {
       char path[64];
-      snprintf(path, sizeof path, "/private/var/tmp/sweet-hang-%d.bin", ++hangs);
+      snprintf(path, sizeof path, "/private/var/tmp/sweet-hang-%d-%d.bin", (int)getpid(), ++hangs);
       sweet_history_write(path);
    }
    restarts = count;

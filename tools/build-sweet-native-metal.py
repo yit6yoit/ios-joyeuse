@@ -358,12 +358,15 @@ def adapt_fb_read_wait(mesa):
 """))
 
 def adapt_canvas_layer(mesa):
-    # A shader that reads the colour target under it reads (x, y, layer), and Mesa takes the layer from a varying. When the vertex
-    # shader writes no layer, which is nearly always, that place in the varying memory holds what an earlier draw left; only the
-    # interpolation mode "zero" (emit_interp_state) stands between it and the shader, and flat.b reads past the interpolation. Any
-    # layer but 0 lies outside the image, and the chip answers with zeroes for the whole triangle: black corners and boxes, the
-    # first triangle of a quad wrong and the second right. The variant for such pipelines has the 0 in it and reads nothing.
-    # SWEET_OLD_LAYER=1 in sweet-native-env = the old way.
+    # A shader that reads the colour target under it reads (x, y, layer, sample). Mesa takes the layer from a varying; when the
+    # vertex shader writes none, which is nearly always, only the interpolation mode "zero" (emit_interp_state) answers for it. The
+    # variant for such pipelines has the 0 in it and reads nothing. (Taken for the cause of the black corners at first; it was not,
+    # they came just the same.) SWEET_OLD_LAYER=1 in sweet-native-env = the old way.
+    # The sample number comes from a register the hardware fills. OpenGL's way to such a shader sets uses_sample_shading with it
+    # (gl_nir_lower_blend_equation_advanced), and with that the per-sample mode; Metal's way through AIR asked for the number
+    # without the mode, and what the register holds then is nowhere promised. Any number but 0 lies outside an image of one sample
+    # and reads as zeroes. With one sample the variant now has the 0 in it and asks for nothing; with more it sets the mode.
+    # SWEET_OLD_SAMPLE=1 = the old way.
     p=mesa/'src/freedreno/ir3/ir3_shader.h'
     p.write_text(exact(p.read_text(),"""         unsigned force_dual_color_blend : 1;
       };
@@ -374,6 +377,11 @@ def adapt_canvas_layer(mesa):
           * the fragment shader's layer is a constant 0.
           */
          unsigned layer_written : 1;
+
+         /* The target has more than one sample. Without it the fragment
+          * shader's sample number is a constant 0.
+          */
+         unsigned many_samples : 1;
       };
       uint32_t global;
 """))
@@ -393,6 +401,19 @@ sweet_layer_zero(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    return true;
 }
 
+static bool
+sweet_sample_zero(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_sample_id &&
+       intr->intrinsic != nir_intrinsic_load_sample_id_no_per_sample)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, 1, intr->def.bit_size));
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 """+s[at:]
     s=exact(s,"""   progress |= OPT(s, nir_lower_io_to_scalar, nir_var_mem_ssbo,
                    ir3_nir_should_scalarize_mem, so->compiler);
@@ -405,9 +426,25 @@ sweet_layer_zero(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
       progress |= OPT(s, nir_shader_intrinsics_pass, sweet_layer_zero,
                       nir_metadata_control_flow, NULL);
 
+   if (s->info.stage == MESA_SHADER_FRAGMENT && !so->key.many_samples)
+      progress |= OPT(s, nir_shader_intrinsics_pass, sweet_sample_zero,
+                      nir_metadata_control_flow, NULL);
+
    if (so->key.has_gs || so->key.tessellation) {
 """)
     p.write_text(s)
+    # what is not in the mask of the bits a shader depends on is cleared before the variant is looked up
+    p=mesa/'src/freedreno/ir3/ir3_shader.c'
+    p.write_text(exact(p.read_text(),"""   key->has_per_samp = true;
+""","""   key->has_per_samp = true;
+   key->layer_written = info->stage == MESA_SHADER_FRAGMENT;
+   key->many_samples = info->stage == MESA_SHADER_FRAGMENT;
+"""))
+    p=mesa/'src/freedreno/ir3/ir3_compiler_nir.c'
+    p.write_text('#include <stdlib.h>\n'+exact(p.read_text(),"""   ctx->so->per_samp = ctx->s->info.fs.uses_sample_shading;
+""","""   ctx->so->per_samp = ctx->s->info.fs.uses_sample_shading ||
+                       (ctx->samp_id && !getenv("SWEET_OLD_SAMPLE"));
+"""))
     p=mesa/'src/gallium/drivers/freedreno/ir3/ir3_cache.c';s=p.read_text()
     s=exact(s,"""struct ir3_program_state *
 ir3_cache_lookup(""","""static bool
@@ -427,6 +464,15 @@ sweet_layer_written(const struct ir3_shader_variant **variants)
    return ir3_find_output(last, VARYING_SLOT_LAYER) >= 0;
 }
 
+static bool
+sweet_many_samples(const struct ir3_cache_key *key)
+{
+   static int old = -1;
+   if (old < 0)
+      old = getenv("SWEET_OLD_SAMPLE") != NULL;
+   return old || key->key.msaa;
+}
+
 struct ir3_program_state *
 ir3_cache_lookup(""")
     s=exact(s,"""      if (shaders[stage]) {
@@ -434,6 +480,8 @@ ir3_cache_lookup(""")
 ""","""      if (shaders[stage]) {
          shader_key.layer_written = stage == MESA_SHADER_FRAGMENT &&
                                     sweet_layer_written(variants);
+         shader_key.many_samples = stage == MESA_SHADER_FRAGMENT &&
+                                   sweet_many_samples(key);
          variants[stage] =
 """)
     s=exact(s,"""      if (safe_constlens & (1 << stage)) {
@@ -441,12 +489,14 @@ ir3_cache_lookup(""")
 ""","""      if (safe_constlens & (1 << stage)) {
          shader_key.layer_written = stage == MESA_SHADER_FRAGMENT &&
                                     sweet_layer_written(variants);
+         shader_key.many_samples = stage == MESA_SHADER_FRAGMENT &&
+                                   sweet_many_samples(key);
          variants[stage] =
 """)
     s=exact(s,"""   const struct ir3_shader_variant *bs;
 
    if (ir3_has_binning_vs""","""   const struct ir3_shader_variant *bs;
-   shader_key.layer_written = false;
+   shader_key.layer_written = shader_key.many_samples = false;
 
    if (ir3_has_binning_vs""")
     p.write_text(s if '#include <stdlib.h>' in s else '#include <stdlib.h>\n'+s)
