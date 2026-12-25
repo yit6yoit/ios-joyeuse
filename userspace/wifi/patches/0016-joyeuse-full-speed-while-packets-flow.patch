@@ -1,0 +1,66 @@
+joyeuse: full processor speed while packets flow
+
+Kernel patch 0147 slows the processor while no core is busy. A download spreads its work over several cores in small pieces, none looked
+busy, and the speed fell from 55 to 15-35 Mbit/s. From 25 data packets in 50 ms on (6 Mbit/s) wland now asks for full speed for the next
+200 ms (kern.sweet_boost).
+
+diff --git a/phone/wifi/link.c b/phone/wifi/link.c
+index ca191f3..598723f 100644
+--- a/phone/wifi/link.c
++++ b/phone/wifi/link.c
+@@ -6,6 +6,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/sysctl.h>
+ #include <time.h>
+ #include "glink.h"
+ #include "diag.h"
+@@ -246,6 +247,19 @@ int link_poll(unsigned ms)
+ 		if (n != before || t != traffic || !busy_at)
+ 			busy_at = now_ms();
+ 		traffic = t;
++		/* joyeuse 0016: 25 data packets in 50 ms: full speed, please (kern.sweet_boost, kernel 0147; without it no harm) */
++		static uint32_t packets;
++		static uint64_t packets_at;
++		uint64_t now = now_ms();
++		if (now - packets_at >= 50) {
++			uint32_t p = radio_packets();
++			if (packets_at && p - packets >= 25 && now - packets_at < 200) {
++				int boost_ms = 200;
++				sysctlbyname("kern.sweet_boost", NULL, NULL, &boost_ms, sizeof(boost_ms));
++			}
++			packets = p;
++			packets_at = now;
++		}
+ 		uint64_t quiet = now_ms() - busy_at;
+ 		if (ms)
+ 			delay_ms(ms < 20 || quiet < 100 ? 1 : quiet < 3000 ? 4 : 10);
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index 92e8bd2..a50f8df 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -2782,6 +2782,11 @@ void radio_rescan(unsigned ms)
+ 		next_scan_ms = t;
+ }
+ 
++uint32_t radio_packets(void)
++{
++	return (uint32_t)(tx_sent + htt_msdus);
++}
++
+ uint32_t radio_traffic(void)
+ {
+ 	uint32_t n = 0;
+diff --git a/phone/wifi/radio.h b/phone/wifi/radio.h
+index 8e66256..c5f77fa 100644
+--- a/phone/wifi/radio.h
++++ b/phone/wifi/radio.h
+@@ -9,6 +9,7 @@ void radio_poll(void);		/* called from the link's idle loop */
+ void radio_summary(void);	/* the networks heard so far */
+ void radio_stats(void);
+ unsigned radio_tx_room(void);	/* frames radio_tx_ether() can take now */
++uint32_t radio_packets(void);	/* data packets sent and received so far */
+ uint32_t radio_traffic(void);	/* changes whenever a copy engine moved something */
+ unsigned radio_scans(void);	/* passive scans completed */
+ void radio_scan_now(void);	/* a scan as soon as it can, also while joined (a background scan) */

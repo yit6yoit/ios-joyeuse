@@ -8,12 +8,12 @@ level under its own rail and the memory rail, and the vote for memory bandwidth 
 Now a touch, a key, pictures in quick succession or a GPU that stays busy ask for full speed for a moment. A single picture does not:
 the second hand of the clock on the home screen makes 10 a second for ever. Without that, and with no core busy, the cores go to the fastest clock
 at the lowest voltage (768 and 825 MHz, 0.6 V), the GPU to 267 MHz with both floors back at what the bootloader left, and the memory to
-768 MHz. kern.sweet_rest / sweetrest=N chooses what rests (0 = nothing), kern.sweet_ddr_rest the memory clock, kern.sweet_rest_info counts.
+768 MHz. While many packets flow wland asks for full speed of the processor alone (kern.sweet_boost). kern.sweet_rest / sweetrest=N chooses what rests (0 = nothing), kern.sweet_ddr_rest the memory clock, kern.sweet_rest_info counts.
 
 diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
 --- a/bsd/dev/sweet_dark.c
 +++ b/bsd/dev/sweet_dark.c
-@@ -39,6 +39,34 @@
+@@ -39,6 +39,51 @@
  SYSCTL_INT(_kern, OID_AUTO, sweet_display_dark, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_display_dark, 0,
      "SWEET: display off, kernel pollers slowed (0200)");
  
@@ -21,6 +21,7 @@ diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
 +int sweet_rest_mode = 7;
 +int sweet_ddr_rest_mhz = 768;
 +extern void sweet_boost(uint32_t ms);
++extern void sweet_boost_cpu(uint32_t ms);
 +extern uint64_t sweet_rest_count(int which, uint64_t *ms);
 +extern uint64_t sweet_gpu_rest_count(uint64_t *ms, uint64_t *ddr_n, uint64_t *ddr_ms, int *die);
 +SYSCTL_INT(_kern, OID_AUTO, sweet_rest, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &sweet_rest_mode, 0,
@@ -45,10 +46,26 @@ diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
 +SYSCTL_PROC(_kern, OID_AUTO, sweet_rest_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sweet_rest_info, "A",
 +    "milliseconds and times of rest; chip temperature in 0.1 C");
 +
++/* wland, while many packets flow: full speed for the processor for so many ms (root only) */
++static int
++sweet_boost_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int ms = 0;
++	const int error = sysctl_handle_int(oidp, &ms, 0, req);
++
++	if (!error && req->newptr && ms > 0) {
++		sweet_boost_cpu(ms < 1000 ? (uint32_t)ms : 1000u);
++	}
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sweet_boost_sysctl, "I",
++    "full speed for the processor for so many milliseconds");
++
  void
  sweet_dark_set(int dark)
  {
-@@ -63,6 +91,9 @@
+@@ -63,6 +108,9 @@
  	if (sweet_dark_clk) {
  		sweet_cpufreq_dark(dark);
  	}
@@ -497,7 +514,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  	uint32_t bright_khz, dark_khz, warm_khz;
  	bool ready;
  } sweet_dark_dom[3];
-@@ -175,6 +175,27 @@
+@@ -175,6 +175,28 @@
  static const uint32_t sweet_warm_target_khz[3] = {1324800u, 1555200u, 1132800u};
  static int sweet_clock_dark, sweet_clock_heat;
  
@@ -518,6 +535,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +uint64_t sweet_rest_count(int which, uint64_t *ms);
 +}
 +static uint64_t sweet_boost_until;              /* mach time */
++static uint64_t sweet_cpu_boost_until;          /* the same for the processor and the memory only */
 +static int sweet_cpu_rests;                     /* 1 = the rest rows are chosen */
 +static uint64_t sweet_cpu_rest_n, sweet_cpu_rest_ticks;
 +static char sweet_governor_event;
@@ -525,7 +543,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  extern "C" void sweet_cpufreq_dark(int dark);
  extern "C" void sweet_cpufreq_heat(int level);
  
-@@ -189,8 +210,12 @@
+@@ -189,8 +211,12 @@
  		if (!sweet_dark_dom[d].ready) {
  			continue;
  		}
@@ -539,7 +557,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  	}
  	__builtin_arm_dsb(DSB_SY);
  }
-@@ -224,6 +249,154 @@
+@@ -224,6 +250,175 @@
  	}
  }
  
@@ -559,6 +577,23 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +	}
 +	if (__atomic_load_n(&sweet_power_rests, __ATOMIC_SEQ_CST)) {
 +		thread_wakeup((event_t)&sweet_boost_until);     /* graphics and memory: bsd/dev/sweet_gpu.c */
++	}
++}
++
++/* As sweet_boost, but graphics go on resting (network traffic: kern.sweet_boost). */
++extern "C" void sweet_boost_cpu(uint32_t ms);
++void
++sweet_boost_cpu(uint32_t ms)
++{
++	uint64_t ticks;
++
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &ticks);
++	__atomic_store_n(&sweet_cpu_boost_until, mach_absolute_time() + ticks, __ATOMIC_SEQ_CST);
++	if (__atomic_exchange_n(&sweet_cpu_rests, 0, __ATOMIC_SEQ_CST)) {
++		sweet_cpufreq_apply();
++		if (__atomic_load_n(&sweet_power_rests, __ATOMIC_SEQ_CST)) {
++			thread_wakeup((event_t)&sweet_boost_until);
++		}
 +	}
 +}
 +
@@ -636,7 +671,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +		thread_block(THREAD_CONTINUE_NULL);
 +
 +		const uint64_t now = mach_absolute_time(), span = now - last;
-+		uint64_t least = span;
++		uint64_t least = span, all = 0;         /* all: work of all cores together */
 +		for (unsigned i = 0; i < 8; i++) {
 +			uint64_t since, total;
 +			do {
@@ -649,6 +684,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			/* a core that never started has waited all the time */
 +			const uint64_t waited = total ? (total > seen[i] ? total - seen[i] : 0) : span;
 +			seen[i] = total;
++			all += waited < span ? span - waited : 0;
 +			if (waited < least) {
 +				least = waited;
 +			}
@@ -662,13 +698,15 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			sweet_boost(300);
 +		}
 +		const unsigned busy = span ? (unsigned)((span - least) * 100 / span) : 0;
-+		const bool boosted = now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST);
++		const unsigned busy_all = span ? (unsigned)(all * 100 / span) : 0;
++		const bool boosted = now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST) ||
++		    now < __atomic_load_n(&sweet_cpu_boost_until, __ATOMIC_SEQ_CST);
 +		const bool rests = __atomic_load_n(&sweet_cpu_rests, __ATOMIC_SEQ_CST) != 0;
 +
 +		if (rests) {
 +			sweet_cpu_rest_ticks += span;
 +		}
-+		if (!(sweet_rest_mode & 1) || boosted || busy >= 65) {
++		if (!(sweet_rest_mode & 1) || boosted || busy >= 65 || (rests && busy_all >= 160)) {
 +			calm = 0;
 +			if (rests) {
 +				__atomic_store_n(&sweet_cpu_rests, 0, __ATOMIC_SEQ_CST);
@@ -676,12 +714,13 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			}
 +		} else if (!rests) {
 +			/* full speed is 2.4 to 2.8 times as fast: 22 % there would be 60 % here */
-+			calm = busy <= 22 ? calm + 1 : 0;
++			calm = busy <= 22 && busy_all <= 60 ? calm + 1 : 0;
 +			if (calm >= 5) {
 +				calm = 0;
 +				sweet_cpu_rest_n++;
 +				__atomic_store_n(&sweet_cpu_rests, 1, __ATOMIC_SEQ_CST);
-+				if (now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST)) {
++				if (now < __atomic_load_n(&sweet_boost_until, __ATOMIC_SEQ_CST) ||
++				    now < __atomic_load_n(&sweet_cpu_boost_until, __ATOMIC_SEQ_CST)) {
 +					__atomic_store_n(&sweet_cpu_rests, 0, __ATOMIC_SEQ_CST);
 +				}
 +			}
@@ -694,7 +733,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  /* 64 dependent adds per iteration: one per cycle on both A55 and A76. */
  static uint64_t
  sweet_cpu_measure_khz(void)
-@@ -328,6 +501,16 @@
+@@ -328,6 +523,16 @@
  			}
  			sweet_dark_dom[domain].warm_row = warm;
  			sweet_dark_dom[domain].warm_khz = khz[warm];
@@ -711,7 +750,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  			sweet_dark_dom[domain].ready = true;
  			IOLog("SWEET CPUFREQ: domain %u dark row %u = %u kHz (bright row %u)\n", domain, dark, khz[dark], best);
  		}
-@@ -348,6 +531,12 @@
+@@ -348,6 +553,12 @@
  	int l3 = 1;
  	PE_parse_boot_argn("sweetl3", &l3, sizeof(l3));
  	sweet_cpufreq_domain(topology, 2, 0x18321000ULL, 0, l3 ? mode : 0);
