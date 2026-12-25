@@ -1,0 +1,40 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: graphics memory stays write-combined, and is zeroed faster
+
+A buffer outside the kernel's pool became cacheable when a program mapped it. Until the next submission of any program its owner wrote
+through the cache; that submission then changed the page tables back and after that wrote the page's cache lines back, over words the owner
+had written to memory in between. State objects and commands had holes, the GPU hung each time it read one, jobs were lost, pictures stayed
+wrong or black: only once the pool was full, only with several programs drawing.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+--- a/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoClient.cpp
+@@ -605,7 +605,10 @@
+  if(!descriptor || buffer->quarantined()) {IOLockUnlock(backend.lock);return kIOReturnBadArgument;}
+  /* Return this same original descriptor on every map/unmap query. Its maps
+   * retain the BO allocation until the last user mapping really disappears. */
+- descriptor->retain();*memory=descriptor;*options=kIOMapDefaultCache;
++ /* joyeuse: with the default policy XNU makes the pages of a buffer outside the pool cacheable when this view appears, and the next
++  * submission of any program puts them back: page tables first, then the write-back of the lines, over words the owner wrote in
++  * between. (The driver asks for the same itself; this is for programs that do not.) */
++ descriptor->retain();*memory=descriptor;*options=buffer->writeCombined()?kIOMapWriteCombineCache:kIOMapDefaultCache;
+  IOLockUnlock(backend.lock);return kIOReturnSuccess;
+ }
+ /* 0176: the ADT gives XNU one homogeneous cluster: cpu0-5 are Cortex-A55
+diff --git a/iokit/Kernel/arm/unixnu/NativeAdrenoMemory.cpp b/iokit/Kernel/arm/unixnu/NativeAdrenoMemory.cpp
+--- a/iokit/Kernel/arm/unixnu/NativeAdrenoMemory.cpp
++++ b/iokit/Kernel/arm/unixnu/NativeAdrenoMemory.cpp
+@@ -18,8 +18,11 @@
+ {
+     /* bzero may use DC ZVA; it is not valid for every NC/device alias. */
+     if(noncacheable) {
+-        volatile uint32_t *words=static_cast<volatile uint32_t *>(base);
+-        for(size_t i=0;i<bytes/4;++i)words[i]=0;
++        /* joyeuse: a whole line at a time (every caller's size is whole pages); four bytes at a time took 3 ms for a screen-sized
++         * buffer, with the lock of the whole GPU held */
++        unsigned char *at=static_cast<unsigned char *>(base),*const end=at+(bytes&~(size_t)63);
++        for(;at<end;at+=64)
++            __asm__ volatile("stp xzr,xzr,[%0]\n\tstp xzr,xzr,[%0,#16]\n\tstp xzr,xzr,[%0,#32]\n\tstp xzr,xzr,[%0,#48]"::"r"(at):"memory");
+         __asm__ volatile("dsb sy":::"memory");
+     } else bzero(base,bytes);
+ }
