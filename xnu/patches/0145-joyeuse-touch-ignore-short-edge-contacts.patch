@@ -1,0 +1,85 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: a short touch at the very edge of the panel that does not move is not a finger
+
+The NT36675 reported touches nobody made on 25 December: 1,280 in one start, all at x = 0 and y = 894..907, about 30 ms long, none of them
+moving, in bursts of about two a second. iOS turned home screen pages, closed menus and did not let the display go off.
+
+--- a/bsd/dev/curtana_touch.c
++++ b/bsd/dev/curtana_touch.c
+@@ -412,9 +412,25 @@
+ 
+ static struct {
+ 	bool down;
++	bool waiting;           /* at the very edge, not reported yet */
++	uint64_t since;
+ 	uint32_t x, y;
+ } contact[MAX_POINTS];
+ 
++/*
++ * This panel now and then reports a touch nobody makes: at x = 0, always the
++ * same height, about 30 ms long, twice a second for minutes. It turned pages,
++ * closed menus and kept the display on. A finger that starts at the edge moves
++ * or stays, so a contact that starts in the outermost pixels is reported when
++ * it has done one of the two. sweettouchedge=0 switches this off.
++ */
++#define EDGE_PX         2
++#define EDGE_MOVE_PX    4
++#define EDGE_WAIT_MS    60
++
++static uint32_t edge_filter = 1;
++static unsigned edge_dropped;
++
+ static uint32_t nvt_x_max = 1080, nvt_y_max = 2400;
+ static unsigned nvt_watchdog_reads;
+ 
+@@ -460,7 +476,26 @@
+ {
+ 	if (!contact[id].down) {
+ 		contact[id].down = true;
+-		sweet_hid_touch((int)id, 1, (int)x, (int)y);
++		contact[id].waiting = edge_filter && (x <= EDGE_PX || x >= 1080 - EDGE_PX);
++		contact[id].since = mach_absolute_time();
++		if (!contact[id].waiting) {
++			sweet_hid_touch((int)id, 1, (int)x, (int)y);
++		}
++	} else if (contact[id].waiting) {
++		uint32_t dx = x > contact[id].x ? x - contact[id].x : contact[id].x - x;
++		uint32_t dy = y > contact[id].y ? y - contact[id].y : contact[id].y - y;
++		uint64_t ns;
++
++		absolutetime_to_nanoseconds(mach_absolute_time() - contact[id].since, &ns);
++		if (dx < EDGE_MOVE_PX && dy < EDGE_MOVE_PX && ns < EDGE_WAIT_MS * NSEC_PER_MSEC) {
++			return;                 /* x and y stay those of the start */
++		}
++		contact[id].waiting = false;
++		/* from the start, so that a swipe from the edge is one */
++		sweet_hid_touch((int)id, 1, (int)contact[id].x, (int)contact[id].y);
++		if (dx || dy) {
++			sweet_hid_touch((int)id, 1, (int)x, (int)y);
++		}
+ 	} else if (contact[id].x != x || contact[id].y != y) {
+ 		sweet_hid_touch((int)id, 1, (int)x, (int)y);
+ 	}
+@@ -474,6 +509,14 @@
+ 	for (unsigned id = 0; id < MAX_POINTS; id++) {
+ 		if (contact[id].down && !seen[id]) {
+ 			contact[id].down = false;
++			if (contact[id].waiting) {
++				contact[id].waiting = false;
++				if ((edge_dropped++ & 63) == 0) {
++					printf("MIATOLL TOUCH: %u short touches at the edge ignored, last at %u,%u\n",
++					    edge_dropped, contact[id].x, contact[id].y);
++				}
++				continue;
++			}
+ 			sweet_hid_touch((int)id, 0, (int)contact[id].x, (int)contact[id].y);
+ 		}
+ 	}
+@@ -532,6 +575,7 @@
+ 		thread_terminate(current_thread());
+ 		return;
+ 	}
++	PE_parse_boot_argn("sweettouchedge", &edge_filter, sizeof(edge_filter));
+ 	printf("MIATOLL TOUCH: NT36675 ready\n");
+ 	interrupt_catch();
+ 	for (;;) {
