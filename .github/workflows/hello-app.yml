@@ -24,6 +24,9 @@ jobs:
           cp $S/Info.plist $S/Icon60x60@2x.png $S/Icon60x60@3x.png $A/
           plutil -convert binary1 $A/Info.plist; printf 'APPL????' > $A/PkgInfo
           codesign --force --sign - --pagesize 4096 $A && codesign --verify --strict $A
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -fobjc-arc -Wall -Werror=implicit-function-declaration \
+            -framework Foundation -framework CoreServices -o out/appinst $S/appinst.m
+          codesign --force --sign - --pagesize 4096 --entitlements $S/appinst-ents.plist out/appinst
           zip -qry out/Hello.ipa Payload; ls -la out; shasum -a 256 out/*
       - uses: actions/upload-artifact@v4
         with:
