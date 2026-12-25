@@ -1,0 +1,85 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: go on after half of an Objective-C method cache entry was read
+
+objc_msgSend reads {function, name} with one LDP and counts on getting both halves of the same write. The cores of this phone (Cortex-A55
+and A76) have no FEAT_LSE2 and make two accesses of it. 8 of 291 crash reports are a jump to the class itself: the name was there, the
+function still 0. SpringBoard, Files, Fitness, mediaserverd and others. The pair is complete a moment later, so the fault handler reads it
+again and goes on at the function.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -39,6 +39,7 @@
+ #include <arm64/monotonic.h>
+ #include <arm64/instructions.h>
+ 
++#include <kern/clock.h>
+ #include <kern/debug.h>
+ #include <kern/restartable.h>
+ #include <kern/socd_client.h>
+@@ -1353,6 +1354,53 @@
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(SWEET)
++/*
++ * sweet: the Objective-C runtime keeps {function, name} pairs in its method caches, writes each with one STP and reads it with one LDP,
++ * and counts on the two halves arriving together. The cores it was made for promise that. The Cortex-A55 and A76 do not have
++ * FEAT_LSE2: to them these are two accesses of 8 bytes. Now and then objc_msgSend found the name in place and the function still 0,
++ * and as the functions are stored XORed with the class it went on at the class itself. Any program could end that way, SpringBoard
++ * too. By now the pair is complete: read it again and go where it says. The registers are those of objc_msgSend and its relatives:
++ * x16 the class, x17 the function, x9 the name found, x1 the name wanted, x13 one pair below the one it looked at.
++ */
++extern int proc_selfpid(void);
++extern void proc_selfname(char *buf, int size);
++static uint32_t sweet_half_read_methods;
++
++static bool
++sweet_half_read_method(arm_saved_state_t *state)
++{
++	uint64_t pair[2];
++
++	if (!is_saved_state64(state)) {
++		return false;
++	}
++	const uint64_t pc = get_saved_state_pc(state), name = get_saved_state_reg(state, 1);
++	if (!name || pc != get_saved_state_reg(state, 16) || pc != get_saved_state_reg(state, 17) ||
++	    name != get_saved_state_reg(state, 9)) {
++		return false;
++	}
++	for (int tries = 0; tries < 100; tries++) {
++		if (copyin((user_addr_t)(get_saved_state_reg(state, 13) + sizeof(pair)), pair, sizeof(pair)) || pair[1] != name) {
++			return false;
++		}
++		if (pair[0]) {
++			const uint32_t n = os_atomic_inc(&sweet_half_read_methods, relaxed);
++			set_saved_state_pc(state, pair[0] ^ pc);
++			if (n <= 40 || !(n & (n - 1))) {
++				char who[33] = "";
++				proc_selfname(who, sizeof(who));
++				printf("SWEET OBJC: %s[%d] had read half of a method cache entry; read again, going on (%u since the start)\n",
++				    who, proc_selfpid(), n);
++			}
++			return true;
++		}
++		delay_for_interval(1, NSEC_PER_USEC);
++	}
++	return false;
++}
++#endif /* defined(SWEET) */
++
+ static void
+ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr,
+     fault_status_t fault_code, vm_prot_t fault_type, expected_fault_handler_t expected_fault_handler)
+@@ -1417,6 +1465,11 @@
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
+ 		}
+ 
++#if defined(SWEET)
++		if ((fault_type & VM_PROT_EXECUTE) && sweet_half_read_method(state)) {
++			return;
++		}
++#endif
+ 		codes[0] = result;
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		kern_return_t vmfkr = KERN_SUCCESS;
