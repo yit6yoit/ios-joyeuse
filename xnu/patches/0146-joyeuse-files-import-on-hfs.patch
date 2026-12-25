@@ -1,16 +1,22 @@
 From: ios-joyeuse
-Subject: [PATCH] joyeuse: "never purge this file" is answered on HFS+, and what else iOS asks of APFS is logged
+Subject: [PATCH] joyeuse: Files can take over a new file on HFS+, and what else iOS asks of APFS is logged
 
-Safari's downloads never arrived in Files: the Files extension took the file over, asked the file system not to purge it by itself
-(ffsctl 'J' 68), got "Inappropriate ioctl for device" and gave up; an empty NAME.download stayed. HFS+ purges nothing by itself, so the
-answer is yes. The first 40 other APFS commands that get no answer are logged, with the program that asked.
+Safari's downloads never arrived in Files; an empty NAME.download stayed. To take a file over, Files (fpfs_track_document) asks for the
+statistics APFS keeps of a folder (ffsctl 'J' 2). For a plain file APFS answers EINVAL, the one error that function accepts; HFS+ answered
+"Inappropriate ioctl for device". Folders get a yes, as from APFS; the numbers themselves ('J' 32) stay unsupported, which Files accepts.
+"Never purge this file" ('J' 68) gets a yes too: HFS+ purges nothing by itself. The first 40 other APFS commands without an answer are logged,
+with the program that asked.
 
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -12958,6 +12958,12 @@
+@@ -12958,6 +12958,16 @@
  					error = 0;
  				}
  				break;
++			case 2:
++				/* keep statistics of a folder: for a file APFS says EINVAL, and that is the one error Files accepts */
++				error = vnode_isdir(vp) ? 0 : EINVAL;
++				break;
 +			case 68:
 +				if ((cmd & IOC_OUT) && data != NULL) {
 +					bzero(data, size);
@@ -20,7 +26,7 @@ answer is yes. The first 40 other APFS commands that get no answer are logged, w
  			case 71:
  			case 32:
  				error = ENOTSUP;
-@@ -12965,6 +12971,17 @@
+@@ -12965,6 +12975,17 @@
  			default:
  				break;
  			}
