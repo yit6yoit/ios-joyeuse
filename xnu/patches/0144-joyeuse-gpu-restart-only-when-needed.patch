@@ -1,0 +1,74 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: no GPU restart for a bad access that is already dealt with, and more than one try at a restart
+
+A GPU access to memory nobody has is dropped and forgiven, as in Linux. When the next one came in while the first was being cleared, the fault
+register kept only bit 31 ("several"), and that was taken for an error: the GPU was restarted although it worked, everything in its queue was
+lost, and in 2 of 10 cases the core, busy with its memory accesses, did not come up again. Then the phone restarted. Now bit 31 alone is
+cleared like the rest, a restart is tried up to four times, and the report says what the error was when it was seen.
+
+diff --git a/iokit/Kernel/arm/SweetNativeAdreno.cpp b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+index 61fb72f..e99443c 100644
+--- a/iokit/Kernel/arm/SweetNativeAdreno.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdreno.cpp
+@@ -52,14 +52,17 @@ static uint32_t forgive_core(uint32_t global)
+  sweet_native_adreno_bad_access(UINT64_MAX,global&Forgivable,0,0);
+  return reg_read(board.core,0x804);
+ }
++static uint32_t seen_fault[5];   /* what faulted() found last; most of it is gone again when the report reads it */
+ static bool faulted()
+ {
+  const uint32_t irq=reg_read(board.core,0x208c), hw=reg_read(board.core,0x2084);
+  const uint32_t fsr=sweet_native_adreno_forgive(reg_read(board.smmu,0x8058)), gmu=reg_read(board.gmu,0x14648);
+  const uint32_t global=forgive_core(reg_read(board.core,0x804));
+  const uint32_t errors=(1u<<1)|(1u<<7)|(1u<<9)|(1u<<23)|(1u<<24)|(1u<<25);
+- return global==UINT32_MAX || (global&errors) || irq==UINT32_MAX || (irq&0xf7u) || hw || fsr==UINT32_MAX ||
++ const bool bad=global==UINT32_MAX || (global&errors) || irq==UINT32_MAX || (irq&0xf7u) || hw || fsr==UINT32_MAX ||
+      (fsr&0xc00001feu) || gmu==UINT32_MAX || (gmu&(1u<<23));
++ if(bad) {seen_fault[0]=global;seen_fault[1]=irq;seen_fault[2]=hw;seen_fault[3]=fsr;seen_fault[4]=gmu;}
++ return bad;
+ }
+ /* One-time evidence for the first lost GPU: every term faulted() tests, plus
+  * the SMMU fault address/syndrome and the CP read pointer. Read-only. */
+@@ -79,6 +82,9 @@ extern "C" void sweet_native_adreno_fault_report(const char *why)
+  IOLog("SWEET RENDER: GPU at: STATUS=%#x STATUS3=%#x IB1=%#llx/%#x IB2=%#llx/%#x SDS=%#llx/%#x\n",reg_read(board.core,0x210*4),
+    reg_read(board.core,0x213*4),at(0x928),reg_read(board.core,0x92a*4),at(0x92b),reg_read(board.core,0x92d*4),at(0x92e),
+    reg_read(board.core,0x930*4));
++ IOLog("SWEET RENDER: last error seen: RBBM_INT=%#x CP_INT=%#x CP_HW_FAULT=%#x CB0_FSR=%#x GMU_HOST_INFO=%#x\n",seen_fault[0],seen_fault[1],
++   seen_fault[2],seen_fault[3],seen_fault[4]);
++ for(auto &value:seen_fault)value=0;
+ }
+ /* joyeuse: where the CP stands in the two levels of command buffers. */
+ extern "C" void sweet_native_adreno_where(uint64_t *base,uint32_t *left)
+@@ -121,10 +127,15 @@ extern "C" int sweet_native_adreno_render_profile(uintptr_t,NativeAdrenoAbiDevic
+ extern "C" int sweet_native_adreno_restart(void)
+ {
+  if(!board.mounted)return ENXIO;
+- *reinterpret_cast<volatile uint32_t *>(board.smmu+0x8058)=reg_read(board.smmu,0x8058);
+  unsigned wptr=0;
+  NativeAdrenoAbiDeviceInfo info{};
+- int error=sweet_gpu_restart(&wptr);
++ int error=0;
++ /* A core with memory accesses still under way may not come up the first time, and without the GPU the phone has to restart. */
++ for(unsigned attempt=0;attempt<4;++attempt) {
++  if(attempt)IODelay(1000*attempt);
++  *reinterpret_cast<volatile uint32_t *>(board.smmu+0x8058)=reg_read(board.smmu,0x8058);
++  if(!(error=sweet_gpu_restart(&wptr)))break;
++ }
+  if(!error && sweet_native_adreno_render_profile(reinterpret_cast<uintptr_t>(board.core),&info))error=EIO;
+  if(!error && native_ring.restarted(wptr))error=EIO;
+  if(!error && faulted())error=EIO;
+diff --git a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+index 0dcbc26..af8cd6b 100644
+--- a/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
++++ b/iokit/Kernel/arm/SweetNativeAdrenoVM.cpp
+@@ -97,7 +97,9 @@ extern "C" void sweet_native_adreno_bad_access(uint64_t address,uint32_t status,
+ extern "C" uint32_t sweet_native_adreno_forgive(uint32_t fsr)
+ {
+  constexpr uint32_t Any=0xc00001fe,Forgivable=(1u<<31)|(1u<<3)|(1u<<2)|(1u<<1);
+- if(!state.connected || fsr==UINT32_MAX || !(fsr&Any) || (fsr&Any&~Forgivable) || !(fsr&0xe))return fsr;
++ /* Bit 31 alone, "several", is what is left when the next bad access came in while the one before was being cleared. It went on as an
++  * error, and a GPU that was fine was restarted in the middle of its work: twice it did not come back. */
++ if(!state.connected || fsr==UINT32_MAX || !(fsr&Any) || (fsr&Any&~Forgivable))return fsr;
+  const auto &r=state.hardware.registers;
+  const uint64_t address=state.hardware.read64(r.cookie,0x8060);
+  const uint32_t syndrome=r.read(r.cookie,0x8068),source=r.read(r.cookie,0x806c);
