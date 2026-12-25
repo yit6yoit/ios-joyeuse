@@ -11,6 +11,8 @@
  * The rectangle comes with the draw (sweet_quad.h). SWEET_HIDDEN=0 turns it off, 2 also counts. */
 #define SWEET_DRAWN_MAX 128
 
+extern "C" int sweet_live_hidden;   /* "hidden=N" in sweet-native-live, for a program that is running; -1: as started */
+
 static inline int
 sweet_hidden_mode(void)
 {
@@ -19,7 +21,7 @@ sweet_hidden_mode(void)
       const char *e = getenv("SWEET_HIDDEN");
       mode = e && *e ? atoi(e) : 1;
    }
-   return mode;
+   return sweet_live_hidden >= 0 ? sweet_live_hidden : mode;
 }
 
 /* First pixel whose centre is not left of `edge`. The GPU rounds corners to 1/256 pixel by its own sums: 1/64 either way is left open. */

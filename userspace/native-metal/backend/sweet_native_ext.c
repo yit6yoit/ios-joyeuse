@@ -148,9 +148,10 @@ static uint64_t native_cpu_commands[8],native_cpu_encode_ns[8],native_cpu_draws[
  * Switches for a program that has been running for long, when a restart would make the fault go away: the file
  * /var/local/sweet-native-live, looked at once a second. "wait=N" as SWEET_FB_READ_WAIT, "debug=0xN" bits added to
  * FD_MESA_DEBUG (0x40 tiles, 0x200 direct, 0x1000 wait after every draw), "clean=1" as sweet-native-always-clean,
- * "sync=1" waits for every submission, "pool=0" keeps no freed buffers. Without the file: as started.
+ * "sync=1" waits for every submission, "pool=0" keeps no freed buffers, "hidden=N" as SWEET_HIDDEN, "poll=1" as SWEET_POLL.
+ * Without the file: as started.
  */
-extern int fd_mesa_debug,sweet_live_fb_wait,sweet_live_clean,sweet_live_pool,sweet_live_sync;
+extern int fd_mesa_debug,sweet_live_hidden,sweet_live_poll,sweet_live_fb_wait,sweet_live_clean,sweet_live_pool,sweet_live_sync;
 #ifdef SWEET_CHECKS
 void sweet_checks_find(uint32_t address);   /* checks/sweet_checks.h */
 #endif
@@ -170,7 +171,7 @@ static void native_live(void)
    if(f && active && st.st_mtimespec.tv_sec==seen.tv_sec && st.st_mtimespec.tv_nsec==seen.tv_nsec){fclose(f);return;}
    if(!active)started=fd_mesa_debug;
    int debug=started;char word[64];
-   sweet_live_fb_wait=sweet_live_clean=sweet_live_pool=sweet_live_sync=-1;
+   sweet_live_hidden=sweet_live_poll=sweet_live_fb_wait=sweet_live_clean=sweet_live_pool=sweet_live_sync=-1;
    while(f && fscanf(f,"%63s",word)==1) {
       const char *v=strchr(word,'=');
       const int x=v?(int)strtol(v+1,NULL,0):0;
@@ -179,6 +180,8 @@ static void native_live(void)
       else if(!strncmp(word,"clean=",6))sweet_live_clean=x;
       else if(!strncmp(word,"pool=",5))sweet_live_pool=x;
       else if(!strncmp(word,"sync=",5))sweet_live_sync=x;
+      else if(!strncmp(word,"hidden=",7))sweet_live_hidden=x;
+      else if(!strncmp(word,"poll=",5))sweet_live_poll=x;
 #ifdef SWEET_CHECKS
       else if(!strncmp(word,"find=",5))sweet_checks_find((uint32_t)strtoul(v+1,NULL,0));
 #endif
@@ -186,8 +189,8 @@ static void native_live(void)
    active=f!=NULL;
    if(f){seen=st.st_mtimespec;fclose(f);}
    fd_mesa_debug=debug;
-   fprintf(stderr,"SweetNativeMetal: live: wait=%d debug=%#x clean=%d pool=%d sync=%d\n",sweet_live_fb_wait,debug,
-           sweet_live_clean,sweet_live_pool,sweet_live_sync);
+   fprintf(stderr,"SweetNativeMetal: live: wait=%d debug=%#x clean=%d pool=%d sync=%d hidden=%d poll=%d\n",sweet_live_fb_wait,debug,
+           sweet_live_clean,sweet_live_pool,sweet_live_sync,sweet_live_hidden,sweet_live_poll);
 }
 int rwa_command_begin(struct rwa_device *d,char *why,size_t n)
 {

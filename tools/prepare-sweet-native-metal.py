@@ -1124,6 +1124,7 @@ static void native_completion_finish(struct native_completion *item)
         useconds_t pause=250;
         static int old_poll=-1;
         if(old_poll<0) {const char *v=getenv("SWEET_POLL");old_poll=v && *v=='1';}
+        extern int sweet_live_poll;   /* "poll=1" in sweet-native-live */
         /* iOS 26 (26b5h/26b5i): one command buffer per backboardd outlived the
          * old 2 s budget, the device was then marked lost and every later draw
          * refused (lock screen frozen, updating only on touch). Say so at 2 s,
@@ -1132,7 +1133,7 @@ static void native_completion_finish(struct native_completion *item)
         bool slow=false;
         for(;;) {
             const uint64_t spent=native_completion_now()-began;
-            const bool give_up=spent>=20000000000ull;
+            const bool give_up=spent>=20000000000ull,ask_only=sweet_live_poll>=0?sweet_live_poll:old_poll;
             if(!slow && spent>=2000000000ull) {
                 slow=true;
                 NSString *label=[commandBuffer_label_of(item->commandBuffer) retain];
@@ -1143,10 +1144,10 @@ static void native_completion_finish(struct native_completion *item)
             /* Sleeping here noticed the end of a picture 1 ms late on average (up to 2 ms, more when iOS stretches the timer), which
              * costs a whole display beat when the picture was nearly on time. The kernel's wait looks every 0.1 ms and
              * holds its lock only for the look. SWEET_POLL=1: the old way. */
-            rc=rwa_command_wait(item->device,item->fence,old_poll || give_up?0:3000000,give_up,why,sizeof why);
+            rc=rwa_command_wait(item->device,item->fence,ask_only || give_up?0:3000000,give_up,why,sizeof why);
             native_completion_stats.polls++;
             if(rc!=1)break;
-            if(!old_poll)continue;
+            if(!ask_only)continue;
             usleep(pause);
             if(pause<2000)pause*=2;
         }
