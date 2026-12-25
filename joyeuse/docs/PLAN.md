@@ -43,6 +43,7 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0144 | The GPU is restarted only when it needs it, and up to 4 times if a restart fails (see "Restarts of the GPU") |
 | 0145 | A touch shorter than 60 ms at the very edge (2 px) that does not move is ignored; `sweettouchedge=0` switches this off |
 | 0146 | HFS+ answers what Files asks when it takes over a new file; other APFS commands without an answer are logged (`SWEET HFS`) |
+| 0147 | Processor, graphics, their supply voltages and the memory rest while nothing happens (see "Heat while nothing happens"); `kern.sweet_rest` / `sweetrest=N` chooses what rests, 0 = nothing |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -166,6 +167,34 @@ the driver's own code (10 cases), not yet against a real burst.
 
 **Safari's downloads** stayed in Safari's own folder; Files showed an empty `NAME.download`. To take over a file, Files asks for folder statistics
 only APFS has; it accepts "invalid argument" for a plain file, but HFS+ said "unknown command". Fixed in 0146: a download of 765,019 bytes arrives whole.
+
+**Heat while nothing happens, 2026-12-25.** The user: the phone heats up with the screen on or off and never cools down. Everything ran at its highest clock and
+voltage for good: the cores at 1.8 and 2.3 GHz whenever the screen was on, the GPU at 750 MHz always, with floors for that speed under its rail and the memory's, and the
+highest vote for memory bandwidth. Patch 0147 lets them rest: cores 768 and 826 MHz at the lowest voltage, GPU 267 MHz with the bootloader's floors, memory 768 MHz.
+A touch, a key, four pictures within 200 ms, a GPU that stays busy, a busy core or many network packets bring full speed back.
+
+| | Before (r39) | After (r42) |
+| --- | --- | --- |
+| Home screen, nothing touched: chip | 62-64 °C | 45-46 °C |
+| the same, battery (same minute, `kern.sweet_rest` 0 / 7) | -331 mA | -153 to -163 mA |
+| Screen off: chip | 45-50 °C | 39-43 °C, still falling after 10 minutes |
+| the same, battery | +110 to +125 mA | +190 to +230 mA |
+| Pictures during the same 8 page swipes | 782 | 784 |
+| Download, average of 5 to 6 rounds | 56 Mbit/s | 64 Mbit/s |
+
+(Currents depend on the brightness and on how full the battery is; compare only values of the same minutes.) WebGL page 36 of 36, 32 pictures a second, no restart of the GPU.
+Memory at 300 MHz instead of 768 saves nothing that can be measured.
+
+Other things that never let the phone rest:
+- The second hand of the Clock icon draws 10 pictures a second for as long as the home screen is shown. Single pictures therefore do not end the rest.
+- `lskdd` (keys for copy-protected video) and `wifip2pd` (AirDrop's direct Wi-Fi) cannot work here and quit at once; launchd started `lskdd` every second, 5,060 times in 100 minutes.
+  Both are now in `/private/var/db/com.apple.xpc.launchd/disabled.plist` (the list before: `work/backup-files/disabled-2026-12-25.plist`).
+- `wland` made a round every millisecond, because each beacon of the router (10 a second) counted as traffic (`userspace/wifi` 0014, 0015). 0016 asks for full speed while packets flow:
+  without it downloads fell to 15-35 Mbit/s.
+- `coreduetd` read the log of widgets seen on the home screen about 150 times every half hour, 2.5 to 3.6 s each. Our swipe tests had filled that log with about 14,000 entries.
+  The old pieces are in `/private/var/local/backup-widgetview-2026-12-25`; the same work takes 16 s now.
+
+Still on with the screen off: the display controller and the panel (only the backlight goes dark); the cores wait but never switch off.
 
 ## Next steps
 

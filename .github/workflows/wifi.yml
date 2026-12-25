@@ -1,6 +1,6 @@
 name: wifi
 # wland (userland WCN3990 bring-up over /dev/pmem: modem, SMP2P, GLINK/QRTR/QMI, copy engines/WMI) and netsvc,
-# from ios-flame (MIT), with the Redmi Note 10 Pro port's stack 0001-0008 and joyeuse's addresses in 0009; 0010 reads the modem's messages, 0011 repeats a lost scan, 0012 renews the keys while joined.
+# from ios-flame (MIT), with the Redmi Note 10 Pro port's stack 0001-0008 and joyeuse's addresses in 0009; 0010 reads the modem's messages, 0011 repeats a lost scan, 0012 renews the keys while joined, 0014-0016 rest while nothing happens.
 # No firmware here: it stays on the phone.
 on:
   workflow_dispatch:

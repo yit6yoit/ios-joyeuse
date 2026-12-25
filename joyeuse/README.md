@@ -16,7 +16,7 @@ branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
 | Touch, gestures, buttons, screenshots, rotation, haptics, brightness, auto-lock | Camera, flashlight, Face ID, fingerprint, GPS, NFC |
 | Wi-Fi with internet: joins by itself, about 90 Mbit/s down and 49 up (802.11n, 2.4 GHz); Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
 | Speaker, sound engine, motion sensors | Headphones, microphone: untested |
-| Battery level (from the measured cell voltage; 1.3 points off on average over recorded runs), screen really dark when off, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
+| Battery level (from the measured cell voltage; 1.3 points off on average over recorded runs), screen really dark when off, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) and while nothing happens (chip 45 °C on the idle home screen) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
 | About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting); unencrypted apps from outside the App Store, through TrollStore | App Store: opens, but shows "Cannot Connect" (needs an iPhone's FairPlay and activation, see `docs/PLAN.md`); Apple ID: the sign-in page opens, signing in is untested |
 | Video, H.264 and HEVC at full speed; Safari with fast JavaScript, video and WebGL 1 and 2, scrolling at 48-59 fps | Siri: blank |
 | 3D: shaders compiled while a program runs, SceneKit, SpriteKit, Core Image; Maps (about 23 pictures a second while dragged) | Programs that need more than some 200 MB of graphics memory |
