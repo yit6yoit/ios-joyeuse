@@ -1442,14 +1442,15 @@ def adapt_hidden_draws(mesa):
     # What a later opaque rectangle hides is not drawn (driver/sweet_hidden.h). The rectangle comes with the draw: air_metal.c works it out
     # (driver/sweet_quad.h). After the copy of the AIR frontend.
     p=mesa/'src/gallium/include/pipe/p_state.h';s=p.read_text()
-    s=exact(s,"""   } index;
+    s=exact(s,"""   unsigned restart_index;
 
-   /* These must be last for better packing in u_threaded_context. */
-""","""   } index;
+   /* Pointers must be placed appropriately for optimal structure packing on
+""","""   unsigned restart_index;
 
+   /* In front of the index buffer: u_threaded_context.c checks that nothing is between that and the last two members. */
    const float *sweet_quad; /**< NULL, or this draw is one upright rectangle: left, bottom, right, top in clip space */
 
-   /* These must be last for better packing in u_threaded_context. */
+   /* Pointers must be placed appropriately for optimal structure packing on
 """)
     p.write_text(s)
     d=mesa/'src/gallium/drivers/freedreno'
