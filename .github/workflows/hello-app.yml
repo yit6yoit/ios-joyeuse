@@ -1,0 +1,31 @@
+# The smallest app of our own, as an .ipa signed by nobody (ad hoc): does this phone take apps from outside Apple's store?
+name: hello-app
+on:
+  workflow_dispatch:
+  push:
+    branches: [gpu-next]
+    paths: ['userspace/hello-app/**', '.github/workflows/hello-app.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          A=Payload/Hello.app; mkdir -p out $A; S=userspace/hello-app
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -fobjc-arc -Wall -Werror=implicit-function-declaration \
+            -framework Foundation -framework UIKit -framework CoreGraphics -o $A/Hello $S/main.m
+          cp $S/Info.plist $S/Icon60x60@2x.png $S/Icon60x60@3x.png $A/
+          plutil -convert binary1 $A/Info.plist; printf 'APPL????' > $A/PkgInfo
+          codesign --force --sign - --pagesize 4096 $A && codesign --verify --strict $A
+          zip -qry out/Hello.ipa Payload; ls -la out; shasum -a 256 out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-app-${{ matrix.os }}
+          path: out/
