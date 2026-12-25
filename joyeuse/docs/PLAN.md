@@ -135,11 +135,19 @@ The display server's own four crashes were an unhandled lost GPU connection; non
 All programs share the GPU's address space: a hostile native app could in theory read other programs' pictures. WebGL pages cannot
 form such addresses.
 
+**App Store and Apple ID, checked 2026-12-25 (without signing in).** The App Store opens and loads its settings, then says "Cannot Connect to App Store". Apple's token
+service (`sf-api-token-service.itunes.apple.com`) answers 401, `verificationFailure`: the request lacks the signature FairPlay makes on an iPhone (`AMSMescalFairPlay: Init
+failed`, -42184). `fairplayd` ends at once: it uses `FairPlayIOKit`, a driver that is in Apple's iPhone X kernel but not in the published XNU source, as are the drivers of
+the Secure Enclave. Store apps are encrypted by the same system, so they could not run here even if they were downloaded. Activation is only a local state on this port, with a
+made-up device number and no certificate from Apple: `apsd` has no identity, so push notifications, iMessage and FaceTime cannot be expected to work either. Getting past this would mean
+passing for another iPhone or breaking the copy protection: not planned. The sign-in page in Settings opens and `akd` reaches Apple; whether a sign-in succeeds is not known.
+
 ## Next steps
 
 | Step | Needs |
 | --- | --- |
-| Install an app from the App Store, Apple ID | You: your Apple account, Apple's terms |
+| Apple ID: try to sign in | You: an Apple account (better a spare one), Apple's terms. Would not make the App Store work, see below |
+| Apps from outside the App Store (unencrypted `.ipa` files) | An install tool on the phone; not tried yet |
 | Headphones, turning the phone, proximity | You: hands |
 | Start without a PC: `scripts/boot-partition.sh install IMAGE` | Your decision: it writes the `boot` partition |
 | Big games: more graphics memory for one program, smoothing resolved inside the tiles | Kernel patch 0129 (address window) and the graphics plug-in |
