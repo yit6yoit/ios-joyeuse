@@ -3,13 +3,20 @@
  *   appinst install [-u] Payload/NAME.app    -u: as a "User" app; without it as a "System" app, whose signer iOS does not ask for
  *   appinst remove BUNDLE_ID
  *   appinst list
+ *   appinst groups [SECONDS...]              enter the shared folders of these apps and of TrollStore's in iOS's register, now and again later
  * iOS's own installer asks Apple's servers who signed an app. This one asks the container manager for a place, copies the app there and
  * tells LaunchServices about it. It marks what it installs and removes nothing without that mark.
+ *
+ * Shared folders ("app groups"): at every start containermanagerd deletes those that no app in its register claims. Apple's installer
+ * enters each app there (-[MIExecutableBundle updateMCMWithCodeSigningInfoAsAdvanceCopy:withError:]); TrollStore does not, and its apps
+ * lost what they kept in shared folders with every restart. "groups" makes the same entry.
  */
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mach-o/loader.h>
+#include <mach-o/fat.h>
 
 @interface MCMContainer : NSObject
 + (instancetype)containerWithIdentifier:(NSString *)i createIfNecessary:(BOOL)c existed:(BOOL *)x error:(NSError **)e;
@@ -59,14 +66,159 @@ static void owner(NSString *dir)
 	}
 }
 
+/* what an app may do, from the signature in its program */
+static NSDictionary *entitlements(NSString *app)
+{
+	NSString *exe = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"];
+	NSData *d = exe ? [NSData dataWithContentsOfFile:[app stringByAppendingPathComponent:exe] options:NSDataReadingMappedIfSafe error:nil] : nil;
+	const uint8_t *b = d.bytes;
+	size_t n = d.length, at = 0;
+	if (n < 4096)
+		return nil;
+	const struct fat_header *fat = (const void *)b;
+	if (fat->magic == FAT_CIGAM) {
+		const struct fat_arch *a = (const void *)(fat + 1);
+		for (uint32_t i = 0; i < OSSwapBigToHostInt32(fat->nfat_arch) && i < 16; i++)
+			if (OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64)
+				at = OSSwapBigToHostInt32(a[i].offset);
+	}
+	if (at + sizeof(struct mach_header_64) > n)
+		return nil;
+	const struct mach_header_64 *h = (const void *)(b + at);
+	size_t p = at + sizeof(*h);
+	for (uint32_t i = 0; h->magic == MH_MAGIC_64 && i < h->ncmds && p + sizeof(struct linkedit_data_command) <= n; i++) {
+		const struct linkedit_data_command *c = (const void *)(b + p);
+		if (c->cmd == LC_CODE_SIGNATURE) {
+			size_t sig = at + c->dataoff, end = sig + c->datasize;
+#define BE(o) OSReadBigInt32(b, o)
+			if (end > n || c->datasize < 12 || BE(sig) != 0xfade0cc0)
+				return nil;
+			for (uint32_t k = 0, all = BE(sig + 8); k < all && sig + 20 + 8 * k <= end; k++) {
+				size_t blob = sig + BE(sig + 16 + 8 * k);
+				if (blob + 8 > end || BE(blob) != 0xfade7171)
+					continue;
+				size_t len = BE(blob + 4);
+				if (len < 8 || blob + len > end)
+					return nil;
+				NSDictionary *e = [NSPropertyListSerialization propertyListWithData:[d subdataWithRange:NSMakeRange(blob + 8, len - 8)] options:0 format:nil error:nil];
+				return [e isKindOfClass:NSDictionary.class] ? e : nil;
+			}
+			return nil;
+		}
+		if (c->cmdsize < 8)
+			break;
+		p += c->cmdsize;
+	}
+	return nil;
+}
+
+static NSArray *groupsOf(NSDictionary *ents)
+{
+	NSArray *g = ents[@"com.apple.security.application-groups"];
+	return [g isKindOfClass:NSArray.class] ? g : @[];
+}
+
+static NSString *const all = @"/private/var/containers/Bundle/Application";
+static NSString *const kept = @"/private/var/local/appinst-groups.plist";
+
+static BOOL registerGroups(NSString *ident, NSString *parent, NSDictionary *ents)
+{
+	static uint64_t (*set)(const char *, id, id);
+	static id (*toXPC)(CFTypeRef) CF_RETURNS_RETAINED;
+	if (!set) {
+		set = dlsym(RTLD_DEFAULT, "container_set_code_signing_info_for_identifier");
+		toXPC = dlsym(RTLD_DEFAULT, "_CFXPCCreateXPCObjectFromCFObject");
+	}
+	if (!set || !toXPC)
+		return NO;
+	NSDictionary *info = @{@"CodeInfoIdentifier": ident, @"CodeSignerType": @1, @"ProfileType": @1, @"SigningInfoSource": @2, @"SignatureVersion": @132352,
+	                       @"com.apple.MobileContainerManager.Entitlements": ents};
+	NSMutableDictionary *how = [@{@"com.apple.MobileContainerManager.DataContainerClass": parent ? @4 : @2} mutableCopy];
+	if (parent)
+		how[@"com.apple.MobileContainerManager.ParentBundleID"] = parent;
+	uint64_t e = set(ident.UTF8String, toXPC((__bridge CFTypeRef)info), toXPC((__bridge CFTypeRef)how));
+	if (e != 1)
+		printf("%s: not entered, error %llu\n", ident.UTF8String, e);
+	return e == 1;
+}
+
+/* one pass over the apps from outside; says only what changed */
+static int groupsPass(void)
+{
+	NSDictionary *before = [NSDictionary dictionaryWithContentsOfFile:kept] ?: @{};
+	NSMutableDictionary *now = [NSMutableDictionary new];
+	int bad = 0;
+	for (NSString *u in [FM contentsOfDirectoryAtPath:all error:nil]) {
+		NSString *d = [all stringByAppendingPathComponent:u];
+		if (![FM fileExistsAtPath:[d stringByAppendingPathComponent:mark]] && ![FM fileExistsAtPath:[d stringByAppendingPathComponent:@"_TrollStore"]])
+			continue;
+		for (NSString *f in [FM contentsOfDirectoryAtPath:d error:nil]) {
+			if (![f.pathExtension isEqual:@"app"])
+				continue;
+			NSString *app = [d stringByAppendingPathComponent:f], *plugs = [app stringByAppendingPathComponent:@"PlugIns"];
+			NSMutableArray *parts = [NSMutableArray arrayWithObject:app];
+			for (NSString *x in [FM contentsOfDirectoryAtPath:plugs error:nil])
+				[parts addObject:[plugs stringByAppendingPathComponent:x]];
+			NSMutableArray *ids = [NSMutableArray new], *ents = [NSMutableArray new];
+			BOOL any = NO;
+			for (NSString *x in parts) {
+				NSString *i = [NSDictionary dictionaryWithContentsOfFile:[x stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleIdentifier"];
+				NSDictionary *e = i ? entitlements(x) : nil;
+				if (!e && x == app)
+					break;                  /* still being copied, or not signed */
+				if (!e)
+					continue;
+				[ids addObject:i];
+				[ents addObject:e];
+				any |= groupsOf(e).count > 0;
+			}
+			for (NSUInteger i = 0; any && i < ids.count; i++) {
+				NSString *was = [before[ids[i]] componentsJoinedByString:@" "], *is = [groupsOf(ents[i]) componentsJoinedByString:@" "];
+				if (!registerGroups(ids[i], i ? ids[0] : nil, ents[i])) {
+					bad = 1;
+					continue;
+				}
+				now[ids[i]] = groupsOf(ents[i]);
+				if (![was isEqual:is])
+					printf("%s: shared folders %s\n", [ids[i] UTF8String], is.length ? is.UTF8String : "none");
+			}
+		}
+	}
+	/*
+	 * An entry that loses its groups makes iOS delete the folders at once. While an app is being updated its program is away for a moment;
+	 * only when its own data is gone as well was it removed.
+	 */
+	for (NSString *i in before) {
+		if (now[i])
+			continue;
+		if (container(@"MCMAppDataContainer", i, NO, nil) || container(@"MCMPluginKitPluginDataContainer", i, NO, nil))
+			now[i] = before[i];
+		else if (registerGroups(i, nil, @{}))
+			printf("%s: gone, its entry is empty now\n", i.UTF8String);
+	}
+	if (![now isEqual:before])
+		[now writeToFile:kept atomically:YES];
+	fflush(stdout);
+	return bad;
+}
+
 static NSMutableDictionary *entry(NSString *path, NSDictionary *info, NSString *type, NSString *data)
 {
 	NSString *ident = info[@"CFBundleIdentifier"];
 	NSMutableDictionary *d = [@{
 		@"ApplicationType": type, @"CFBundleIdentifier": ident, @"CodeInfoIdentifier": ident, @"CompatibilityState": @0,
 		@"IsContainerized": @YES, @"Path": path, @"IsAdHocSigned": @YES, @"SignatureVersion": @132352,
-		@"Entitlements": @{@"application-identifier": ident},
 	} mutableCopy];
+	NSMutableDictionary *ents = [NSMutableDictionary dictionaryWithObject:ident forKey:@"application-identifier"];
+	[ents addEntriesFromDictionary:entitlements(path) ?: @{}];
+	d[@"Entitlements"] = ents;
+	NSMutableDictionary *shared = [NSMutableDictionary new];
+	for (NSString *g in groupsOf(ents))
+		shared[g] = container(@"MCMSharedDataContainer", g, YES, nil).url.path;
+	if (shared.count) {
+		d[@"GroupContainers"] = shared;
+		d[@"HasAppGroupContainers"] = @YES;
+	}
 	if (data) {
 		d[@"Container"] = data;
 		d[@"EnvironmentVariables"] = @{@"HOME": data, @"CFFIXED_USER_HOME": data, @"TMPDIR": [data stringByAppendingPathComponent:@"tmp"]};
@@ -113,6 +265,7 @@ static int install(NSString *app, BOOL user)
 	}
 	d[@"_LSBundlePlugins"] = plugins;
 	BOOL ok = [[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace] registerApplicationDictionary:d];
+	groupsPass();
 	printf("%s %s: %s in %s, data in %s, %lu extensions\n", ident.UTF8String, [info[@"CFBundleShortVersionString"] description].UTF8String,
 	       ok ? "installed" : "NOT registered", to.UTF8String, data.url.path.UTF8String ?: "-", (unsigned long)plugins.count);
 	return !ok;
@@ -138,6 +291,7 @@ static int removeApp(NSString *ident)
 	if (data)
 		[FM removeItemAtURL:data.url error:nil];
 	BOOL gone = [FM removeItemAtURL:c.url error:nil];
+	groupsPass();
 	printf("%s: unregistered %d, removed %d\n", ident.UTF8String, un, gone);
 	return !gone;
 }
@@ -152,7 +306,6 @@ int main(int argc, char **argv)
 		if ([cmd isEqual:@"remove"] && argc == 3)
 			return removeApp(@(argv[2]));
 		if ([cmd isEqual:@"list"]) {
-			NSString *all = @"/private/var/containers/Bundle/Application";
 			for (NSString *u in [FM contentsOfDirectoryAtPath:all error:nil]) {
 				NSString *d = [all stringByAppendingPathComponent:u];
 				if (![FM fileExistsAtPath:[d stringByAppendingPathComponent:mark]])
@@ -163,7 +316,15 @@ int main(int argc, char **argv)
 			}
 			return 0;
 		}
-		fprintf(stderr, "usage: appinst install [-u] DIR.app | remove BUNDLE_ID | list\n");
+		if ([cmd isEqual:@"groups"]) {
+			int bad = groupsPass();
+			for (int i = 2; i < argc; i++) {
+				sleep(atoi(argv[i]));
+				bad = groupsPass();
+			}
+			return bad;
+		}
+		fprintf(stderr, "usage: appinst install [-u] DIR.app | remove BUNDLE_ID | list | groups [SECONDS...]\n");
 		return 2;
 	}
 }
