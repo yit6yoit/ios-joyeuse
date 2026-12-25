@@ -2,7 +2,8 @@
  * SWEET_HISTORY=1: what the driver was asked to do lately, in a ring in memory: draws, clears, copies, passes, images made and
  * given back. Touching /var/local/sweet-native-history writes it to /private/var/tmp/sweet-history.bin (looked at once a second,
  * when a pass ends). For a picture that is wrong and stays: which of all this put it there? scripts/history.py reads it.
- * After every restart of a hung GPU it is written as well, to sweet-hang-PROCESS-N.bin (the first 6), and with SWEET_HISTORY=2 the programs of
+ * After every restart of a hung GPU it is written as well, to sweet-hang-PROCESS-N.bin (the first 6), after bad accesses to
+ * sweet-bad-PROCESS-N.bin (the first 4), and with SWEET_HISTORY=2 the programs of
  * the last draws follow, each compared with its copy in graphics memory (a difference is said in the log). "where" is the place in the command buffer, for the kernel's report "GPU at: ... IB2=.../left". */
 #ifndef SWEET_HISTORY_H
 #define SWEET_HISTORY_H
@@ -134,7 +135,7 @@ sweet_history_poll(void)
 {
    static time_t looked, written;
    static bool first = true;
-   static int restarts, hangs;
+   static int restarts, hangs, accesses, marks;
    if (sweet_history_on <= 0)
       return;
    const time_t now = time(NULL);
@@ -157,6 +158,18 @@ sweet_history_poll(void)
       sweet_history_write(path);
    }
    restarts = count;
+   int wrong = 0;                  /* the same after an access to memory that is not there, which need not end in a hang */
+#ifdef __APPLE__
+   size = sizeof wrong;
+   if (sysctlbyname("kern.sweet_gpu_bad_accesses", &wrong, &size, NULL, 0))
+      wrong = 0;
+#endif
+   if (!first && wrong != accesses && marks < 4) {
+      char path[64];
+      snprintf(path, sizeof path, "/private/var/tmp/sweet-bad-%d-%d.bin", (int)getpid(), ++marks);
+      sweet_history_write(path);
+   }
+   accesses = wrong;
    first = false;
    if (go)
       sweet_history_write("/private/var/tmp/sweet-history.bin");

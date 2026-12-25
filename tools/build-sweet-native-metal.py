@@ -1073,6 +1073,37 @@ def adapt_absent_targets(mesa):
 """)
     p.write_text(s)
 
+def adapt_late_descriptions(mesa):
+    # Two places where a description of an image could stay as it was. A pass drawn directly fills in the descriptions of its own canvas
+    # when it ends; at the first colour target that is absent it gave up, with the ones after it never written and the list not emptied.
+    # And the note "some cached texture states are outdated" was taken away after the outdated ones had been thrown out and the lock was
+    # free again: one that another thread had noted in between stayed in use.
+    d=mesa/'src/gallium/drivers/freedreno/a6xx'
+    p=d/'fd6_gmem.cc'
+    p.write_text(exact(p.read_text(),"""      struct pipe_surface *psurf = pfb->cbufs[buf];
+      if (!psurf)
+         return;
+""","""      struct pipe_surface *psurf = pfb->cbufs[buf];
+      if (!psurf)
+         continue;
+"""))
+    p=d/'fd6_texture.cc';s=p.read_text()
+    s=exact(s,"""   fd_screen_lock(ctx->screen);
+
+   hash_table_foreach (fd6_ctx->tex_cache, entry) {
+      struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
+
+      if (state->invalidate)""","""   fd_screen_lock(ctx->screen);
+   fd6_ctx->tex_cache_needs_invalidate = false;
+
+   hash_table_foreach (fd6_ctx->tex_cache, entry) {
+      struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
+
+      if (state->invalidate)""")
+    s=exact(s,"""   fd6_ctx->tex_cache_needs_invalidate = false;
+}""","""}""")
+    p.write_text(s)
+
 def adapt_history(mesa):
     # SWEET_HISTORY=1: the last 49152 draws, clears, copies, passes and images, written to a file on request (checks/sweet_history.h)
     d=mesa/'src/gallium/drivers/freedreno'
@@ -1580,6 +1611,7 @@ def prepare_mesa(donor,archive):
     adapt_draw_wait(mesa)
     adapt_unset_addresses(mesa)
     adapt_absent_targets(mesa)
+    adapt_late_descriptions(mesa)
     adapt_history(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
