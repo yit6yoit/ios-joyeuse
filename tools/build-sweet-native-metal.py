@@ -1308,14 +1308,14 @@ def adapt_checks(mesa):
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc';s=p.read_text()
     s=exact(s,'''      struct pipe_surface *psurf = pfb->cbufs[buf];
       if (!psurf)
-         return;
+         continue;
 ''','''      struct pipe_surface *psurf = pfb->cbufs[buf];
       if (!psurf) {
          static unsigned told;
          if (++told <= 20)
-            fprintf(stderr, "SweetNativeMetal: CHECK UNREADABLE TARGET: %u of %u is empty, %u of %u descriptors stay as they are\\n",
-                    buf, pfb->nr_cbufs, num_patches - i, num_patches);
-         return;
+            fprintf(stderr, "SweetNativeMetal: CHECK UNREADABLE TARGET: %u of %u is empty, description %u of %u stays as it is\\n",
+                    buf, pfb->nr_cbufs, i + 1, num_patches);
+         continue;
       }
 ''')
     p.write_text(s)

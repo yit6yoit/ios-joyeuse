@@ -314,7 +314,7 @@ void rwa_texture_layout(const struct rwa_texture *t,char out[4])
 bool rwa_command_ask_only(void)
 {
    static int asked=-1;
-   if(asked<0){const char *v=getenv("SWEET_POLL");asked=v && *v=='1';}
+   if(asked<0){const char *v=getenv("SWEET_POLL");asked=!v || *v!='0';}
    return sweet_live_poll>=0?sweet_live_poll!=0:asked!=0;
 }
 /* 0 done, 1 not yet (after ns), -1 lost. give_up: the caller's own time is over, so "not yet" means a hung GPU. */

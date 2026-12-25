@@ -1138,9 +1138,9 @@ static void native_completion_finish(struct native_completion *item)
                          (unsigned long long)item->fence,label!=nil?[label UTF8String]:"(none)");
                 [label release];
             }
-            /* Sleeping here noticed the end of a picture 1 ms late on average (up to 2 ms, more when iOS stretches the timer), which
-             * costs a whole display beat when the picture was nearly on time. The kernel's wait looks every 0.1 ms and
-             * holds its lock only for the look. SWEET_POLL=1: the old way. */
+            /* Ask, sleep, ask again: this notices the end of a picture 1 ms late on average. With SWEET_POLL=0 the kernel waits instead
+             * and looks every 0.1 ms: no more pictures a second (56.6 and 56.6 against 56.5 and 56.4 on the home pages) and no less
+             * processor time (46 and 48 % against 47 and 40 %), so it is not the default. */
             rc=rwa_command_wait(item->device,item->fence,ask_only || give_up?0:3000000,give_up,why,sizeof why);
             native_completion_stats.polls++;
             if(rc!=1)break;

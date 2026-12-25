@@ -36,7 +36,7 @@ int rwa_command_end(struct rwa_device *, char *, size_t);
 int rwa_command_submit(struct rwa_device *, uint64_t *, char *, size_t);
 int rwa_command_poll(struct rwa_device *, uint64_t, bool, char *, size_t);
 void rwa_texture_layout(const struct rwa_texture *, char out[4]);   /* L, T or C and s, see fd_resource_say_layout */
-bool rwa_command_ask_only(void);   /* SWEET_POLL=1: ask and sleep in between, instead of rwa_command_wait */
+bool rwa_command_ask_only(void);   /* ask and sleep in between (the default); SWEET_POLL=0: rwa_command_wait waits in the kernel */
 int rwa_command_wait(struct rwa_device *, uint64_t, uint64_t ns, bool, char *, size_t);
 /* 26c: levels/layers (may be NULL = level 0, layer 0) are the colour attachments' MTLRenderPass level/slice */
 int rwa_clear(struct rwa_device *, struct rwa_texture *const *, unsigned, unsigned,
