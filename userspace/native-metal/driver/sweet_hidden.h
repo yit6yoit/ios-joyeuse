@@ -89,14 +89,29 @@ sweet_hide(struct fd_context *ctx, const struct pipe_draw_info *info, struct fd6
    }
 
    const bool tests = pfb->zsbuf && (zsa->base.depth_enabled || zsa->base.stencil[0].enabled || zsa->base.stencil[1].enabled);
-   static unsigned long drawn, hidden;
+   static unsigned long drawn, hidden, why[8];   /* why: rectangles, those that hide what is under them, and what stopped the others */
    drawn++;
+   if (quad) {
+      why[0]++;
+      if (!simple)
+         why[2]++;
+      else if (!replaces)
+         why[3]++;
+      else if (tests || zsa->alpha_test || pfb->samples > 1)
+         why[4]++;
+      else if (fs->fb_read || fs->has_kill || fs->writes_pos || fs->writes_smask || fs->writes_stencilref)
+         why[5]++;
+      else if (rast->cull_face != PIPE_FACE_NONE || rast->clip_plane_enable)
+         why[6]++;
+   }
 
    if (quad && simple && replaces && full[0] < full[2] && full[1] < full[3] && !tests && !zsa->alpha_test && pfb->samples <= 1 &&
        !blend->base.logicop_enable && !blend->base.alpha_to_coverage && (ctx->sample_mask & 1) && !fs->fb_read && !fs->has_kill &&
        !fs->writes_pos && !fs->writes_smask && !fs->writes_stencilref && rast->cull_face == PIPE_FACE_NONE && !rast->rasterizer_discard &&
        rast->fill_front == PIPE_POLYGON_MODE_FILL && rast->fill_back == PIPE_POLYGON_MODE_FILL && !rast->clip_plane_enable) {
       unsigned kept = 0;
+      why[1]++;
+      why[7] += batch->sweet_drawn_count;
       for (unsigned i = 0; i < batch->sweet_drawn_count; i++) {
          struct sweet_drawn *old = &batch->sweet_drawn[i];
          if (!(old->writes & ~replaces) && old->box[0] >= full[0] && old->box[1] >= full[1] && old->box[2] <= full[2] &&
@@ -112,7 +127,10 @@ sweet_hide(struct fd_context *ctx, const struct pipe_draw_info *info, struct fd6
       batch->sweet_drawn_count = kept;
    }
    if (unlikely(sweet_hidden_mode() > 1) && drawn % 4096 == 0)
-      fprintf(stderr, "SweetNativeMetal: HIDDEN %lu of %lu draws left out\n", hidden, drawn);
+      fprintf(stderr,
+              "SweetNativeMetal: HIDDEN %lu of %lu draws left out; %lu rectangles, %lu hide (over %lu draws); not simple %lu, not opaque %lu, "
+              "tests %lu, shader %lu, culled %lu\n",
+              hidden, drawn, why[0], why[1], why[7], why[2], why[3], why[4], why[5], why[6]);
 
    /* May it be left out itself? Not when it does more than paint: depth, stencil, memory, or a count somebody asked for. */
    if (!simple || (pfb->zsbuf && zsa->writes_zs) || fs->writes_pos || fs->writes_stencilref || sweet_writes_memory(ctx->prog.fs, fs) ||
