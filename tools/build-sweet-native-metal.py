@@ -1127,6 +1127,8 @@ def adapt_history(mesa):
       memcpy(sweet->color, ctx->blend_color.color, sizeof sweet->color);
       sweet->where = sweet_ring_iova(ring);
       sweet->program = (uintptr_t)emit.fs;
+      sweet->vertex_program = (uintptr_t)emit.vs;
+      sweet->vertex = emit.vs->shader_id << 4 | (emit.vs->id & 15);
       for (unsigned i = 0; i < 2 && i < pfb->nr_cbufs; i++) {
          if (!pfb->cbufs[i])
             continue;

@@ -3,7 +3,7 @@
  * given back. Touching /var/local/sweet-native-history writes it to /private/var/tmp/sweet-history.bin (looked at once a second,
  * when a pass ends). For a picture that is wrong and stays: which of all this put it there? scripts/history.py reads it.
  * After every restart of a hung GPU it is written as well, to sweet-hang-PROCESS-N.bin (the first 6), and with SWEET_HISTORY=2 the programs of
- * the last draws follow. "where" is the place in the command buffer, for the kernel's report "GPU at: ... IB2=.../left". */
+ * the last draws follow, each compared with its copy in graphics memory (a difference is said in the log). "where" is the place in the command buffer, for the kernel's report "GPU at: ... IB2=.../left". */
 #ifndef SWEET_HISTORY_H
 #define SWEET_HISTORY_H
 #include <stdbool.h>
@@ -14,11 +14,11 @@ struct sweet_event {
    uint32_t kind;                     /* D draw, C clear, B copy, P pass handed over, N image made, X image gone, I image taken over, F canvas descriptor */
    uint32_t batch;                    /* which pass */
    uint16_t w, h, box[4], box2[4];    /* pass or image; scissor, or from; or to */
-   uint32_t count, flags, shader, textures;
+   uint32_t count, flags, shader, textures, vertex;
    uint64_t target[2], tex[8];        /* GPU addresses */
    uint16_t format[2], tex_format[8], tex_w[8], tex_h[8];
    float view[4], color[4];
-   uint64_t where, program;
+   uint64_t where, program, vertex_program;
 };
 
 #ifdef __cplusplus
@@ -75,6 +75,30 @@ sweet_history_slot(uint32_t kind)
    return e;
 }
 
+void *__fd_bo_map(struct fd_bo *bo);
+
+/* One program: head, what the compiler made, and what lies in graphics memory if that is something else. */
+static ssize_t
+sweet_history_program(int f, const struct ir3_shader_variant *v)
+{
+   const uint32_t words = v->info.sizedwords;
+   const uint32_t *there = v->bo ? (const uint32_t *)__fd_bo_map(v->bo) : NULL;
+   uint32_t bad = 0, first = 0;
+   for (uint32_t i = 0; there && i < words; i++)
+      if (there[i] != v->bin[i] && !bad++)
+         first = i;
+   const uint64_t at = v->bo ? v->bo->iova : 0;
+   const uint32_t head[10] = {0x324f5250, v->shader_id, v->id, words, v->constlen, v->info.max_reg + 1, (uint32_t)at, (uint32_t)(at >> 32), v->type, bad};
+   ssize_t n = write(f, head, sizeof head);
+   n += write(f, v->bin, words * 4);
+   if (bad) {
+      n += write(f, there, words * 4);
+      fprintf(stderr, "SweetNativeMetal: program %x.%u at 0x%llx is damaged in graphics memory: %u of %u words, the first at %u is %08x and should be %08x\n",
+              v->shader_id, v->id, (unsigned long long)at, bad, words, first, there[first], v->bin[first]);
+   }
+   return n;
+}
+
 static void
 sweet_history_write(const char *path)
 {
@@ -85,20 +109,20 @@ sweet_history_write(const char *path)
    ssize_t n = write(f, head, sizeof head);
    n += write(f, sweet_events, SWEET_EVENTS * sizeof *sweet_events);
    if (atoi(getenv("SWEET_HISTORY")) >= 2) {
-      const void *had[256];
+      const void *had[512];
       unsigned count = 0;
-      for (uint32_t back = 1; back <= 12000 && back < sweet_events_seen && count < 256; back++) {
+      for (uint32_t back = 1; back <= 12000 && back < sweet_events_seen && count < 510; back++) {
          const struct sweet_event *e = &sweet_events[(sweet_events_seen - back) % SWEET_EVENTS];
-         const struct ir3_shader_variant *v = (const struct ir3_shader_variant *)(uintptr_t)e->program;
-         bool known = e->kind != 'D' || !v;
-         for (unsigned i = 0; i < count && !known; i++)
-            known = had[i] == v;
-         if (known || !v->bin || v->shader_id != e->shader >> 4)
-            continue;
-         had[count++] = v;
-         const uint32_t head[6] = {0x474f5250, v->shader_id, v->id, v->info.sizedwords, v->constlen, v->info.max_reg + 1};
-         n += write(f, head, sizeof head);
-         n += write(f, v->bin, v->info.sizedwords * 4);
+         for (unsigned stage = 0; e->kind == 'D' && stage < 2; stage++) {
+            const struct ir3_shader_variant *v = (const struct ir3_shader_variant *)(uintptr_t)(stage ? e->vertex_program : e->program);
+            bool known = !v;
+            for (unsigned i = 0; i < count && !known; i++)
+               known = had[i] == v;
+            if (known || v->shader_id != (stage ? e->vertex : e->shader) >> 4 || !v->bin)
+               continue;
+            had[count++] = v;
+            n += sweet_history_program(f, v);
+         }
       }
    }
    close(f);
