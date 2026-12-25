@@ -352,7 +352,7 @@ static void t_layers(void)
     }
     CALayer *dim = [CALayer layer]; dim.frame = root.frame; dim.backgroundColor = (CGColorRef)CFAutorelease(CGColorCreateSRGB(0, 0, 0, 1)); dim.opacity = 0; dim.zPosition = 3; [root addSublayer:dim];
     id<MTLCommandQueue> q = [[dev newCommandQueue] autorelease]; CARenderer *r = [CARenderer rendererWithMTLTexture:t[0] options:@{ kCARendererMetalCommandQueue: q }]; NEED(r); r.layer = root; r.bounds = root.frame; [CATransaction commit];
-    unsigned frames = 0, wrong = 0, told = 0; bool known[STATES] = { false }; const double t0 = now(); id<MTLCommandBuffer> last[3] = { nil }; int state[3];
+    unsigned frames = 0, wrong = 0, told = 0; bool known[STATES] = { false }; const double t0 = now(); id<MTLCommandBuffer> last[3] = { nil }; int state[3]; double handed[3][2] = { { 0 } };
     for (unsigned f = 0; now() - t0 < secs || f < STATES * 3; f++) @autoreleasepool {
         const unsigned slot = f % 3, st = f % STATES;
         if (last[slot]) {
@@ -362,13 +362,13 @@ static void t_layers(void)
             else if (known[o]) {
                 frames++; unsigned n = 0, black = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
                 for (unsigned y = 0; y < H; y++) { const uint8_t *p = a + y * 1136 * 4, *w = b + y * 1136 * 4; if (!memcmp(p, w, W * 4)) continue; for (unsigned x = 0; x < W; x++) { int m = 0; for (unsigned i = 0; i < 4; i++) m = MAX(m, abs(p[x * 4 + i] - w[x * 4 + i])); if (m <= 2) continue; n++; black += !p[x * 4] && !p[x * 4 + 1] && !p[x * 4 + 2]; x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); } }
-                if (n) { wrong++; if (told++ < 10) { printf("     picture %u (state %d), %.1f s: %u pixels differ, %u of them black, within %u,%u - %u,%u\n", f - 3, o, now() - t0, n, black, x0, y0, x1, y1); if (dir) { put(a, dir, "wrong", f - 3); put(b, dir, "right", f - 3); } } }
+                if (n) { wrong++; if (told++ < 10) { printf("     picture %u (state %d), %.1f s: %u pixels differ, %u of them black, within %u,%u - %u,%u; encoded %.2f to %.2f\n", f - 3, o, now() - t0, n, black, x0, y0, x1, y1, handed[slot][0], handed[slot][1]); if (wrong == 1 && getenv("SWEET_HISTORY")) { FILE *ask = fopen("/var/local/sweet-native-history", "w"); if (ask) fclose(ask); } if (dir) { put(a, dir, "wrong", f - 3); put(b, dir, "right", f - 3); } } }
             }
             memset(a, 0x55, 1136 * 4 * H); IOSurfaceUnlock(s[slot], 0, NULL);
         }
         [CATransaction begin]; [CATransaction setDisableActions:YES]; page.position = CGPointMake(W / 2. - (st % 3) * 41, H / 2.); dim.opacity = st < 3 ? 0 : .1 * st; for (unsigned i = 0; i < 4; i++) widgets[i].transform = st == 4 ? CATransform3DMakeScale(.9, .9, 1) : CATransform3DIdentity; [CATransaction commit];
-        [r setDestination:t[slot]]; [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL]; [r addUpdateRect:r.bounds]; [r render]; [r endFrame];
-        state[slot] = (int)st; last[slot] = [[q commandBuffer] retain]; [last[slot] commit];
+        handed[slot][0] = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e6; [r setDestination:t[slot]]; [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL]; [r addUpdateRect:r.bounds]; [r render]; [r endFrame];
+        state[slot] = (int)st; last[slot] = [[q commandBuffer] retain]; [last[slot] commit]; handed[slot][1] = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e6;
     }
     for (unsigned i = 0; i < 3; i++) if (last[i]) { [last[i] waitUntilCompleted]; [last[i] release]; }
     if (dir && !wrong) for (unsigned i = 0; i < STATES; i++) if (right[i]) put(right[i], dir, "state", i);
