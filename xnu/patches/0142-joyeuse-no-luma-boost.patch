@@ -1,0 +1,35 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: no dark-tone correction for an OLED screen
+
+On an iPhone X CoreAnimation lifts the dark tones of the finished picture while the screen is set dark, which is what that phone's OLED panel
+needs. This phone has an LCD. The pass reads and writes the whole screen once more in every picture, 2 to 2.6 ms of about 25. CoreAnimation
+has a switch for it, CA_DISABLE_LUMA_BOOST; backboardd now gets it at its start. sweetluma=1 leaves the pass on.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -487,12 +487,17 @@
+     int marker=sweet_native_strict_marker(strict!=0);
+     printf("SWEET NATIVE: backboardd sysmem=%d strict=%d (marker errno=%d)\n", sysmem, strict, marker);
+-    if (!sysmem) return 0;
+-    if (imgp->ip_argspace<ptr_size) return E2BIG;
+-    static const char env[]="FD_MESA_DEBUG=sysmem";
+-    int error=exec_add_user_string(imgp,CAST_USER_ADDR_T(env),UIO_SYSSPACE,TRUE);
+-    if (error) return error;
+-    if (imgp->ip_argspace<ptr_size) return E2BIG;
+-    imgp->ip_argspace-=ptr_size;
+-    imgp->ip_envc++;
++    int boost=0;
++    PE_parse_boot_argn("sweetluma", &boost, sizeof(boost));
++    static const char sysmem_env[]="FD_MESA_DEBUG=sysmem", boost_env[]="CA_DISABLE_LUMA_BOOST=1";
++    const char *const env[]={sysmem?sysmem_env:NULL, boost?NULL:boost_env};
++    for (unsigned i=0; i<sizeof(env)/sizeof(env[0]); ++i) {
++        if (!env[i]) continue;
++        if (imgp->ip_argspace<ptr_size) return E2BIG;
++        int error=exec_add_user_string(imgp,CAST_USER_ADDR_T(env[i]),UIO_SYSSPACE,TRUE);
++        if (error) return error;
++        if (imgp->ip_argspace<ptr_size) return E2BIG;
++        imgp->ip_argspace-=ptr_size;
++        imgp->ip_envc++;
++    }
+     return 0;
+ }
