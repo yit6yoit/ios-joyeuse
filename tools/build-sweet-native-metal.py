@@ -389,6 +389,169 @@ def adapt_fb_read_wait(mesa):
    }
 """))
 
+def adapt_seen_descriptions(mesa):
+    # SWEET_DESC with 64 in the sum: what does the GPU itself find where the description of a pass's own canvas lies? It copies the words at the start and at
+    # the end of the job, and they are compared with what was written. And is the program's view of that memory cacheable (256 reads one after the
+    # other take some 30 us from memory, under 1 us from a cache)? 128 = every 500th one is expected wrongly on purpose: the check must notice.
+    p=mesa/'src/gallium/drivers/freedreno/freedreno_util.h'
+    p.write_text(exact(p.read_text(),"""struct fd_cs_patch {
+   uint32_t *cs;
+   uint32_t val;
+};
+""","""struct fd_cs_patch {
+   uint32_t *cs;
+   uint32_t val;
+   struct fd_bo *bo;
+};
+"""))
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_image.cc'
+    p.write_text(exact(p.read_text(),"""               .cs = &desc_buf[(idx + i) * FDL6_TEX_CONST_DWORDS],
+               .val = i,
+""","""               .cs = &desc_buf[(idx + i) * FDL6_TEX_CONST_DWORDS],
+               .val = i,
+               .bo = set->bo,
+"""))
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc';s=p.read_text()
+    s=exact(s,"""   patch_fb_read_sysmem<CHIP>(batch);
+
+   emit_common_init<CHIP>(batch);
+""","""   struct util_dynarray sweet_patches;
+   const bool sweet_look = (sweet_desc_mode() & 64) && fd_patch_num_elements(&batch->fb_read_patches);
+   if (sweet_look)
+      util_dynarray_clone(&sweet_patches, NULL, &batch->fb_read_patches);
+   patch_fb_read_sysmem<CHIP>(batch);
+   if (sweet_look) {
+      util_dynarray_foreach (&sweet_patches, struct fd_cs_patch, patch)
+         sweet_seen_start(batch, ring, patch);
+      util_dynarray_fini(&sweet_patches);
+   }
+
+   emit_common_init<CHIP>(batch);
+""")
+    s=exact(s,"""template <chip CHIP>
+static void
+fd6_emit_sysmem_prep(""","""extern "C" int sweet_desc_mode(void);
+#define SWEET_SEEN 2048
+static struct sweet_seen {
+   uint32_t want[4], mark, batch;
+   uint64_t iova;
+   const uint32_t *cpu;
+   struct fd_bo *bo;
+   unsigned handle, val, ns, off;
+   bool ended;
+} sweet_seens[SWEET_SEEN];
+static struct fd_bo *sweet_seen_bo;
+static uint32_t sweet_seen_mark, sweet_seen_wrong[2], sweet_seen_cached, sweet_seen_done;
+static simple_mtx_t sweet_seen_lock = SIMPLE_MTX_INITIALIZER;
+
+static void
+sweet_seen_copy(struct fd_ringbuffer *ring, struct sweet_seen *e, unsigned to)
+{
+   for (unsigned i = 0; i < 2; i++) {
+      OUT_PKT7(ring, CP_MEM_TO_MEM, 5);
+      OUT_RING(ring, CP_MEM_TO_MEM_0_DOUBLE | 0x40000000);
+      OUT_RELOC(ring, sweet_seen_bo, to + 8 * i, 0, 0);
+      OUT_RELOC(ring, e->bo, e->off + 16 * i, 0, 0);
+   }
+   OUT_PKT7(ring, CP_WAIT_MEM_WRITES, 0);
+   OUT_PKT7(ring, CP_MEM_WRITE, 3);
+   OUT_RELOC(ring, sweet_seen_bo, to + 16, 0, 0);
+   OUT_RING(ring, e->mark);
+}
+
+static void
+sweet_seen_look(struct sweet_seen *e, const uint32_t *log)
+{
+   for (unsigned end = 0; end < 2; end++) {
+      const uint32_t *got = log + 8 * end;
+      if (got[4] != e->mark || !memcmp(got, e->want, sizeof(e->want)))
+         continue;
+      if (sweet_seen_wrong[end]++ < 200)
+         fprintf(stderr, "SweetNativeMetal: SEEN %s: batch %u canvas %u at %llx (buffer %u, %p) wrote %x %x %x %x, the GPU found %x %x %x %x, 256 reads %u ns\\n",
+                 end ? "at the end" : "at the start", e->batch, e->val, (unsigned long long)e->iova, e->handle, e->cpu,
+                 e->want[0], e->want[1], e->want[2], e->want[3], got[0], got[1], got[2], got[3], e->ns);
+   }
+   sweet_seen_done += log[4] == e->mark;
+   e->mark = 0;
+}
+
+static void
+sweet_seen_start(struct fd_batch *batch, struct fd_ringbuffer *ring, struct fd_cs_patch *patch)
+{
+   simple_mtx_lock(&sweet_seen_lock);
+   if (!sweet_seen_bo) {
+      sweet_seen_bo = fd_bo_new(batch->ctx->dev, SWEET_SEEN * 64, FD_BO_CACHED_COHERENT, "seen");
+      memset(fd_bo_map(sweet_seen_bo), 0, SWEET_SEEN * 64);
+   }
+   const uint32_t mark = ++sweet_seen_mark, slot = mark % SWEET_SEEN;
+   uint32_t *log = (uint32_t *)fd_bo_map(sweet_seen_bo);
+   struct sweet_seen *e = &sweet_seens[slot];
+   /* A thousand descriptions later the job is long done. The description's own memory may be gone by then: only the log is read. */
+   struct sweet_seen *old = &sweet_seens[(slot + SWEET_SEEN / 2) % SWEET_SEEN];
+   if (old->mark)
+      sweet_seen_look(old, log + 16 * ((slot + SWEET_SEEN / 2) % SWEET_SEEN));
+
+   e->mark = mark;
+   e->batch = batch->seqno;
+   e->bo = patch->bo;
+   e->handle = patch->bo->handle;
+   e->cpu = patch->cs;
+   e->off = (uint8_t *)patch->cs - (uint8_t *)fd_bo_map(patch->bo);
+   e->iova = fd_bo_get_iova(patch->bo) + e->off;
+   e->val = patch->val;
+   e->ended = false;
+   e->want[0] = patch->cs[0];
+   e->want[1] = patch->cs[1];
+   e->want[2] = patch->cs[4];
+   e->want[3] = patch->cs[5];
+   if ((sweet_desc_mode() & 128) && mark % 500 == 0)
+      e->want[0] ^= 1;
+   uint64_t x = 0;
+   const int64_t began = os_time_get_nano();
+   for (unsigned i = 0; i < 256; i++)
+      __asm__ volatile("ldr %0, [%1, %0]\\n\\teor %0, %0, %0" : "+r"(x) : "r"(patch->cs) : "memory");
+   e->ns = os_time_get_nano() - began;
+   if (e->ns < 5000 && sweet_seen_cached++ < 50)
+      fprintf(stderr, "SweetNativeMetal: SEEN CACHEABLE: buffer %u at %llx, %p: 256 reads %u ns\\n", e->handle, (unsigned long long)e->iova, e->cpu, e->ns);
+   if (mark % 2000 == 0)
+      fprintf(stderr, "SweetNativeMetal: SEEN: %u descriptions, %u compared, wrong at the start %u, at the end %u, cacheable %u, last 256 reads %u ns\\n",
+              mark, sweet_seen_done, sweet_seen_wrong[0], sweet_seen_wrong[1], sweet_seen_cached, e->ns);
+   sweet_seen_copy(ring, e, slot * 64);
+   simple_mtx_unlock(&sweet_seen_lock);
+}
+
+static void
+sweet_seen_end(struct fd_batch *batch, struct fd_ringbuffer *ring)
+{
+   simple_mtx_lock(&sweet_seen_lock);
+   for (unsigned back = 0; back < 256 && back < sweet_seen_mark; back++) {
+      const uint32_t slot = (sweet_seen_mark - back) % SWEET_SEEN;
+      struct sweet_seen *e = &sweet_seens[slot];
+      if (!e->mark || e->batch != batch->seqno || e->ended)
+         continue;
+      e->ended = true;
+      sweet_seen_copy(ring, e, slot * 64 + 32);
+   }
+   simple_mtx_unlock(&sweet_seen_lock);
+}
+
+template <chip CHIP>
+static void
+fd6_emit_sysmem_prep(""")
+    s=exact(s,"""   fd6_event_write<CHIP>(batch->ctx, ring, FD_LRZ_FLUSH);
+
+   fd6_emit_flushes<CHIP>(batch->ctx, ring,
+                          FD6_FLUSH_CCU_COLOR |
+""","""   if (sweet_desc_mode() & 64)
+      sweet_seen_end(batch, ring);
+
+   fd6_event_write<CHIP>(batch->ctx, ring, FD_LRZ_FLUSH);
+
+   fd6_emit_flushes<CHIP>(batch->ctx, ring,
+                          FD6_FLUSH_CCU_COLOR |
+""")
+    p.write_text(s)
+
 def adapt_canvas_description(mesa):
     # The description of the canvas a shader reads lies in memory of its own ("bindless") and is fetched when the shader runs. To find out whether an old
     # one is ever used, SWEET_DESC (or "desc=N" in sweet-native-live) adds up: 1 = the cache of descriptions is emptied after the new address is
@@ -1791,6 +1954,7 @@ def prepare_mesa(donor,archive):
     adapt_absent_targets(mesa)
     adapt_late_descriptions(mesa)
     adapt_history(mesa)
+    adapt_seen_descriptions(mesa)
     if CHECKS:adapt_checks(mesa)
     shutil.copytree(donor/'tools/mesa/air',mesa/'src/compiler/air')
     adapt_hidden_draws(mesa)
