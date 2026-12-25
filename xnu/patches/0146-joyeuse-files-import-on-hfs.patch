@@ -1,0 +1,40 @@
+From: ios-joyeuse
+Subject: [PATCH] joyeuse: "never purge this file" is answered on HFS+, and what else iOS asks of APFS is logged
+
+Safari's downloads never arrived in Files: the Files extension took the file over, asked the file system not to purge it by itself
+(ffsctl 'J' 68), got "Inappropriate ioctl for device" and gave up; an empty NAME.download stayed. HFS+ purges nothing by itself, so the
+answer is yes. The first 40 other APFS commands that get no answer are logged, with the program that asked.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -12958,6 +12958,12 @@
+ 					error = 0;
+ 				}
+ 				break;
++			case 68:
++				if ((cmd & IOC_OUT) && data != NULL) {
++					bzero(data, size);
++				}
++				error = 0;
++				break;
+ 			case 71:
+ 			case 32:
+ 				error = ENOTSUP;
+@@ -12965,6 +12971,17 @@
+ 			default:
+ 				break;
+ 			}
++			if (error == ENOTTY) {
++				static unsigned told;
++				char who[MAXCOMLEN + 1] = "?";
++
++				if (told < 40) {
++					told++;
++					proc_selfname(who, sizeof(who));
++					printf("SWEET HFS: no answer to APFS command 'J' %lu (0x%lx) from %s\n",
++					    (unsigned long)(cmd & 0xff), (unsigned long)cmd, who);
++				}
++			}
+ 		}
+ 	}
+ 	} /* end switch stmt */
