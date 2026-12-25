@@ -585,6 +585,10 @@ def adapt_leftovers(mesa):
     # A job starts with whatever the last one, possibly another program's, left in the texture and vertex buffer slots.
     # Mesa loads only the slots that have something bound; what a draw is told to have beyond them (NTEX, FETCH_CNT)
     # are descriptions of memory that may be gone by now. Every job begins with empty slots.
+    # Loading the slots is not all: the shader processor also has registers that say where the descriptions lie and how many there are, and
+    # fetches them again from there. A program without textures leaves those alone, so in 37 % of the jobs the first draw had the address of
+    # another job, often of another program, whose memory held something else by then: the GPU read the flags of images long gone, or
+    # hung. They start with 0 descriptions at a block of zeroes. SWEET_OLD_DIRECT with 256 in the sum = without this.
     # SWEET_KEEP_LEFTOVERS=1 in sweet-native-env = the old way.
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
     s=exact(s,"""   OUT_PKT4(ring, REG_A6XX_VPC_SO_STREAM_CNTL, 1);
@@ -606,6 +610,22 @@ def adapt_leftovers(mesa):
                            CP_LOAD_STATE6_0_STATE_BLOCK(stages[i].block) |
                            CP_LOAD_STATE6_0_NUM_UNIT(16));
          OUT_RB(ring, nothing);
+      }
+      static const struct {uint16_t samplers, textures, count;} at[] = {
+         {REG_A6XX_SP_VS_TEX_SAMP, REG_A6XX_SP_VS_TEX_CONST, REG_A6XX_SP_VS_TEX_COUNT},
+         {REG_A6XX_SP_HS_TEX_SAMP, REG_A6XX_SP_HS_TEX_CONST, REG_A6XX_SP_HS_TEX_COUNT},
+         {REG_A6XX_SP_DS_TEX_SAMP, REG_A6XX_SP_DS_TEX_CONST, REG_A6XX_SP_DS_TEX_COUNT},
+         {REG_A6XX_SP_GS_TEX_SAMP, REG_A6XX_SP_GS_TEX_CONST, REG_A6XX_SP_GS_TEX_COUNT},
+         {REG_A6XX_SP_FS_TEX_SAMP, REG_A6XX_SP_FS_TEX_CONST, REG_A6XX_SP_FS_TEX_COUNT},
+         {REG_A6XX_SP_CS_TEX_SAMP, REG_A6XX_SP_CS_TEX_CONST, REG_A6XX_SP_CS_TEX_COUNT},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(at) && sweet_direct(256); i++) {
+         OUT_PKT4(ring, at[i].samplers, 2);
+         OUT_RB(ring, nothing);
+         OUT_PKT4(ring, at[i].textures, 2);
+         OUT_RB(ring, nothing);
+         OUT_PKT4(ring, at[i].count, 1);
+         OUT_RING(ring, 0);
       }
       fd_ringbuffer_del(nothing);
       for (unsigned i = 0; i < 32; i++) {
@@ -1431,7 +1451,8 @@ def adapt_checks(mesa):
       for (unsigned i = 0; i < 16 * 16; i++)
          OUT_RING(nothing, 0);
       for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
-''','''      const bool poison = getenv("SWEET_POISON") != NULL;
+''','''      const char *mark = getenv("SWEET_POISON");
+      const bool marked = mark && *mark == '2', poison = mark && !marked;
       struct fd_ringbuffer *nothing = NULL;
       for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
          if (nothing)
@@ -1462,6 +1483,21 @@ def adapt_checks(mesa):
                OUT_RING(ring, A6XX_UBO_1_SIZE(256));
             }
          }
+''')
+    # SWEET_POISON=2: only this: does the GPU go to where the registers say, for draws that have no textures? 16 of them at 0x14S00000,
+    # the samplers at 0x15S00000 (S = stage): the kernel's report of bad accesses tells
+    s=exact(s,'''      for (unsigned i = 0; i < ARRAY_SIZE(at) && sweet_direct(256); i++) {
+''','''      for (unsigned i = 0; i < ARRAY_SIZE(at) && marked; i++) {
+         OUT_PKT4(ring, at[i].samplers, 2);
+         OUT_RING(ring, 0x15000000u | i << 20);
+         OUT_RING(ring, 0);
+         OUT_PKT4(ring, at[i].textures, 2);
+         OUT_RING(ring, 0x14000000u | i << 20);
+         OUT_RING(ring, 0);
+         OUT_PKT4(ring, at[i].count, 1);
+         OUT_RING(ring, 16);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(at) && !marked && sweet_direct(256); i++) {
 ''')
     s=exact(s,'''         OUT_PKT4(ring, REG_A6XX_VFD_FETCH(i), 3);
          OUT_RING(ring, 0);
