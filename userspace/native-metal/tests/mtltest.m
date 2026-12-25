@@ -22,6 +22,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <time.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 
 static id<MTLDevice> dev; static id<MTLCommandQueue> queue; static id<MTLLibrary> lib;
 static unsigned failed, passed; static const char *test;
@@ -565,6 +568,34 @@ static void copy(id<MTLBuffer> a, NSUInteger ao, id<MTLBuffer> b, NSUInteger bo,
 {
     @autoreleasepool { id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromBuffer:a sourceOffset:ao toBuffer:b destinationOffset:bo size:n]; [e endEncoding]; end(cb); }
 }
+/* Not Metal: objc_msgSend takes a {function, name} pair of 16 bytes for one access. Does this processor? And does the kernel go on when half of one was read (0143)? */
+static _Alignas(64) volatile uint64_t half_pair[8], half_cache[8]; static volatile int half_end, half_go; static sigjmp_buf half_back;
+static void half_signal(int n) { siglongjmp(half_back, n); }
+static uint64_t half_there(void) { return 4711; }
+static void *half_writer(void *a) { for (uint64_t n = 1; !half_end; n++) __asm__ volatile("stp %0, %0, [%1]" :: "r"(n), "r"(half_pair) : "memory"); return a; }
+static void *half_later(void *a) { while (!half_go) ; const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t < 30000) ; half_cache[2] = (uint64_t)a; return a; }
+static uint64_t half_send(uint64_t class, uint64_t name)
+{   /* the registers as objc_msgSend has them when it jumps with the function read as 0 */
+    uint64_t r; __asm__ volatile("mov x13, %1\n mov x1, %2\n mov x9, %2\n mov x16, %3\n mov x17, %3\n adr x30, 1f\n br x17\n 1: mov %0, x0" : "=r"(r) : "r"(half_cache), "r"(name), "r"(class)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc"); return r;
+}
+static void t_half_read(void)
+{
+    pthread_t t; half_end = 0; if (pthread_create(&t, NULL, half_writer, NULL)) { bad("no thread"); return; }
+    uint64_t torn = 0, reads = 0; const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 3000000000ull) for (unsigned i = 0; i < 1000; i++, reads++) { uint64_t a, b; __asm__ volatile("ldp %0, %1, [%2]" : "=r"(a), "=r"(b) : "r"(half_pair) : "memory"); torn += a != b; }
+    half_end = 1; pthread_join(t, NULL); printf("     %llu of %llu pairs read in halves\n", (unsigned long long)torn, (unsigned long long)reads);
+    struct sigaction on = { .sa_handler = half_signal }, bus, segv; sigaction(SIGBUS, &on, &bus); sigaction(SIGSEGV, &on, &segv);
+    static uint64_t class[4]; const uint64_t at = (uint64_t)class, name = (uint64_t)"name", there = (uint64_t)half_there ^ at; volatile unsigned round = 0;
+    const int n = sigsetjmp(half_back, 1); if (n) bad("round %u: signal %d, the kernel does not go on", round, n);
+    else {
+        half_cache[3] = name; half_cache[2] = there; if (half_send(at, name) != 4711) bad("round 0: came back with something else");   /* complete by the time the kernel looks */
+        round = 1; half_cache[2] = 0; half_go = 0; if (pthread_create(&t, NULL, half_later, (void *)there)) bad("no thread");
+        else { usleep(2000); half_go = 1; if (half_send(at, name) != 4711) bad("round 1: came back with something else"); pthread_join(t, NULL); }   /* complete 0.03 ms later */
+    }
+    if (!sigsetjmp(half_back, 1)) { half_cache[2] = 0; half_send(at, name); bad("a pair that stays empty was gone on with"); }   /* never complete: ends as before */
+    sigaction(SIGBUS, &bus, NULL); sigaction(SIGSEGV, &segv, NULL);
+}
 static void t_memory(void)
 {   /* a buffer over memory of our own, and a texture made of a buffer's bytes: each side has to see what the other writes */
     const size_t n = 4 * (size_t)getpagesize(); id<MTLBuffer> o = [[dev newBufferWithLength:n options:0] autorelease]; NEED(o);
@@ -668,7 +699,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
