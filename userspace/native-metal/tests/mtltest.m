@@ -238,6 +238,35 @@ static void t_behind(void)
     free(px); printf("     %u boxes, %u wrong, %u pixels; %.2f ms a picture\n", boxes, wrong, pixels, spent / ROUNDS * 1000);
     if (wrong) bad("%u of %u boxes read an old background (first: picture %d, box %d: %d %d %d, wanted %d %d ..)", wrong, boxes, first[0], first[1], first[2], first[3], first[4], first[5], first[6]);
 }
+/* A slow draw that reads the target is still running when the target is painted over and read again: the second read has to see the new paint, not what the
+ * slow one has just fetched. Meant for FD_MESA_DEBUG=sysmem. SWEET_FB_READ_WAIT=1 = the old order, which fails. LATE=rounds. */
+static void t_late(void)
+{
+    enum { W = 1125, H = 2436 }; const unsigned rounds = getenv("LATE") ? (unsigned)atoi(getenv("LATE")) : 24; NSError *e = nil;
+    NSString *text = @"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+        "struct two { float4 a [[color(0)]]; float4 b [[color(1)]]; };\nfragment float4 paint(constant float4 &c [[buffer(0)]]) { return c; }\n"
+        "fragment two slow(float4 at [[position]], float4 old [[color(0)]], constant int &n [[buffer(0)]]) { float x = at.x * 0.01; for (int i = 0; i < n; i++) x = sin(x + at.y) * 1.01; two o; o.a = old; o.b = float4(old.rgb, x > 9 ? 0 : 1); return o; }\n"
+        "fragment float4 again(float4 old [[color(0)]]) { return float4(1 - old.rgb, 1); }\n";
+    id<MTLLibrary> l = [[dev newLibraryWithSource:text options:nil error:&e] autorelease]; if (!l) { bad("%s", e.localizedDescription.UTF8String); return; }
+    id<MTLRenderPipelineState> pipe[3]; static NSString *const names[3] = { @"paint", @"slow", @"again" };
+    for (unsigned i = 0; i < 3; i++) {
+        MTLRenderPipelineDescriptor *d = [[[MTLRenderPipelineDescriptor alloc] init] autorelease]; d.vertexFunction = [[l newFunctionWithName:@"v"] autorelease]; d.fragmentFunction = [[l newFunctionWithName:names[i]] autorelease];
+        d.colorAttachments[0].pixelFormat = d.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm; d.colorAttachments[0].writeMask = i == 1 ? MTLColorWriteMaskNone : MTLColorWriteMaskAll; d.colorAttachments[1].writeMask = i == 1 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+        pipe[i] = [[dev newRenderPipelineStateWithDescriptor:d error:&e] autorelease]; if (!pipe[i]) { bad("%s: %s", names[i].UTF8String, e.localizedDescription.UTF8String); return; }
+    }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> t[2] = { [[dev newTextureWithDescriptor:d] autorelease], [[dev newTextureWithDescriptor:d] autorelease] }; NEED(t[0] && t[1]); uint8_t *px = malloc(W * H * 4); unsigned wrong = 0, pictures = 0, at = 0;
+    for (unsigned r = 0; r < rounds; r++) @autoreleasepool {
+        const float first[4] = { (r % 5) / 5.f, 1, (r % 3) / 3.f, 1 }, then[4] = { 1, (r % 4) / 4.f, (r % 7) / 7.f, 1 }; const int n = 4 + (int)(r % 4) * 20;
+        MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; for (unsigned i = 0; i < 2; i++) { p.colorAttachments[i].texture = t[i]; p.colorAttachments[i].loadAction = MTLLoadActionClear; p.colorAttachments[i].storeAction = MTLStoreActionStore; }
+        id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLRenderCommandEncoder> c = [cb renderCommandEncoderWithDescriptor:p];
+        for (unsigned k = 0; k < 4; k++) { [c setRenderPipelineState:pipe[k == 1 ? 1 : k == 3 ? 2 : 0]]; [c setFragmentBytes:k == 1 ? (const void *)&n : k ? then : first length:k == 1 ? sizeof n : sizeof first atIndex:0]; [c drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted]; [t[0] getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0]; unsigned off = 0;
+        for (unsigned i = 0; i < W * H; i++) for (unsigned k = 0; k < 3; k++) if (abs(px[i * 4 + 2 - k] - (int)lroundf((1 - then[k]) * 255)) > 2) { if (!off++ && !pictures) at = i; break; }
+        wrong += off; pictures += off != 0;
+    }
+    free(px); if (wrong) bad("%u of %u pictures read what was there before the last paint, %u pixels, the first at %u,%u", pictures, rounds, wrong, at % W, at / W);
+}
 /* The rounded corners of widgets, the way Core Animation draws them on the screen's own (linear) buffer: keep the four corners in a second target, draw
  * the widget as a full rectangle, lay the kept corners back over it outside the curve. Three pictures are on the way at once, each after a chain of
  * small passes. CORNERS=seconds, CORNERS_WAIT=1: one picture at a time, CORNERS_OWN=1: ordinary images instead of surfaces. */
@@ -725,7 +754,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "freed", t_freed }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "late", t_late }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "freed", t_freed }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end

@@ -344,6 +344,21 @@ def adapt_depth_tiles(mesa):
     p.write_text(exact(text,"key->zsbuf_cpp[1] = rsc->stencil->layout.cpp * pfb->samples;",
         "key->zsbuf_cpp[1] = rsc->stencil->layout.cpp / fd_resource_nr_samples(&rsc->stencil->b.b) * pfb->samples;"))
 
+def adapt_job_start(mesa):
+    # The same at the start of a job: the caches are emptied while the last job, mostly another program's, may still be reading.
+    # SWEET_OLD_DIRECT with 512 in the sum = without this wait.
+    p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
+    s=exact(s,"""   if (CHIP == A6XX) {
+      fd6_cache_inv<CHIP>(ctx, ring);
+   } else {
+""","""   if (CHIP == A6XX) {
+      if (sweet_direct(512))
+         OUT_WFI5(ring);
+      fd6_cache_inv<CHIP>(ctx, ring);
+   } else {
+""")
+    p.write_text(s)
+
 def adapt_fb_read_wait(mesa):
     # A shader that reads the colour target under it (Metal's [[color(n)]]) reads it through the texture cache. The donor
     # asks for a flush of the colour cache before the first such draw, but the flush is only a request: without a wait the
@@ -351,7 +366,11 @@ def adapt_fb_read_wait(mesa):
     # nothing (zeros). Core Animation draws the shadows of the icons' names and the corners of widgets that way: black
     # boxes and old text, which stay in one of the screen's two pictures and so blink. Mesa's own framebuffer barrier
     # (fd6_texture_barrier) and its Vulkan driver wait as well.
-    # SWEET_FB_READ_WAIT=0 in sweet-native-env = without the wait, 2 = before every draw that reads the target;
+    # One wait after flush and invalidation is not enough: the invalidation takes effect at once, while an earlier draw that reads the
+    # target too (Core Animation saves the corners under a widget that way) may still be running and fills the texture cache
+    # with the old contents again. Black corners, or pieces of the picture before, one triangle each. So: flush, wait, then
+    # invalidate, wait. SWEET_FB_READ_WAIT in sweet-native-env: 3 (normal) = this, before the first draw that reads the target; 4 = before
+    # every one; 1, 2 = the same with only the last wait; 0 = with none.
     # "wait=N" in sweet-native-live does the same to a program that is running (native_live in sweet_native_ext.c).
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_draw.cc'
     p.write_text('#include <stdlib.h>\nextern "C" int sweet_live_fb_wait;\n'+exact(p.read_text(),"""   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
@@ -360,12 +379,15 @@ def adapt_fb_read_wait(mesa):
       static int sweet_wait = -1;
       if (sweet_wait < 0) {
          const char *e = getenv("SWEET_FB_READ_WAIT");
-         sweet_wait = e && *e ? atoi(e) : 1;
+         sweet_wait = e && *e ? atoi(e) : 3;
       }
       const int wait = sweet_live_fb_wait >= 0 ? sweet_live_fb_wait : sweet_wait;
-      if (!ctx->batch->prev_draw_read_fb || wait > 1)
-         ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE |
+      if (!ctx->batch->prev_draw_read_fb || wait == 2 || wait == 4) {
+         if (wait >= 3)
+            fd6_emit_flushes<CHIP>(ctx, ctx->batch->draw, FD6_FLUSH_CCU_COLOR | FD6_WAIT_FOR_IDLE);
+         ctx->batch->barrier |= (wait >= 3 ? 0 : FD6_FLUSH_CCU_COLOR) | FD6_INVALIDATE_CACHE |
                                 (wait ? FD6_WAIT_FOR_IDLE : 0);
+      }
    }
 """))
 
