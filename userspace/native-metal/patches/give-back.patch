@@ -1,0 +1,137 @@
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -2645,6 +2645,88 @@
+ 	return vm_remap(mach_task_self(), &where, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from,
+ 			FALSE, &now, &most, VM_INHERIT_COPY);
+ }
++/*
++ * Only where our pages still lie: an app may have freed all of it, or a part, and may be doing so in another thread right now.
++ * Freed memory must not be written over (the system ends a program for that: Safari's GPU process, again and again). So the
++ * copy, which takes milliseconds, comes first, and the last look right before the exchange.
++ */
++static void native_give_back(struct rwa_buffer *buffer, void *borrowed, size_t length)
++{
++	struct vm_region_submap_info_64 own, there;
++	const vm_address_t first = (vm_address_t)borrowed, end = first + length;
++	const char *from = mesa.buffer_map(buffer);
++
++	memset(&own, 0, sizeof(own));
++	if (from == NULL || !native_region((uintptr_t)from, 1, &own))
++		return;
++	for (vm_address_t at = first; at < end;) {
++		vm_address_t start = at, fresh = 0; vm_size_t size = 0; natural_t depth = 64;
++		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++		if (vm_region_recurse_64(mach_task_self(), &start, &size, &depth, (vm_region_recurse_info_t)&there, &count) != KERN_SUCCESS || start >= end)
++			return;
++		if (start < at) {
++			size -= at - start;
++			start = at;
++		}
++		if (size > end - start)
++			size = end - start;
++		if (there.object_id_full == own.object_id_full && vm_allocate(mach_task_self(), &fresh, size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
++			memcpy((void *)fresh, from + (start - first), size);
++			if (native_region(start, size, &there) && there.object_id_full == own.object_id_full &&
++			    native_put((void *)fresh, (void *)start, size) != KERN_SUCCESS)
++				rw_print("memory at %p could not be given back\n", (void *)start);
++			vm_deallocate(mach_task_self(), fresh, size);
++		}
++		at = start + size;
++	}
++}
++
++/*
++ * An app that wants no word when the buffer is gone frees the memory when it likes, mostly in the same moment (Core Animation
++ * with every picture). A tenth of a second later there is nothing left to give back, and nothing to copy. Under the lock.
++ */
++static struct native_waiting {
++	struct native_waiting *next;
++	struct rwa_buffer *buffer;
++	void *borrowed;
++	size_t length;
++	uint64_t number;
++	id owner;
++} *native_waitings;
++static size_t native_waiting_bytes;
++
++static void native_finish(uint64_t number, uintptr_t at, size_t length)   /* this one, or all that touch these bytes */
++{
++	for (struct native_waiting **p = &native_waitings; *p != NULL;) {
++		struct native_waiting *w = *p;
++		if (number ? w->number != number : (uintptr_t)w->borrowed >= at + length || (uintptr_t)w->borrowed + w->length <= at) {
++			p = &w->next;
++			continue;
++		}
++		*p = w->next;
++		native_waiting_bytes -= w->length;
++		native_give_back(w->buffer, w->borrowed, w->length);
++		mesa.buffer_destroy(w->buffer);
++		[w->owner release];
++		free(w);
++	}
++}
++static bool native_later(struct rwa_buffer *buffer, void *borrowed, size_t length, id owner)
++{
++	static uint64_t numbers;
++	struct native_waiting *w = native_waiting_bytes + length <= 64u << 20 ? malloc(sizeof(*w)) : NULL;
++	if (w == NULL)
++		return false;
++	const uint64_t number = ++numbers;
++	*w = (struct native_waiting){ native_waitings, buffer, borrowed, length, number, [owner retain] };
++	native_waitings = w;
++	native_waiting_bytes += length;
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++		NATIVE_OBJECT_LOCK;
++		native_finish(number, 0, 0);
++	});
++	return true;
++}
+ - (instancetype)initWithDevice:(SweetNativeMetalDevice *)device memory:(void *)memory length:(NSUInteger)length
+ 		   deallocator:(void (^)(void *, NSUInteger))deallocator
+ { NATIVE_OBJECT_LOCK; 
+@@ -2661,6 +2743,7 @@
+ 		[self release];
+ 		return nil;
+ 	}
++	native_finish(0, (uintptr_t)memory, length);
+ 	memset(&info, 0, sizeof(info));
+ 	const bool whole = native_region((uintptr_t)memory, length, &info);
+ 	const bool readonly = whole && !(info.protection & VM_PROT_WRITE);
+@@ -2690,24 +2773,6 @@
+ 	_deallocator = [deallocator copy];
+ 	return self;
+ }
+-- (void)nativeGiveBack
+-{
+-	struct vm_region_submap_info_64 there, own;
+-	vm_address_t fresh = 0;
+-	void *from = mesa.buffer_map(_mesa);
+-
+-	memset(&there, 0, sizeof(there)); memset(&own, 0, sizeof(own));
+-	/* an app that has freed the address already may have something else there by now */
+-	if (!native_region((uintptr_t)_borrowed, 1, &there) || !native_region((uintptr_t)from, 1, &own) || there.object_id_full != own.object_id_full)
+-		return;
+-	if (vm_allocate(mach_task_self(), &fresh, _length, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
+-		memcpy((void *)fresh, from, _length);
+-		if (native_put((void *)fresh, _borrowed, _length) != KERN_SUCCESS)
+-			rw_print("memory at %p could not be given back\n", _borrowed);
+-		vm_deallocate(mach_task_self(), fresh, _length);
+-	}
+-}
+-
+ - (struct rwa_buffer *)mesaBuffer
+ { NATIVE_OBJECT_LOCK; 
+ 	return _mesa;
+@@ -2715,8 +2780,10 @@
+ 
+ - (void)dealloc
+ { NATIVE_OBJECT_LOCK; 
+-	if (_borrowed != NULL) {
+-		[self nativeGiveBack];
++	if (_borrowed != NULL && _deallocator == NULL && native_later(_mesa, _borrowed, _length, _owner)) {
++		_mesa = NULL;
++	} else if (_borrowed != NULL) {
++		native_give_back(_mesa, _borrowed, _length);
+ 	}
+ 	if (_deallocator != NULL) {
+ 		_deallocator(_contents, _length);

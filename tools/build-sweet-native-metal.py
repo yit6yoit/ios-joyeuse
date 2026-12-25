@@ -585,10 +585,9 @@ def adapt_leftovers(mesa):
     # A job starts with whatever the last one, possibly another program's, left in the texture and vertex buffer slots.
     # Mesa loads only the slots that have something bound; what a draw is told to have beyond them (NTEX, FETCH_CNT)
     # are descriptions of memory that may be gone by now. Every job begins with empty slots.
-    # Loading the slots is not all: the shader processor also has registers that say where the descriptions lie and how many there are, and
-    # fetches them again from there. A program without textures leaves those alone, so in 37 % of the jobs the first draw had the address of
-    # another job, often of another program, whose memory held something else by then: the GPU read the flags of images long gone, or
-    # hung. They start with 0 descriptions at a block of zeroes. SWEET_OLD_DIRECT with 256 in the sum = without this.
+    # The registers that say where the descriptions lie and how many there are start empty too: in 37 % of the jobs the first draw found
+    # another job's there. Tidiness only: with 16 descriptions at an address nobody has (SWEET_POISON=2 in the checks build) the GPU
+    # never went there, so this is not what makes it read images long gone. SWEET_OLD_DIRECT with 256 in the sum = without this.
     # SWEET_KEEP_LEFTOVERS=1 in sweet-native-env = the old way.
     p=mesa/'src/gallium/drivers/freedreno/a6xx/fd6_emit.cc';s=p.read_text()
     s=exact(s,"""   OUT_PKT4(ring, REG_A6XX_VPC_SO_STREAM_CNTL, 1);

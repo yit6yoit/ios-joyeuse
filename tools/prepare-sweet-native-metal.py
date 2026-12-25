@@ -2238,8 +2238,10 @@ def adapt_3d(donor,frontend):
     for name in ('air_3d.inc','air_reflect.inc','air_pvrtc.inc'):shutil.copy2(NATIVE/'backend'/name,air/name)
     for name in ('SweetNativeReflection.inc','SweetNative3D.inc','SweetNative3DParallel.inc','SweetNative3DParallelImpl.inc'):
         shutil.copy2(NATIVE/'frontend'/name,src/name)
-    with (NATIVE/'patches/3d.patch').open('rb') as patch:
-        subprocess.run(['patch','--batch','--forward','--fuzz=0','-p1'],cwd=donor,stdin=patch,check=True)
+    # give-back.patch: the app's memory is given back when the app has had time to free it, and only where it is still there
+    for name in ('3d.patch','give-back.patch'):
+        with (NATIVE/'patches'/name).open('rb') as patch:
+            subprocess.run(['patch','--batch','--forward','--fuzz=0','-p1'],cwd=donor,stdin=patch,check=True)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)

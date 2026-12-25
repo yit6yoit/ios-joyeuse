@@ -596,6 +596,32 @@ static void t_half_read(void)
     if (!sigsetjmp(half_back, 1)) { half_cache[2] = 0; half_send(at, name); bad("a pair that stays empty was gone on with"); }   /* never complete: ends as before */
     sigaction(SIGBUS, &bus, NULL); sigaction(SIGSEGV, &segv, NULL);
 }
+/* An app that frees its memory in the moment it lets go of the buffer over it: nothing may appear at the freed address, and what the app keeps must keep its bytes. */
+static volatile int freed_go; static vm_address_t freed_at; static vm_size_t freed_n;
+static void *freed_free(void *delay) { while (!freed_go) ; const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t < (uintptr_t)delay) ; vm_deallocate(mach_task_self(), freed_at, freed_n); return NULL; }
+static bool mapped(vm_address_t at) { vm_address_t s = at; vm_size_t n = 0; natural_t depth = 64; struct vm_region_submap_info_64 i; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64; return vm_region_recurse_64(mach_task_self(), &s, &n, &depth, (vm_region_recurse_info_t)&i, &c) == KERN_SUCCESS && s <= at; }
+static void t_freed(void)
+{
+    const vm_size_t n = 2u << 20, page = (vm_size_t)getpagesize(); enum { rounds = 120 }; vm_address_t base = 0; unsigned back = 0, lost = 0;
+    /* addresses of our own that nobody else gets meanwhile: one big range, a piece a round */
+    if (vm_allocate(mach_task_self(), &base, n * rounds, VM_FLAGS_ANYWHERE) || vm_deallocate(mach_task_self(), base, n * rounds)) { bad("no memory"); return; }
+    for (unsigned r = 0; r < rounds; r++) @autoreleasepool {
+        vm_address_t at = base + r * n; if (vm_allocate(mach_task_self(), &at, n, VM_FLAGS_FIXED)) { at = 0; if (vm_allocate(mach_task_self(), &at, n, VM_FLAGS_ANYWHERE)) { bad("no memory"); return; } }
+        memset((void *)at, (int)r + 1, n); id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)at length:n options:0 deallocator:nil]; NEED(b);
+        const bool part = r % 3 == 2; freed_at = part ? at + n / 2 : at; freed_n = part ? n / 2 : n; freed_go = 0; pthread_t t;   /* every third round only the second half is freed */
+        if (pthread_create(&t, NULL, freed_free, (void *)(uintptr_t)(r * 37 % 97 * 20000))) { bad("no thread"); return; }   /* 0 to 2 ms after */
+        freed_go = 1; [b release]; pthread_join(t, NULL);
+        if (r % 8 == 7) usleep(150000); if (part) { const uint8_t *m = (const uint8_t *)at; for (vm_size_t i = 0; i < n / 2; i += 997) if (m[i] != (uint8_t)(r + 1)) { lost++; break; } }
+        if (r % 8 == 7 && mapped(freed_at)) back++;
+        if (part) vm_deallocate(mach_task_self(), at, n / 2);
+    }
+    if (back || lost) bad("freed memory came back %u times, kept memory lost its bytes %u times", back, lost);
+    /* a second buffer over the same memory right after the first, and memory the app keeps: ordinary again after a while */
+    vm_address_t at = 0; if (vm_allocate(mach_task_self(), &at, n, VM_FLAGS_ANYWHERE)) { bad("no memory"); return; } memset((void *)at, 0x31, n);
+    for (unsigned i = 0; i < 3; i++) { id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)at length:n options:0 deallocator:nil]; if (!b) { bad("no buffer %u over the same memory", i); break; } ((uint8_t *)at)[i * page] = (uint8_t)(0x40 + i); [b release]; }
+    usleep(200000); const uint8_t *m = (const uint8_t *)at; if (m[0] != 0x40 || m[page] != 0x41 || m[2 * page] != 0x42 || m[3 * page] != 0x31 || m[n - 1] != 0x31) bad("the kept memory: %02x %02x %02x %02x", m[0], m[page], m[2 * page], m[n - 1]);
+    vm_deallocate(mach_task_self(), at, n);
+}
 static void t_memory(void)
 {   /* a buffer over memory of our own, and a texture made of a buffer's bytes: each side has to see what the other writes */
     const size_t n = 4 * (size_t)getpagesize(); id<MTLBuffer> o = [[dev newBufferWithLength:n options:0] autorelease]; NEED(o);
@@ -699,7 +725,7 @@ static void t_spritekit(void)
     printf("     first frame %.0f ms, then %.1f frames/s, %u shades\n", first * 1000, (FRAMES - 1) / (now() - t0), shades(t)); raw(t, "spritekit-bgra"); is(t, SIZE / 2, SIZE / 2, 0, 128, 255, "sprite (blue first)"); is(t, 110, SIZE - 110, 102, 255, 0, "circle (blue first)"); if (shades(t) < 20) bad("only %u shades: the sprite's own shader did not run", shades(t));
 }
 
-static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
+static const struct { const char *name; void (*run)(void); } tests[] = { { "library", t_library }, { "raster", t_raster }, { "samples", t_samples }, { "samples-ways", t_samples_ways }, { "slots", t_slots }, { "webgl", t_webgl }, { "text", t_text }, { "vertex-texture", t_vertex_texture }, { "depth", t_depth }, { "clears", t_clears }, { "behind", t_behind }, { "corners", t_corners }, { "layers", t_layers }, { "hidden", t_hidden }, { "canvas", t_canvas }, { "copies", t_copies }, { "visibility", t_visibility }, { "indirect", t_indirect }, { "views", t_views }, { "targets", t_targets }, { "events", t_events }, { "objects", t_objects }, { "reflection", t_reflection }, { "memory", t_memory }, { "half-read", t_half_read }, { "freed", t_freed }, { "scene", t_scene }, { "methods", t_methods }, { "surfaces", t_surfaces }, { "mps", t_mps }, { "coreimage", t_coreimage }, { "scenekit", t_scenekit }, { "spritekit", t_spritekit } };
 @interface NSObject (Port)
 - (id)initWithAcceleratorPort:(io_service_t)port;
 @end
