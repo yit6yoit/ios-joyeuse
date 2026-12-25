@@ -753,7 +753,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		typhoon_prepare_for_wfi();
  #endif
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
-+		struct sweet_core_wait *const core_wait = &sweet_core_wait[cpu_data_ptr->cpu_id & 7];
++		struct sweet_core_wait *const core_wait = &sweet_core_wait[cpu_data_ptr->cpu_number & 7];
 +		const uint64_t wait_began = mach_absolute_time();
 +		core_wait->since = wait_began;
 +#endif
