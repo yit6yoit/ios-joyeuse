@@ -323,13 +323,13 @@ static CGImageRef picture(unsigned w, unsigned h, unsigned seed, bool round)
     for (unsigned i = 0; i < 5; i++) CGContextFillEllipseInRect(c, CGRectMake((seed * 13 + i * 31) % 70 * w / 100., (seed * 7 + i * 43) % 70 * h / 100., w / 6., h / 6.));
     CGImageRef i = CGBitmapContextCreateImage(c); CGContextRelease(c); CGColorSpaceRelease(cs); return (CGImageRef)CFAutorelease(i);
 }
-static void put(IOSurfaceRef s, const char *dir, const char *name, unsigned n) { char f[1024]; snprintf(f, sizeof f, "%s/%d-%s-%u.raw", dir, getpid(), name, n); FILE *o = fopen(f, "w"); if (!o) return; for (unsigned y = 0; y < 2436; y++) fwrite((char *)IOSurfaceGetBaseAddress(s) + y * 1136 * 4, 4, 1125, o); fclose(o); }
+static void put(const uint8_t *px, const char *dir, const char *name, unsigned n) { char f[1024]; snprintf(f, sizeof f, "%s/%d-%s-%u.raw", dir, getpid(), name, n); FILE *o = fopen(f, "w"); if (!o) return; for (unsigned y = 0; y < 2436; y++) fwrite(px + y * 1136 * 4, 4, 1125, o); fclose(o); }
 static void t_layers(void)
 {
     enum { W = 1125, H = 2436, STATES = 6 }; const double secs = getenv("LAYERS") ? atof(getenv("LAYERS")) : 3; const char *dir = getenv("LAYERS_DUMP");
-    IOSurfaceRef s[STATES + 3]; id<MTLTexture> t[STATES + 3];
+    IOSurfaceRef s[3]; id<MTLTexture> t[3]; uint8_t *right[STATES] = { NULL };   /* what is right is kept in ordinary memory: a program gets 128 MB of the GPU's */
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    for (unsigned i = 0; i < STATES + 3; i++) { s[i] = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(1136 * 4), (id)kIOSurfacePixelFormat: @(0x42475241u) }); NEED(s[i]); t[i] = [[dev newTextureWithDescriptor:d iosurface:s[i] plane:0] autorelease]; NEED(t[i]); }
+    for (unsigned i = 0; i < 3; i++) { s[i] = IOSurfaceCreate((CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(1136 * 4), (id)kIOSurfacePixelFormat: @(0x42475241u) }); NEED(s[i]); t[i] = [[dev newTextureWithDescriptor:d iosurface:s[i] plane:0] autorelease]; NEED(t[i]); }
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     CALayer *root = [CALayer layer], *widgets[4], *page = [CALayer layer]; root.frame = CGRectMake(0, 0, W, H); root.contents = (id)picture(W / 3, H / 3, 5, false); page.frame = root.frame; [root addSublayer:page];
     for (unsigned i = 0; i < 4; i++) {   /* two halves, one whole, one half */
@@ -354,25 +354,26 @@ static void t_layers(void)
     id<MTLCommandQueue> q = [[dev newCommandQueue] autorelease]; CARenderer *r = [CARenderer rendererWithMTLTexture:t[0] options:@{ kCARendererMetalCommandQueue: q }]; NEED(r); r.layer = root; r.bounds = root.frame; [CATransaction commit];
     unsigned frames = 0, wrong = 0, told = 0; bool known[STATES] = { false }; const double t0 = now(); id<MTLCommandBuffer> last[3] = { nil }; int state[3];
     for (unsigned f = 0; now() - t0 < secs || f < STATES * 3; f++) @autoreleasepool {
-        const unsigned slot = f % 3, at = STATES + slot, st = f % STATES;
+        const unsigned slot = f % 3, st = f % STATES;
         if (last[slot]) {
             [last[slot] waitUntilCompleted]; if (last[slot].status != MTLCommandBufferStatusCompleted) bad("picture %u ended with %s", f - 3, last[slot].error.localizedDescription.UTF8String); [last[slot] release]; last[slot] = nil; const int o = state[slot];
-            IOSurfaceLock(s[at], 0, NULL); IOSurfaceLock(s[o], 0, NULL); uint8_t *a = IOSurfaceGetBaseAddress(s[at]), *b = IOSurfaceGetBaseAddress(s[o]);
+            IOSurfaceLock(s[slot], 0, NULL); uint8_t *a = IOSurfaceGetBaseAddress(s[slot]), *b = right[o] ?: (right[o] = malloc(1136 * 4 * H));
             if (f - 3 >= STATES && !known[o]) { memcpy(b, a, 1136 * 4 * H); known[o] = true; }
             else if (known[o]) {
                 frames++; unsigned n = 0, black = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
                 for (unsigned y = 0; y < H; y++) { const uint8_t *p = a + y * 1136 * 4, *w = b + y * 1136 * 4; if (!memcmp(p, w, W * 4)) continue; for (unsigned x = 0; x < W; x++) { int m = 0; for (unsigned i = 0; i < 4; i++) m = MAX(m, abs(p[x * 4 + i] - w[x * 4 + i])); if (m <= 2) continue; n++; black += !p[x * 4] && !p[x * 4 + 1] && !p[x * 4 + 2]; x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); } }
-                if (n) { wrong++; if (told++ < 10) { printf("     picture %u (state %d), %.1f s: %u pixels differ, %u of them black, within %u,%u - %u,%u\n", f - 3, o, now() - t0, n, black, x0, y0, x1, y1); if (dir) { put(s[at], dir, "wrong", f - 3); put(s[o], dir, "right", f - 3); } } }
+                if (n) { wrong++; if (told++ < 10) { printf("     picture %u (state %d), %.1f s: %u pixels differ, %u of them black, within %u,%u - %u,%u\n", f - 3, o, now() - t0, n, black, x0, y0, x1, y1); if (dir) { put(a, dir, "wrong", f - 3); put(b, dir, "right", f - 3); } } }
             }
-            memset(a, 0x55, 1136 * 4 * H); IOSurfaceUnlock(s[o], 0, NULL); IOSurfaceUnlock(s[at], 0, NULL);
+            memset(a, 0x55, 1136 * 4 * H); IOSurfaceUnlock(s[slot], 0, NULL);
         }
         [CATransaction begin]; [CATransaction setDisableActions:YES]; page.position = CGPointMake(W / 2. - (st % 3) * 41, H / 2.); dim.opacity = st < 3 ? 0 : .1 * st; for (unsigned i = 0; i < 4; i++) widgets[i].transform = st == 4 ? CATransform3DMakeScale(.9, .9, 1) : CATransform3DIdentity; [CATransaction commit];
-        [r setDestination:t[at]]; [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL]; [r addUpdateRect:r.bounds]; [r render]; [r endFrame];
+        [r setDestination:t[slot]]; [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL]; [r addUpdateRect:r.bounds]; [r render]; [r endFrame];
         state[slot] = (int)st; last[slot] = [[q commandBuffer] retain]; [last[slot] commit];
     }
     for (unsigned i = 0; i < 3; i++) if (last[i]) { [last[i] waitUntilCompleted]; [last[i] release]; }
-    if (dir && !wrong) for (unsigned i = 0; i < STATES; i++) put(s[i], dir, "state", i);
-    for (unsigned i = 0; i < STATES + 3; i++) CFRelease(s[i]); printf("     %u pictures in %.0f s, %u wrong\n", frames, now() - t0, wrong); if (wrong) bad("%u of %u pictures differ from the same picture drawn before", wrong, frames);
+    if (dir && !wrong) for (unsigned i = 0; i < STATES; i++) if (right[i]) put(right[i], dir, "state", i);
+    for (unsigned i = 0; i < STATES; i++) free(right[i]);
+    for (unsigned i = 0; i < 3; i++) CFRelease(s[i]); printf("     %u pictures in %.0f s, %u wrong\n", frames, now() - t0, wrong); if (wrong) bad("%u of %u pictures differ from the same picture drawn before", wrong, frames);
 }
 static void t_depth(void)
 {   /* depth-only pass without a fragment function, then a pass that tests against it with a bias */
