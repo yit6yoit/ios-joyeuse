@@ -9,6 +9,7 @@
 #   ios-install.sh sound [DIR] speaker, vibration and motion sensors: service, plug-in, this phone's firmware (DIR: new build)
 #   ios-install.sh compat DIR  helper library for apps without a graphics device (loaded by the kernel, patch 0118); system folders iOS forgot
 #   ios-install.sh bluetooth DIR  Bluetooth ("bluetooth-off" undoes it); from the next start, with an image built with --bt
+#   ios-install.sh appgroups FILE  apps from TrollStore keep their shared folders over a restart (FILE: appinst of a hello-app build)
 #   ios-install.sh wifi        Wi-Fi program, this phone's firmware, copies of its calibration; from the next start
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd); W=$ROOT/work; U="$ROOT/scripts/usb.py"
@@ -147,11 +148,18 @@ sound)
 	job org.joyeuse.soundd '{"ProgramArguments": ["/var/local/bin/dash", "-c", "[ -e /dev/sweet-amp ] || [ -e /dev/redwood-motion ] || exit 0; sleep 8; exec /var/local/bin/soundd adsp 0 >/var/local/soundd.log 2>&1"],
 		"RunAtLoad": true, "UserName": "root", "ProcessType": "Interactive", "LegacyTimers": true,
 		"EnvironmentVariables": {"PATH": "/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "WLAND_SPEAKER_SERVICE": "1", "WLAND_PCM_DELAY_MS": "3000"}}' ;;
+appgroups)
+	# iOS deletes shared folders no app in its register claims, at every start; TrollStore makes no entry. appinst does: at the start and when
+	# an app folder comes or goes (several passes: a big app takes a while to copy)
+	f=${2:?usage: ios-install.sh appgroups FILE}; [[ -f $f ]] || { echo "no $f" >&2; exit 1; }
+	"$U" rm /var/local/bin/appinst 2>/dev/null || true; "$U" put "$f" /var/local/bin/appinst 755
+	job org.joyeuse.appgroups '{"ProgramArguments": ["/var/local/bin/appinst", "groups", "10", "30", "120"], "RunAtLoad": true, "UserName": "root",
+		"WatchPaths": ["/private/var/containers/Bundle/Application"], "StandardOutPath": "/private/var/local/appinst.log"}' ;;
 wifi)
 	tree "$W/update/wifi"; "$U" chmod /private/var/local/fw/rmtfs 700
 	job org.joyeuse.wland '{"ProgramArguments": ["/var/local/bin/wland", "auto"], "RunAtLoad": true, "UserName": "root",
 		"EnvironmentVariables": {"PATH": "/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}}'
 	echo "after the next start, once: scripts/wifi-service.py (without it iOS never asks for an address)" ;;
-*) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 1 ;;
+*) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
 "$U" sync; echo "$1: installed"

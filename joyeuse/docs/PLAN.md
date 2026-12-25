@@ -41,6 +41,8 @@ battery level, standby, Wi-Fi and Bluetooth. Its author's phone has the FocalTec
 | 0142 | No dark-tone pass (made for the iPhone's OLED screen). `sweetluma=1` leaves it on |
 | 0143 | Goes on after half of an Objective-C method cache entry was read (see "Programs that end at random") |
 | 0144 | The GPU is restarted only when it needs it, and up to 4 times if a restart fails (see "Restarts of the GPU") |
+| 0145 | A touch shorter than 60 ms at the very edge (2 px) that does not move is ignored; `sweettouchedge=0` switches this off |
+| 0146 | HFS+ answers what Files asks when it takes over a new file; other APFS commands without an answer are logged (`SWEET HFS`) |
 
 Our own `shim/`, `tools/mkadt.py` and `tools/mkpayload.py` stay, because they are proven on this phone.
 
@@ -142,12 +144,34 @@ the Secure Enclave. Store apps are encrypted by the same system, so they could n
 made-up device number and no certificate from Apple: `apsd` has no identity, so push notifications, iMessage and FaceTime cannot be expected to work either. Getting past this would mean
 passing for another iPhone or breaking the copy protection: not planned. The sign-in page in Settings opens and `akd` reaches Apple; whether a sign-in succeeds is not known.
 
+**Apps from outside the App Store, tried 2026-12-25: they work.** Three were installed: `Hello` (ours, `port/userspace/hello-app`), TrollStore 2.1.1 (from its
+GitHub page; checksum as published there) and Clip 1.2 (a clipboard manager, from AltStore's list). iOS's own installer wants Apple's signature
+and is not used: `appinst` (ours) and TrollStore copy the app into its folder and enter it in iOS's list of apps. No trick is needed for the signature, because this kernel does not ask for
+Apple's (`sweetamfi=1`). TrollStore does not officially support 16.7.x; on this port its installer, its Files picker, "open in TrollStore" from Safari, updating and removing work.
+
+- From the phone: download the `.ipa` in Safari, open it from the downloads list, share button, TrollStore, Install. From the PC: `scripts/ipa.sh FILE.ipa`, `ipa.sh list`, `ipa.sh remove ID`.
+- Only unencrypted files. Ones taken out of the App Store are encrypted for an Apple ID and are refused (error 180).
+- **Do not install TrollStore's "Persistence Helper"**: it replaces one of the system's apps. "Enable Developer Mode" does nothing here: `amfid` has no
+  answer from this kernel, crashes on the question (harmless, iOS starts it again) and TrollStore says so with error 183; the app is installed all the same.
+- Clip's Map page ends the app: it uses `MapCameraBounds` and other parts of MapKit that came with iOS 17. Its list, its settings and collecting copied text work.
+- **Shared folders.** At every start `containermanagerd` deletes shared app folders ("app groups") that no app in its register claims. Apple's installer enters its
+  apps there, TrollStore does not: Clip had forgotten everything after a restart. `appinst groups` makes the same entry; the job `org.joyeuse.appgroups` runs it at the start and
+  whenever an app comes or goes (`ios-install.sh appgroups`).
+- To undo: remove apps in TrollStore, then TrollStore itself with "Uninstall TrollStore" in its settings. The state of iOS's app list before is in `work/phone/ios-backup/apps-2026-12-25/`.
+
+**Touches nobody makes, 2026-12-25.** From 13:19 to 15:13 the panel reported 1,281 touches in three bursts, about two a second, all at x = 0 and
+y = 891 to 907, about 30 ms long, none moving. They turned home screen pages, closed menus and reset the idle timer. The eight kernel logs before had none, and none came
+after the restart, so the cause is open: something that touched the edge (a cable, a clip), the charger's supply, or the panel. Patch 0145 ignores such touches; checked on the PC with
+the driver's own code (10 cases), not yet against a real burst.
+
+**Safari's downloads** stayed in Safari's own folder; Files showed an empty `NAME.download`. To take over a file, Files asks for folder statistics
+only APFS has; it accepts "invalid argument" for a plain file, but HFS+ said "unknown command". Fixed in 0146: a download of 765,019 bytes arrives whole.
+
 ## Next steps
 
 | Step | Needs |
 | --- | --- |
-| Apple ID: try to sign in | You: an Apple account (better a spare one), Apple's terms. Would not make the App Store work, see below |
-| Apps from outside the App Store (unencrypted `.ipa` files) | An install tool on the phone; not tried yet |
+| Apple ID: try to sign in | You: an Apple account (better a spare one), Apple's terms. Would not make the App Store work, see above |
 | Headphones, turning the phone, proximity | You: hands |
 | Start without a PC: `scripts/boot-partition.sh install IMAGE` | Your decision: it writes the `boot` partition |
 | Big games: more graphics memory for one program, smoothing resolved inside the tiles | Kernel patch 0129 (address window) and the graphics plug-in |

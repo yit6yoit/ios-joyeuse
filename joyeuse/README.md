@@ -17,7 +17,7 @@ branch `gpu`, and are built on GitHub (yit6yoit/ios-joyeuse).
 | Wi-Fi with internet: joins by itself, about 90 Mbit/s down and 49 up (802.11n, 2.4 GHz); Bluetooth finds devices | Astronomy and Pride wallpapers stay black, small wallpaper previews grey |
 | Speaker, sound engine, motion sensors | Headphones, microphone: untested |
 | Battery level (from the measured cell voltage; 1.3 points off on average over recorded runs), screen really dark when off, clock, all 8 cores, 45 GB storage, slower clocks when the chip gets hot (90 °C) | Starting without a PC (prepared: `scripts/boot-partition.sh`) |
-| About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting) | App Store: opens, but shows "Cannot Connect" (needs an iPhone's FairPlay and activation, see `docs/PLAN.md`); Apple ID: the sign-in page opens, signing in is untested |
+| About 40 Apple apps, widgets, wallpapers, Files (also creating, moving and deleting); unencrypted apps from outside the App Store, through TrollStore | App Store: opens, but shows "Cannot Connect" (needs an iPhone's FairPlay and activation, see `docs/PLAN.md`); Apple ID: the sign-in page opens, signing in is untested |
 | Video, H.264 and HEVC at full speed; Safari with fast JavaScript, video and WebGL 1 and 2, scrolling at 48-59 fps | Siri: blank |
 | 3D: shaders compiled while a program runs, SceneKit, SpriteKit, Core Image; Maps (about 23 pictures a second while dragged) | Programs that need more than some 200 MB of graphics memory |
 
@@ -67,6 +67,7 @@ python3 scripts/backup-ios.py
 # Useful while it runs
 scripts/usb.py screen a.png                            # picture of the screen; also tap, swipe, key, put, get
 scripts/ios-ssh.sh                                     # shell on the phone
+scripts/ipa.sh APP.ipa                                 # install an unencrypted app through TrollStore; also list, remove
 ```
 
 **"The system has been destroyed" on a black screen:** the bootloader says that after some restarts. Nothing is lost: Power + Volume Down, then
